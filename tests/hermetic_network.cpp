@@ -3,6 +3,7 @@
 // a connection or a name lookup that would leave the PC ends the run and names the test, and so
 // does listening on a port a real program may own, Satellite's among them. The program's own calls
 // come here: on Windows through its import table, elsewhere because it has these names first.
+#include "before_static_objects.h"
 #include "hermetic.h"
 #include "net/net_compat.h"
 #include "test_watch.h"
@@ -137,7 +138,7 @@ int WSAAPI ioctlHere(SOCKET socket, DWORD code, LPVOID in, DWORD inSize, LPVOID 
     return failed;
 }
 
-void takeTheNetwork() {
+void replaceImports() {
     using satellite::test::replaceImport;
     realSendTo = replaceImport(L"ws2_32.dll", "sendto", &sendToHere);
     realConnect = replaceImport(L"ws2_32.dll", "connect", &connectHere);
@@ -145,7 +146,7 @@ void takeTheNetwork() {
     realLookUp = replaceImport(L"ws2_32.dll", "getaddrinfo", &lookUpHere);
     realIoctl = replaceImport(L"ws2_32.dll", "WSAIoctl", &ioctlHere);
 }
-const bool isTaken = satellite::test::beforeMain(&takeTheNetwork);
+void takeTheNetwork() { satellite::test::orEndRun(&replaceImports); }
 
 } // namespace
 
@@ -153,19 +154,30 @@ const bool isTaken = satellite::test::beforeMain(&takeTheNetwork);
 
 namespace {
 
-template <typename Function> Function* systems(const char* name, Function* /*itsType*/) noexcept {
-    return reinterpret_cast<Function*>(dlsym(RTLD_NEXT, name));
+decltype(&::sendto) realSendTo = nullptr;
+decltype(&::sendmsg) realSendMsg = nullptr;
+decltype(&::connect) realConnect = nullptr;
+decltype(&::bind) realBind = nullptr;
+decltype(&::getaddrinfo) realLookUp = nullptr;
+#ifdef __linux__
+decltype(&::sendmmsg) realSendMany = nullptr;
+#endif
+
+template <typename Function> void find(Function*& systems, const char* name) {
+    systems = reinterpret_cast<Function*>(dlsym(RTLD_NEXT, name));
 }
 
-// Found before main: some tests count what a thread allocates, and finding them may.
-const auto realSendTo = systems("sendto", &::sendto);
-const auto realSendMsg = systems("sendmsg", &::sendmsg);
-const auto realConnect = systems("connect", &::connect);
-const auto realBind = systems("bind", &::bind);
-const auto realLookUp = systems("getaddrinfo", &::getaddrinfo);
+// Not at the first call: some tests count what a thread allocates, and finding them may.
+void takeTheNetwork() {
+    find(realSendTo, "sendto");
+    find(realSendMsg, "sendmsg");
+    find(realConnect, "connect");
+    find(realBind, "bind");
+    find(realLookUp, "getaddrinfo");
 #ifdef __linux__
-const auto realSendMany = systems("sendmmsg", &::sendmmsg);
+    find(realSendMany, "sendmmsg");
 #endif
+}
 
 } // namespace
 
@@ -209,3 +221,5 @@ int getaddrinfo(const char* name, const char* service, const addrinfo* req, addr
 } // extern "C"
 
 #endif
+
+SATELLITE_BEFORE_STATIC_OBJECTS(takeTheNetwork)

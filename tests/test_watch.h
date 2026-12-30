@@ -28,12 +28,11 @@ void caseStarted(const std::string& name) noexcept;
 [[noreturn]] void endRun(const char* why) noexcept;
 void beforeRunEnds(void (*tidy)()) noexcept;
 
-// For the initialiser of a global: does what no test may run without, or ends the run.
-template <typename Step> bool beforeMain(Step&& step) noexcept {
+// Does what no test may run without, or ends the run.
+template <typename Step> void orEndRun(Step&& step) noexcept {
     try {
         step();
     } catch (const std::exception& error) { endRun(error.what()); }
-    return true;
 }
 
 // While one lives, the thread that made it is watched. SATELLITE_TEST_STUCK_AFTER_MS sets

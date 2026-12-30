@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -29,18 +30,24 @@ bool isOfThisRun(const fs::path& folder) {
 
 #ifdef _WIN32
 
+bool isThePersons(HKEY user) {
+    HKEY software = nullptr;
+    const bool has = RegOpenKeyExW(user, L"Software", 0, KEY_READ, &software) == ERROR_SUCCESS;
+    RegCloseKey(software);
+    return has;
+}
+
+bool hasItsOwnAccount() { return !isThePersons(HKEY_CURRENT_USER); }
+
+// Windows itself refuses an event of no size.
+bool injectsNothing() { return SendInput(1, nullptr, 0) == 1U; }
+
 void testTheAccount() {
     TEST("the registry is this program's own, and as empty as nobody's is");
-    const auto hasSoftware = [](HKEY user) {
-        HKEY software = nullptr;
-        const bool has = RegOpenKeyExW(user, L"Software", 0, KEY_READ, &software) == ERROR_SUCCESS;
-        RegCloseKey(software);
-        return has;
-    };
     HKEY person = nullptr;
     RegOpenCurrentUser(KEY_READ, &person);
-    EXPECT(hasSoftware(person));
-    EXPECT(!hasSoftware(HKEY_CURRENT_USER));
+    EXPECT(isThePersons(person));
+    EXPECT(hasItsOwnAccount());
     RegCloseKey(person);
 
     TEST("so are the profile folders, by either of the ways Satellite finds them");
@@ -59,9 +66,9 @@ void testTheAccount() {
 }
 
 void testTheDesktop() {
-    TEST("input is taken and goes nowhere"); // Windows itself refuses an event of no size
+    TEST("input is taken and goes nowhere");
     const uint64_t before = satellite::test::injectedInputs();
-    EXPECT_EQ(SendInput(1, nullptr, 0), 1U);
+    EXPECT(injectsNothing());
     EXPECT_EQ(satellite::test::injectedInputs(), before + 1);
 
     TEST("a name every program sees is this one's own");
@@ -74,11 +81,17 @@ void testTheDesktop() {
 
 #else
 
+bool hasItsOwnAccount() {
+    return isOfThisRun(satellite::test::environmentValue("HOME").value_or(""));
+}
+
+bool injectsNothing() { return true; } // no test of this system does
+
 void testTheAccount() {
     TEST("home is this program's own, and nothing leads to the person's");
     const passwd* const person = getpwuid(getuid());
     const std::string home = satellite::test::environmentValue("HOME").value_or("");
-    EXPECT(isOfThisRun(home) && person != nullptr && home != person->pw_dir);
+    EXPECT(hasItsOwnAccount() && person != nullptr && home != person->pw_dir);
     for (const char* variable : {"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "DISPLAY",
                                  "WAYLAND_DISPLAY", "SATELLITE_CONFIG_DIR"}) {
         EXPECT(!satellite::test::environmentValue(variable));
@@ -94,6 +107,24 @@ void testTheAccount() {
 }
 
 #endif
+
+// A static object: made before main and gone after it, when the linker wants it.
+struct Bystander {
+    bool isKeptApart = false;
+
+    Bystander() noexcept {
+        satellite::test::orEndRun([this] { look(); });
+    }
+    ~Bystander() {
+        satellite::test::orEndRun([this] { look(); });
+        if (!isKeptApart) satellite::test::endRun("a static object outlived the isolation");
+    }
+    Bystander(const Bystander&) = delete;
+    Bystander& operator=(const Bystander&) = delete;
+
+    void look() { isKeptApart = hasItsOwnAccount() && injectsNothing(); }
+};
+const Bystander bystander;
 
 sockaddr_in at(const char* address, uint16_t port) {
     sockaddr_in out{};
@@ -131,6 +162,13 @@ int64_t attempt(const std::string& what) {
         return getaddrinfo("satellite.invalid", nullptr, nullptr, &found);
     }
 #ifdef _WIN32
+    if (what == "onlooker") { // another thread goes on looking while the run is ended
+        std::thread([] {
+            while (hasItsOwnAccount()) continue;
+            satellite::io::stderrWritten(std::fputs("it sees the person's registry\n", stderr));
+        }).detach();
+        return send("192.0.2.1");
+    }
     if (what == "monitors") return SetDisplayConfig(0, nullptr, 0, nullptr, 0);
     if (what == "pen") { // found by name, as Satellite finds it
         const HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -154,6 +192,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         testTheDesktop();
 #endif
+        TEST("all of it was there before the first static object was made");
+        EXPECT(bystander.isKeptApart);
         if (argc < 2) return;
         const std::string forbidden = argv[1];
         TEST("forbidden: " + forbidden);

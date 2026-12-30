@@ -1726,7 +1726,7 @@ endif()
 satellite_add_pure_test(test_hermetic tests/test_hermetic.cpp)
 set(forbidden send broadcast multicast connect listen lookup)
 if(WIN32)
-    list(APPEND forbidden monitors pen sound)
+    list(APPEND forbidden onlooker monitors pen sound)
 endif()
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
     set(forbidden "")
@@ -1734,7 +1734,8 @@ endif()
 foreach(what IN LISTS forbidden)
     add_test(NAME hermetic_${what}_ends_the_run COMMAND test_hermetic ${what})
     set_tests_properties(hermetic_${what}_ends_the_run PROPERTIES
-        PASS_REGULAR_EXPRESSION "FAIL .forbidden: ${what}. a test must not")
+        PASS_REGULAR_EXPRESSION "FAIL .forbidden: ${what}. a test must not"
+        FAIL_REGULAR_EXPRESSION "the person's registry")
 endforeach()
 
 # Two tests that never end: the watch names the case and the function, and the exit code is
@@ -3732,7 +3733,14 @@ list(REMOVE_ITEM programs satellite screen_viewer xinput_monitor bench_win_captu
     test_stuck_on_purpose)
 foreach(program IN LISTS programs)
     get_target_property(kind ${program} TYPE)
-    if(kind STREQUAL "EXECUTABLE")
+    if(kind STREQUAL "EXECUTABLE" AND APPLE)
+        # There the link line alone says whose static objects are made first, and options come
+        # first on it.
+        target_link_options(${program} PRIVATE $<TARGET_OBJECTS:satellite_test_hermetic>)
+        set_property(TARGET ${program} APPEND PROPERTY
+            LINK_DEPENDS $<TARGET_OBJECTS:satellite_test_hermetic>)
+        add_dependencies(${program} satellite_test_hermetic)
+    elseif(kind STREQUAL "EXECUTABLE")
         target_link_libraries(${program} PRIVATE satellite_test_hermetic)
     endif()
 endforeach()

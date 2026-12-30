@@ -3,6 +3,7 @@
 // table: input is counted and goes nowhere, names that every program on the PC sees become its own,
 // and what no test may do ends the run and names the test. Windows only: the other systems' tests
 // reach a desktop only through the session hermetic_account.cpp takes away.
+#include "before_static_objects.h"
 #include "hermetic.h"
 #include "test_watch.h"
 
@@ -100,7 +101,7 @@ FARPROC WINAPI findAllowed(HMODULE module, LPCSTR name) {
     return realFind(module, name);
 }
 
-void takeTheDesktop() {
+void replaceImports() {
     replaceImport(L"user32.dll", "SendInput", &takeInput);
     replaceImport(L"user32.dll", "InjectTouchInput", &takeTouch);
     replaceImport(L"user32.dll", "RegisterHotKey", &keepHotKey);
@@ -110,7 +111,7 @@ void takeTheDesktop() {
     refuseCalls(std::make_index_sequence<REFUSED.size()>{});
     realFind = replaceImport(L"kernel32.dll", "GetProcAddress", &findAllowed);
 }
-const bool isTaken = beforeMain(&takeTheDesktop);
+void takeTheDesktop() { orEndRun(&replaceImports); }
 
 } // namespace
 
@@ -147,5 +148,7 @@ void* replaceImport(const wchar_t* module, const char* function, void* standIn) 
 }
 
 uint64_t injectedInputs() noexcept { return injected.load(std::memory_order_relaxed); }
+
+SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 
 } // namespace satellite::test

@@ -2,6 +2,7 @@
 // See hermetic.h. The registry hive, the profile and temporary folders and, on Linux, the desktop
 // session of a test program are its own, and are gone when it ends. A program that cannot have
 // them ends before it can use the person's.
+#include "before_static_objects.h"
 #include "hermetic.h"
 #include "test_watch.h"
 
@@ -40,7 +41,7 @@ struct Folder {
     const wchar_t* variable;
     const KNOWNFOLDERID* known; // what the shell calls it
 };
-const std::array FOLDERS = {
+constexpr std::array FOLDERS = {
     Folder{L"LOCALAPPDATA", &FOLDERID_LocalAppData},
     Folder{L"APPDATA", &FOLDERID_RoamingAppData},
     Folder{L"ProgramData", &FOLDERID_ProgramData},
@@ -90,8 +91,17 @@ class OwnAccount {
                 "environment");
     }
 
+    // Not back to the person's registry: other threads still run, and other static objects still
+    // go. Below this key only Windows writes, and without it the hive stays, and so its folder.
     void giveBack() noexcept {
-        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        HKEY nobodys = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum", 0, KEY_READ,
+                          &nobodys) != ERROR_SUCCESS) {
+            return;
+        }
+        const bool isNobodys = RegOverridePredefKey(HKEY_CURRENT_USER, nobodys) == ERROR_SUCCESS;
+        RegCloseKey(nobodys);
+        if (!isNobodys) return;
         RegCloseKey(hive_);
         // Windows lets go of the hive's files a moment after the hive.
         std::error_code error;
@@ -162,15 +172,20 @@ class OwnAccount {
 
 #endif
 
-OwnAccount ownAccount;
+// Made by the first call, which is takeTheAccount's.
+OwnAccount& ownAccount() {
+    static OwnAccount account;
+    return account;
+}
 
 void takeTheAccount() {
-    satellite::test::beforeRunEnds([] { ownAccount.giveBack(); });
-    ownAccount.take();
+    satellite::test::beforeRunEnds([] { ownAccount().giveBack(); });
+    satellite::test::orEndRun([] { ownAccount().take(); });
 }
-const bool isTaken = satellite::test::beforeMain(&takeTheAccount);
 
 } // namespace
+
+SATELLITE_BEFORE_STATIC_OBJECTS(takeTheAccount)
 
 #ifdef __linux__
 // Some of Satellite's Linux code asks the password file where home is, whatever HOME says.
@@ -180,7 +195,7 @@ extern "C" int getpwuid_r(uid_t uid, struct passwd* resultbuf, char* buffer, siz
         reinterpret_cast<decltype(&::getpwuid_r)>(dlsym(RTLD_NEXT, "getpwuid_r"));
     const int error = real(uid, resultbuf, buffer, buflen, result);
     if (error != 0 || *result == nullptr) return error;
-    resultbuf->pw_dir = const_cast<char*>(ownAccount.home().c_str());
+    resultbuf->pw_dir = const_cast<char*>(ownAccount().home().c_str());
     return 0;
 }
 #endif
