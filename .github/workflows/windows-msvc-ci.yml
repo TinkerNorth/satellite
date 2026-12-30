@@ -236,10 +236,7 @@ jobs:
       - name: Rebuild satellite.exe with SATELLITE_UIACCESS=ON
         shell: pwsh
         run: |
-          cmake --preset windows-msvc-ninja `
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
-            -DSATELLITE_UIACCESS=ON
+          cmake -B build-msvc -DSATELLITE_UIACCESS=ON
           cmake --build --preset windows-msvc-ninja --target satellite -j $env:NUMBER_OF_PROCESSORS
           $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path satellite.exe).Path))
           if (-not $exe.Contains('uiAccess="true"')) { throw 'satellite.exe does not carry uiAccess="true"' }
