@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// configPath() resolves under %APPDATA%\satellite and can't be redirected via
-// env var on Windows (SHGetFolderPath reads the shell-folders registry); the
-// autostart tests touch HKCU\...\Run\satellite. Both side effects are made
-// hermetic via snapshot/restore so the tests are safe to run locally and in CI.
+// The tests that save settings do it in a config directory and an HKCU of their
+// own, so a Satellite installed on the machine that runs them keeps its config
+// and its autostart entry.
 #include "../src/platform/windows/config.h"
 #include "../src/platform/windows/ui_access.h"
 #include "../src/platform/windows/install_defaults_registry.h"
@@ -34,69 +33,44 @@
 
 #include "test_util.h"
 
-// Captures any existing HKCU Run-key value for APP_NAME so the registry tests
-// can flip it freely and put it back afterwards.
-struct AutoStartSnapshot {
-    bool existed = false;
-    std::string value;
-    AutoStartSnapshot() {
-        HKEY key = nullptr;
-        const char* run = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-        if (RegOpenKeyExA(HKEY_CURRENT_USER, run, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-            return;
-        }
-        DWORD type = 0, size = 0;
-        if (RegQueryValueExA(key, APP_NAME, nullptr, &type, nullptr, &size) == ERROR_SUCCESS &&
-            type == REG_SZ && size > 0) {
-            std::string buf(size, '\0');
-            if (RegQueryValueExA(key, APP_NAME, nullptr, &type, reinterpret_cast<BYTE*>(&buf[0]),
-                                 &size) == ERROR_SUCCESS) {
-                if (!buf.empty() && buf.back() == '\0') buf.pop_back();
-                existed = true;
-                value = buf;
-            }
-        }
-        RegCloseKey(key);
+// HKEY_CURRENT_USER, for this process and one test, as an empty key of this run's own.
+struct ScratchUserRegistry {
+    const std::wstring subkey =
+        L"Software\\TinkerNorth\\Satellite\\TestUser-" + std::to_wstring(GetCurrentProcessId());
+    HKEY key = nullptr;
+    bool ready = false;
+    ScratchUserRegistry() {
+        ready = RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS,
+                                nullptr, &key, nullptr) == ERROR_SUCCESS &&
+                RegOverridePredefKey(HKEY_CURRENT_USER, key) == ERROR_SUCCESS;
+        EXPECT(ready);
     }
-    ~AutoStartSnapshot() {
-        HKEY key = nullptr;
-        const char* run = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-        if (RegOpenKeyExA(HKEY_CURRENT_USER, run, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-            return;
-        }
-        if (existed) {
-            RegSetValueExA(key, APP_NAME, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
-                           static_cast<DWORD>(value.size()) + 1);
-        } else {
-            RegDeleteValueA(key, APP_NAME);
-        }
+    ~ScratchUserRegistry() {
+        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
         RegCloseKey(key);
+        const bool removed = RegDeleteTreeW(HKEY_CURRENT_USER, subkey.c_str()) == ERROR_SUCCESS;
+        EXPECT(removed);
     }
+    ScratchUserRegistry(const ScratchUserRegistry&) = delete;
+    ScratchUserRegistry& operator=(const ScratchUserRegistry&) = delete;
 };
 
-// configPath() can't be redirected on Windows, so save/restore whatever's
-// already on disk to keep the round-trip test hermetic.
-struct ConfigFileSnapshot {
-    std::string path;
-    bool existed = false;
-    std::string content;
-    ConfigFileSnapshot() : path(configPath()) {
-        std::ifstream f(path, std::ios::binary);
-        if (f.is_open()) {
-            std::stringstream ss;
-            ss << f.rdbuf();
-            content = ss.str();
-            existed = true;
-        }
+// The directory configPath() names, for one test: a new one of this run's own.
+struct ScratchConfigDir {
+    const std::filesystem::path path;
+    const bool ready;
+    explicit ScratchConfigDir(const std::wstring& name = L"satellite-test-config-")
+        : path(std::filesystem::temp_directory_path() /
+               (name + std::to_wstring(GetCurrentProcessId()))),
+          ready(SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", path.c_str()) != 0) {
+        EXPECT(ready);
     }
-    ~ConfigFileSnapshot() {
-        if (existed) {
-            std::ofstream f(path, std::ios::binary);
-            f.write(content.data(), static_cast<std::streamsize>(content.size()));
-        } else {
-            DeleteFileA(path.c_str());
-        }
+    ~ScratchConfigDir() {
+        SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr);
+        satellite::test::removeTestDir(path);
     }
+    ScratchConfigDir(const ScratchConfigDir&) = delete;
+    ScratchConfigDir& operator=(const ScratchConfigDir&) = delete;
 };
 
 static bool fileExists(const std::string& p) {
@@ -109,7 +83,8 @@ static bool fileExists(const std::string& p) {
 // that special characters in persisted strings survive a save/load round-trip
 // through the public config API.
 static void testConfigEscapingRoundTrip() {
-    ConfigFileSnapshot snap;
+    const ScratchConfigDir dir;
+    if (!dir.ready) return;
 
     Config out;
     out.networkInterface = "Eth \"quoted\" \\ backslash";
@@ -180,7 +155,8 @@ static void testLogRotationPreservesPreviousFiles() {
 }
 
 static void testConfigRoundTrip() {
-    ConfigFileSnapshot snap;
+    const ScratchConfigDir dir;
+    if (!dir.ready) return;
 
     Config out;
     out.udpPort = 12345;
@@ -232,7 +208,8 @@ static void testConfigRoundTrip() {
 // An absent discoveryBroadcastEnabled key must default to true so a pre-1.6
 // config doesn't silently disable the legacy beacon.
 static void testDiscoveryBroadcastConfig() {
-    ConfigFileSnapshot snap;
+    const ScratchConfigDir dir;
+    if (!dir.ready) return;
 
     {
         Config out;
@@ -266,8 +243,8 @@ static void testDiscoveryBroadcastConfig() {
 }
 
 static void testAutoStartEnable() {
-    AutoStartSnapshot snap;
-    setAutoStart(false);
+    const ScratchUserRegistry user;
+    if (!user.ready) return;
 
     TEST("getAutoStart: false on a clean profile");
     EXPECT_EQ(getAutoStart(), false);
@@ -279,7 +256,8 @@ static void testAutoStartEnable() {
 }
 
 static void testAutoStartDisable() {
-    AutoStartSnapshot snap;
+    const ScratchUserRegistry user;
+    if (!user.ready) return;
     setAutoStart(true);
     EXPECT_EQ(getAutoStart(), true);
 
@@ -290,8 +268,8 @@ static void testAutoStartDisable() {
 }
 
 static void testAutoStartIdempotent() {
-    AutoStartSnapshot snap;
-    setAutoStart(false);
+    const ScratchUserRegistry user;
+    if (!user.ready) return;
 
     TEST("setAutoStart(false): no-op when not previously enabled");
     setAutoStart(false);

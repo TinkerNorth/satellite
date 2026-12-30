@@ -2922,9 +2922,9 @@ endif()
 
 # Exercises the Windows-only adapters that don't need a desktop session,
 # ViGEm bus driver, or paired client: JSON helpers, config persistence,
-# HKCU\...\Run autostart, and path utilities. Both APPDATA config and
-# the Run-key value are snapshotted/restored by the test harness so the
-# suite is safe to run on a developer machine as well as in CI.
+# HKCU\...\Run autostart, and path utilities. The suite writes to a config
+# directory and an HKCU of its own, so it is safe to run on a developer machine
+# with a Satellite installed as well as in CI.
 if(WIN32)
     add_executable(test_windows_platform
         tests/test_windows_platform.cpp
