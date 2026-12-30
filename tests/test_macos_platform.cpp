@@ -112,7 +112,7 @@ struct LaunchAgentPlist {
         CFTypeRef v = value(CFSTR("ProgramArguments"));
         if (v == nullptr || CFGetTypeID(v) != CFArrayGetTypeID()) return false;
         const auto* args = static_cast<CFArrayRef>(v);
-        if (CFArrayGetCount(args) < 1) return false;
+        if (CFArrayGetCount(args) != 1) return false;
         CFTypeRef program = CFArrayGetValueAtIndex(args, 0);
         return program != nullptr && CFGetTypeID(program) == CFStringGetTypeID() &&
                CFStringHasSuffix(static_cast<CFStringRef>(program), suffix) != 0;
@@ -348,7 +348,7 @@ static void testAutoStartEnable() {
     TEST("setAutoStart(true): Label is the bundle identifier");
     EXPECT(agent.stringIs(CFSTR("Label"), CFSTR("com.tinkernorth.satellite")));
 
-    TEST("setAutoStart(true): ProgramArguments points at the satellite binary");
+    TEST("setAutoStart(true): ProgramArguments is the satellite binary and nothing after it");
     EXPECT(agent.programEndsWith(CFSTR("/satellite")));
 
     TEST("setAutoStart(true): runs at load, no keep-alive");
