@@ -6,7 +6,8 @@ Satellite Architecture Laws Gate (Laws A1-A9).
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
-ratchets, web ES-module / CSP hygiene, and no source that nothing builds.
+ratchets, web ES-module / CSP hygiene, a test guard that covers what src/ can do
+to the PC, and no source that nothing builds.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -255,6 +256,49 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/app/screen_service_host.cpp": 1046,
     "src/net/screen_sender.cpp": 763,
 }
+
+# ── Law A8 constants ─────────────────────────────────────────────────────────
+# What acts on the PC beyond the program that calls it. tests/hermetic_*.cpp refuses each of these
+# that src/ has to a test, or answers it without the PC, and test_hermetic_refusals tries it.
+# Not here: what ends with the program (a power request, a timer's resolution), and what
+# hermetic_account.cpp takes away whole (the registry, the folders, a Linux desktop's session).
+PC_CALLS = tuple(
+    """
+    SetDisplayConfig ChangeDisplaySettingsA ChangeDisplaySettingsW ChangeDisplaySettingsExA
+    ChangeDisplaySettingsExW CM_Enable_DevNode CM_Disable_DevNode CM_Request_Device_EjectW
+    CM_Get_Device_Interface_List_SizeW SwDeviceCreate DiInstallDriverW
+    SendInput keybd_event mouse_event SetCursorPos ClipCursor BlockInput InjectTouchInput
+    CreateSyntheticPointerDevice RegisterHotKey CreateMutexA CreateMutexW
+    OpenClipboard MessageBoxA MessageBoxW TrackPopupMenu Shell_NotifyIconA Shell_NotifyIconW
+    ShellExecuteA ShellExecuteW ShellExecuteExA ShellExecuteExW
+    CreateProcessA CreateProcessW CreateProcessAsUserW WinExec TerminateProcess
+    OpenSCManagerA OpenSCManagerW WinHttpOpen InternetOpenA InternetOpenW URLDownloadToFileW
+    SetSuspendState SetSystemPowerState ExitWindowsEx InitiateSystemShutdownExW LockWorkStation
+    SystemParametersInfoA SystemParametersInfoW SetSystemTime SetLocalTime
+    PostMessageA PostMessageW SendMessageA SendMessageW SendMessageTimeoutA SendMessageTimeoutW
+    SendNotifyMessageA SendNotifyMessageW SetForegroundWindow ShowWindow ShowWindowAsync
+    CGEventPost CGWarpMouseCursorPosition CGDisplaySetDisplayMode CGConfigureDisplayWithDisplayMode
+    AudioHardwareCreateProcessTap IOPMSleepSystem
+    """.split()
+)
+# Words that mean other things as well, so these count as calls only, and not as a member's name.
+PC_CALLS_OF_ONE_WORD = tuple(
+    """
+    posix_spawn posix_spawnp execv execvp execvpe execve execl execlp execle system popen
+    kill killpg
+    """.split()
+)
+PC_CALL_RE = re.compile(
+    rf"\b(?:{'|'.join(PC_CALLS)})\b|(?<![\w.>])(?:{'|'.join(PC_CALLS_OF_ONE_WORD)})(?=\s*\()"
+)
+# A class or a service the system has, whose name may be a part of a longer one.
+PC_CLASSES = tuple(
+    """
+    MMDeviceEnumerator PolicyConfigClient DestinationList ToastNotificationManager
+    GraphicsCaptureItem
+    CGVirtualDisplay NSPasteboard NSStatusBar NSWorkspace SMAppService UNUserNotificationCenter
+    """.split()
+)
 
 # ── Law A9 constants ─────────────────────────────────────────────────────────
 SOURCE_EXTS = {".cpp", ".cc", ".c", ".mm", ".m"}
@@ -744,6 +788,24 @@ def check_law_a5(root: Path, errors: list[str]) -> None:
             errors.append(f"[A5] stale FILE_LOC_RATCHET entry (file missing or outside scope): {rel}")
 
 
+def pc_acts_in(text: str) -> set[str]:
+    """The PC_CALLS and PC_CLASSES that code has. Its strings count: some are looked up by name."""
+    cleaned = strip_cpp(text, strip_strings=False)
+    return set(PC_CALL_RE.findall(cleaned)) | {name for name in PC_CLASSES if name in cleaned}
+
+
+def check_law_a8(root: Path, errors: list[str]) -> None:
+    """Law A8: a test program is kept from every call of src/ that acts on the whole PC."""
+    guards = sorted((root / "tests").glob("hermetic_*.cpp"))
+    guarded = pc_acts_in("\n".join(g.read_text(encoding="utf-8", errors="replace") for g in guards))
+    for f in iter_cpp_files(root / "src"):
+        for name in sorted(pc_acts_in(f.read_text(encoding="utf-8", errors="replace")) - guarded):
+            errors.append(
+                f"[A8] {rel_posix(f, root)}: {name} acts on the whole PC, and tests/hermetic_desktop.cpp "
+                f"does not keep a test from it"
+            )
+
+
 def check_law_a9(root: Path, errors: list[str]) -> None:
     """Law A9: every source belongs to a target, and every header is included."""
     cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
@@ -898,7 +960,15 @@ def run_self_test() -> int:
     cycles = find_js_import_cycles({"a.js": ["b.js"], "b.js": ["a.js"]})
     assert len(cycles) == 1 and cycles[0] == ["a.js", "b.js", "a.js"]
 
-    # 7. A repository in small: law A9 names what nothing builds.
+    # 7. What acts on the PC is seen as a call, as an address and by its name in quotes; a comment,
+    # a member of that name and a longer name are not it.
+    acts = pc_acts_in(
+        'notify = Shell_NotifyIconW; find(module, "SetSuspendState"); ::kill(pid, 9); // MessageBoxW(0)\n'
+        'child.kill(); overkill(1); kill = "system"; CoCreateInstance(kPolicyConfigClientClsid, 0);\n'
+    )
+    assert acts == {"Shell_NotifyIconW", "SetSuspendState", "kill", "PolicyConfigClient"}, acts
+
+    # 8. A repository in small: laws A8 and A9 name what is unguarded and what nothing builds.
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
 
@@ -912,10 +982,13 @@ def run_self_test() -> int:
             return errors
 
         write("CMakeLists.txt", "add(src/a.cpp) # src/old.cpp\nforeach(t IN ITEMS test_a)\n")
-        write("src/a.cpp", '#include "a.h"\n')
+        write("src/a.cpp", '#include "a.h"\nvoid f() { PostMessageW(0, 0, 0, 0); }\n')
         write("src/a.h", "")
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
+        assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"
+        write("tests/hermetic_desktop.cpp", 'take("PostMessageW");\n')
+        assert broken(check_law_a8) == []
         assert broken(check_law_a9) == [
             "[A9] tests/hermetic_desktop.cpp: no target builds it. Give it one, or delete it"
         ]
@@ -928,7 +1001,7 @@ def run_self_test() -> int:
             "[A9] tools/unused.h",
         ]
 
-    print("check_architecture_laws.py --self-test: OK (7/7 assertions passed)")
+    print("check_architecture_laws.py --self-test: OK (8/8 assertions passed)")
     return 0
 
 
@@ -947,6 +1020,7 @@ def main() -> int:
     check_law_a4(REPO_ROOT, errors)
     check_law_a5(REPO_ROOT, errors)
     check_law_a6(REPO_ROOT, errors)
+    check_law_a8(REPO_ROOT, errors)
     check_law_a9(REPO_ROOT, errors)
 
     if errors:
@@ -959,6 +1033,7 @@ def main() -> int:
         f"architecture laws: OK (A1 DAG, A2 OS #ifdef, A3 0-friend/0-zombie/single-Win-owner, "
         f"A4 0 hot-path locks [{len(HOT_PATH_FILES)} files], A5 shrink-only LOC ratchet "
         f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene, "
+        f"A8 0 acts on the PC open to a test, "
         f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt])"
     )
     return 0

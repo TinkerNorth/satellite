@@ -18,7 +18,7 @@ namespace satellite::test {
 
 namespace {
 
-[[noreturn]] void refuse(const std::string& act, const char* call) {
+[[noreturn]] void refuse(const std::string& act, const std::string& call) {
     endRun(("a test must not " + act + " (" + call + ")").c_str());
 }
 
@@ -175,6 +175,7 @@ constexpr std::array REFUSED = {
     Refused{L"user32.dll", "CreateSyntheticPointerDevice", "use a pen on the desktop"},
     Refused{L"user32.dll", "OpenClipboard", "touch the clipboard"},
     Refused{L"user32.dll", "MessageBoxW", "open anything on the desktop"},
+    Refused{L"user32.dll", "TrackPopupMenu", "open anything on the desktop"},
     Refused{L"shell32.dll", "Shell_NotifyIconW", "put an icon beside the clock"},
     Refused{L"shell32.dll", "ShellExecuteW", "open anything on the desktop"},
     Refused{L"shell32.dll", "ShellExecuteExA", "open anything on the desktop"},
@@ -314,6 +315,11 @@ SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 #ifdef __APPLE__
 #include <libproc.h>
 #include <objc/runtime.h>
+
+#include <array>
+#include <cstddef>
+#include <string_view>
+#include <utility>
 #endif
 
 namespace satellite::test {
@@ -369,27 +375,60 @@ bool isOwnProgram(pid_t pid) {
     return path.starts_with(std::filesystem::canonical(ownFolder(), error).native());
 }
 
-id refuseMonitor(id /*self*/, SEL /*how*/, id /*descriptor*/) {
-    refuse("add a monitor to this Mac", "CGVirtualDisplay");
+// What Satellite asks the Mac's classes for. One way stays open: NSWorkspace starts an application
+// by its path, and test_mac_screen_ports has one of its own.
+struct RefusedMethod {
+    const char* type;
+    const char* method;
+    bool isOfClass; // and not of its objects
+    const char* act;
+};
+constexpr std::array REFUSED_METHODS = {
+    RefusedMethod{"CGVirtualDisplay", "initWithDescriptor:", false, "add a monitor to this Mac"},
+    RefusedMethod{"NSPasteboard", "generalPasteboard", true, "touch the clipboard"},
+    RefusedMethod{"NSStatusBar", "systemStatusBar", true, "put an icon beside the clock"},
+    RefusedMethod{"NSWorkspace", "openURL:", false, "open anything on the desktop"},
+    RefusedMethod{"NSWorkspace", "openURL:configuration:completionHandler:", false,
+                  "open anything on the desktop"},
+    RefusedMethod{"SMAppService", "mainAppService", true, "change what starts with the Mac"},
+    RefusedMethod{"UNUserNotificationCenter", "currentNotificationCenter", true,
+                  "show a notification"},
+};
+
+std::string nameOf(const RefusedMethod& refused) {
+    return std::string(refused.type) + " " + refused.method;
 }
 
-// Null in a program that has not loaded the library, which then has no monitor to add either.
+template <size_t WHICH> id refuseMethod(id /*self*/, SEL /*method*/) {
+    refuse(REFUSED_METHODS[WHICH].act, nameOf(REFUSED_METHODS[WHICH]));
+}
+
+// Null in a program that has not loaded the library, which then has none of these classes.
 template <typename Function> Function* loaded(const char* name) {
     return reinterpret_cast<Function*>(dlsym(RTLD_DEFAULT, name));
 }
 
-// CI asks for a real one, on a runner whose desktop is nobody's.
-void refuseMonitors() {
-    if (environmentValue("SATELLITE_TEST_REAL_DISPLAY")) return;
+template <size_t... WHICH> void refuseMethods(std::index_sequence<WHICH...> /*all*/) {
     auto* const lookUp = loaded<decltype(objc_lookUpClass)>("objc_lookUpClass");
+    auto* const classOf = loaded<decltype(object_getClass)>("object_getClass");
     auto* const selector = loaded<decltype(sel_registerName)>("sel_registerName");
     auto* const replace = loaded<decltype(class_replaceMethod)>("class_replaceMethod");
-    if (lookUp == nullptr || selector == nullptr || replace == nullptr) return;
-    const Class monitor = lookUp("CGVirtualDisplay");
-    if (monitor == nullptr) return;
-    replace(monitor, selector("initWithDescriptor:"), reinterpret_cast<IMP>(&refuseMonitor),
-            "@@:@");
+    if (lookUp == nullptr || classOf == nullptr || selector == nullptr || replace == nullptr) {
+        return;
+    }
+    // CI asks for a real one, on a runner whose desktop is nobody's.
+    const bool mayAddMonitors = environmentValue("SATELLITE_TEST_REAL_DISPLAY").has_value();
+    const auto refuseOne = [&](const RefusedMethod& refused, IMP standIn) {
+        const Class type = lookUp(refused.type);
+        if (type == nullptr) return;
+        if (mayAddMonitors && std::string_view(refused.type) == "CGVirtualDisplay") return;
+        const Class answers = refused.isOfClass ? classOf(reinterpret_cast<id>(type)) : type;
+        replace(answers, selector(refused.method), standIn, "@@:");
+    };
+    (refuseOne(REFUSED_METHODS[WHICH], reinterpret_cast<IMP>(&refuseMethod<WHICH>)), ...);
 }
+
+void refuseClasses() { refuseMethods(std::make_index_sequence<REFUSED_METHODS.size()>{}); }
 
 #else
 
@@ -400,7 +439,7 @@ bool isOwnProgram(pid_t pid) {
            waitid(P_PID, static_cast<id_t>(pid), &state, WEXITED | WNOHANG | WNOWAIT) == 0;
 }
 
-void refuseMonitors() {}
+void refuseClasses() {}
 
 #endif
 
@@ -411,7 +450,7 @@ void takeTheDesktop() {
                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared != MAP_FAILED) aChildTried = new (shared) std::atomic<bool>(false);
     static const LastLook lastLook;
-    refuseMonitors();
+    refuseClasses();
 }
 
 } // namespace
@@ -423,7 +462,8 @@ std::vector<std::string> refusals() {
     std::vector<std::string> names = {"posix_spawn", "posix_spawnp", "execv",  "execvp",
                                       "execve",      "execl",        "execlp", "kill"};
 #ifdef __APPLE__
-    names.insert(names.end(), {"CGVirtualDisplay", "IOPMSleepSystem"});
+    names.insert(names.end(), {"AudioHardwareCreateProcessTap", "IOPMSleepSystem"});
+    for (const RefusedMethod& refused : REFUSED_METHODS) names.push_back(nameOf(refused));
 #endif
     return names;
 }
@@ -464,9 +504,12 @@ int kill(pid_t pid, int sig) {
 }
 
 #ifdef __APPLE__
-// CoreGraphics' and IOKit's, whose headers a test program does without.
+// CoreGraphics', CoreAudio's and IOKit's, whose headers a test program does without.
 void CGEventPost(uint32_t /*tap*/, void* /*event*/) {
     satellite::test::injected.fetch_add(1, std::memory_order_relaxed);
+}
+int AudioHardwareCreateProcessTap(void* /*description*/, uint32_t* /*tap*/) {
+    refuse("listen to the Mac's sound", "AudioHardwareCreateProcessTap");
 }
 int IOPMSleepSystem(uint32_t /*port*/) { refuse("put the Mac to sleep", "IOPMSleepSystem"); }
 #endif

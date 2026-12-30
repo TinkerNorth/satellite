@@ -3755,7 +3755,8 @@ satellite_add_pure_test(test_hermetic_refusals tests/test_hermetic_refusals.cpp)
 if(WIN32)
     target_link_libraries(test_hermetic_refusals PRIVATE cfgmgr32 ole32 runtimeobject shell32 uuid winhttp)
 elseif(APPLE)
-    target_link_libraries(test_hermetic_refusals PRIVATE "-framework CoreGraphics" objc)
+    target_link_libraries(test_hermetic_refusals PRIVATE "-framework AppKit" "-framework CoreGraphics"
+        "-framework ServiceManagement" "-framework UserNotifications" objc)
 endif()
 add_test(NAME hermetic_refusals_each COMMAND ${CMAKE_COMMAND}
     -DPROGRAM=$<TARGET_FILE:test_hermetic_refusals>

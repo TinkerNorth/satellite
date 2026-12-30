@@ -203,6 +203,8 @@ constexpr std::array DESKTOP = std::to_array<Act>({
      [] { return find(L"user32.dll", "CreateSyntheticPointerDevice"); }},
     {"OpenClipboard", [] { return number(OpenClipboard(nobodys())); }},
     {"MessageBoxW", [] { return number(MessageBoxW(nobodys(), L"", L"", MB_OK)); }},
+    {"TrackPopupMenu",
+     [] { return number(TrackPopupMenu(nullptr, 0, 0, 0, 0, nobodys(), nullptr)); }},
     {"Shell_NotifyIconW", &putAnIcon},
     {"ShellExecuteW",
      [] {
@@ -262,12 +264,20 @@ int64_t letAChildTry() {
 }
 
 #ifdef __APPLE__
-extern "C" int IOPMSleepSystem(uint32_t port); // IOKit's, which this does without
+// CoreAudio's and IOKit's, which this does without.
+extern "C" int AudioHardwareCreateProcessTap(void* description, uint32_t* tap);
+extern "C" int IOPMSleepSystem(uint32_t port);
 
-int64_t addAMonitor() { // CoreGraphics makes none without a descriptor
-    const id monitor = class_createInstance(objc_lookUpClass("CGVirtualDisplay"), 0);
-    auto* const init = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend);
-    return init(monitor, sel_registerName("initWithDescriptor:"), nullptr) != nullptr ? 1 : 0;
+// With nothing for each thing it takes.
+int64_t ask(id object, const char* method) {
+    auto* const send = reinterpret_cast<id (*)(id, SEL, id, id, id)>(objc_msgSend);
+    return send(object, sel_registerName(method), nullptr, nullptr, nullptr) != nullptr ? 1 : 0;
+}
+int64_t askClass(const char* type, const char* method) {
+    return ask(reinterpret_cast<id>(objc_lookUpClass(type)), method);
+}
+int64_t askObject(const char* type, const char* method) {
+    return ask(class_createInstance(objc_lookUpClass(type), 0), method);
 }
 #endif
 
@@ -282,8 +292,20 @@ constexpr std::array DESKTOP = std::to_array<Act>({
     {"a child that starts one", &letAChildTry},
     {"kill", [] { return int64_t{kill(getppid(), SIGURG)}; }}, // which a program ignores
 #ifdef __APPLE__
-    {"CGVirtualDisplay", &addAMonitor},
+    {"AudioHardwareCreateProcessTap",
+     [] { return int64_t{AudioHardwareCreateProcessTap(nullptr, nullptr)}; }},
     {"IOPMSleepSystem", [] { return int64_t{IOPMSleepSystem(0)}; }},
+    {"CGVirtualDisplay initWithDescriptor:",
+     [] { return askObject("CGVirtualDisplay", "initWithDescriptor:"); }},
+    {"NSPasteboard generalPasteboard",
+     [] { return askClass("NSPasteboard", "generalPasteboard"); }},
+    {"NSStatusBar systemStatusBar", [] { return askClass("NSStatusBar", "systemStatusBar"); }},
+    {"NSWorkspace openURL:", [] { return askObject("NSWorkspace", "openURL:"); }},
+    {"NSWorkspace openURL:configuration:completionHandler:",
+     [] { return askObject("NSWorkspace", "openURL:configuration:completionHandler:"); }},
+    {"SMAppService mainAppService", [] { return askClass("SMAppService", "mainAppService"); }},
+    {"UNUserNotificationCenter currentNotificationCenter",
+     [] { return askClass("UNUserNotificationCenter", "currentNotificationCenter"); }},
 #endif
 });
 
