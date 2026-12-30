@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// See hermetic.h. A test program talks to this PC only, through ports the system picked. A packet,
-// a connection or a name lookup that would leave the PC ends the run and names the test, and so
-// does listening on a port a real program may own, Satellite's among them. The program's own calls
-// come here: on Windows through its import table, elsewhere because it has these names first.
+// See hermetic.h. A test program talks to this PC only, and hears this PC only, through ports the
+// system picked. A packet, a connection or a name lookup that would leave the PC ends the run and
+// names the test, and so does listening on another address, or on a port a real program may own,
+// Satellite's among them. The program's own calls come here: on Windows through its import table,
+// elsewhere because it has these names first.
 #include "before_static_objects.h"
 #include "hermetic.h"
 #include "net/net_compat.h"
 #include "test_watch.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -17,6 +20,7 @@
 #include <mswsock.h>
 #else
 #include <dlfcn.h>
+#include <net/if.h>
 #endif
 
 namespace {
@@ -65,11 +69,24 @@ void mayTalk(SOCKET from, const sockaddr* to) {
     endRun("a test must not reach " + named(to));
 }
 
-void mayListen(const sockaddr* at) {
-    if (at->sa_family != AF_INET && at->sa_family != AF_INET6) return;
-    // Both families keep the port in the same place.
-    const uint16_t port = ntohs(reinterpret_cast<const sockaddr_in*>(at)->sin_port);
-    if (port == 0 || port >= FIRST_PICKED_PORT) return;
+bool isNetwork(const sockaddr* at) { return at->sa_family == AF_INET || at->sa_family == AF_INET6; }
+
+// Both families keep it in the same place.
+uint16_t portOf(const sockaddr* at) {
+    return ntohs(reinterpret_cast<const sockaddr_in*>(at)->sin_port);
+}
+
+bool isEveryAddress(const sockaddr* at) {
+    if (at->sa_family == AF_INET) {
+        return reinterpret_cast<const sockaddr_in*>(at)->sin_addr.s_addr == htonl(INADDR_ANY);
+    }
+    return IN6_IS_ADDR_UNSPECIFIED(&reinterpret_cast<const sockaddr_in6*>(at)->sin6_addr) != 0;
+}
+
+void mayListen(SOCKET socket, const sockaddr* at) {
+    const uint16_t port = portOf(at);
+    const bool isPicked = port == 0 || port >= FIRST_PICKED_PORT;
+    if (isPicked && (isEveryAddress(at) || staysHere(socket, at))) return;
     endRun("a test must not listen on " + named(at));
 }
 
@@ -106,9 +123,31 @@ int WSAAPI connectHere(SOCKET from, const sockaddr* to, int toSize) {
     return realConnect(from, to, toSize);
 }
 
-int WSAAPI bindPicked(SOCKET socket, const sockaddr* at, int atSize) {
-    mayListen(at);
-    return realBind(socket, at, atSize);
+std::array<std::atomic<bool>, 65536> alone{}; // by port
+
+// Windows asks the person about a program that other machines can reach, and keeps the answer as a
+// firewall rule. So every address of the PC becomes the one that is its own.
+int WSAAPI bindHere(SOCKET socket, const sockaddr* at, int atSize) {
+    if (!isNetwork(at)) return realBind(socket, at, atSize);
+    mayListen(socket, at);
+    BOOL asked = FALSE;
+    int size = sizeof(asked);
+    getsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&asked), &size);
+
+    sockaddr_storage here{};
+    std::memcpy(&here, at, std::min(static_cast<size_t>(atSize), sizeof(here)));
+    if (isEveryAddress(at) && at->sa_family == AF_INET) {
+        reinterpret_cast<sockaddr_in&>(here).sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (isEveryAddress(at)) {
+        reinterpret_cast<sockaddr_in6&>(here).sin6_addr = in6addr_loopback;
+    }
+    auto* const address = reinterpret_cast<sockaddr*>(&here);
+    const int failed = realBind(socket, address, atSize);
+    const int error = WSAGetLastError();
+    getsockname(socket, address, &atSize); // on a failure, still the port that was asked for
+    alone[portOf(address)] = asked != FALSE;
+    WSASetLastError(error);
+    return failed;
 }
 
 INT WSAAPI lookUpHere(PCSTR name, PCSTR service, const ADDRINFOA* hints, PADDRINFOA* found) {
@@ -142,13 +181,15 @@ void replaceImports() {
     using satellite::test::replaceImport;
     realSendTo = replaceImport(L"ws2_32.dll", "sendto", &sendToHere);
     realConnect = replaceImport(L"ws2_32.dll", "connect", &connectHere);
-    realBind = replaceImport(L"ws2_32.dll", "bind", &bindPicked);
+    realBind = replaceImport(L"ws2_32.dll", "bind", &bindHere);
     realLookUp = replaceImport(L"ws2_32.dll", "getaddrinfo", &lookUpHere);
     realIoctl = replaceImport(L"ws2_32.dll", "WSAIoctl", &ioctlHere);
 }
 void takeTheNetwork() { satellite::test::orEndRun(&replaceImports); }
 
 } // namespace
+
+bool satellite::test::askedAlone(uint16_t port) noexcept { return alone[port]; }
 
 #else
 
@@ -166,6 +207,21 @@ decltype(&::sendmmsg) realSendMany = nullptr;
 template <typename Function> void find(Function*& systems, const char* name) {
     systems = reinterpret_cast<Function*>(dlsym(RTLD_NEXT, name));
 }
+
+// Whatever address the socket is bound to then, nothing from another machine reaches it, and
+// nothing it sends reaches one.
+#ifdef __linux__
+bool keepHere(int fd, int /*family*/) {
+    return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) == 0;
+}
+#else
+bool keepHere(int fd, int family) {
+    const unsigned int here = if_nametoindex("lo0");
+    return family == AF_INET6
+               ? setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &here, sizeof(here)) == 0
+               : setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &here, sizeof(here)) == 0;
+}
+#endif
 
 // Not at the first call: some tests count what a thread allocates, and finding them may.
 void takeTheNetwork() {
@@ -209,7 +265,10 @@ int connect(int fd, const sockaddr* addr, socklen_t len) {
 }
 
 int bind(int fd, const sockaddr* addr, socklen_t len) {
-    mayListen(addr);
+    if (isNetwork(addr)) {
+        mayListen(fd, addr);
+        if (!keepHere(fd, addr->sa_family)) endRun("a socket of this test cannot be kept here");
+    }
     return realBind(fd, addr, len);
 }
 

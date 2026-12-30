@@ -7,6 +7,7 @@
 #include "test_env.h"
 #include "test_util.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -17,6 +18,7 @@
 #include <mmdeviceapi.h>
 #include <shlobj.h>
 #else
+#include <net/if.h>
 #include <pwd.h>
 #endif
 
@@ -108,6 +110,67 @@ void testTheAccount() {
 
 #endif
 
+sockaddr_in at(const char* address, uint16_t port) {
+    sockaddr_in out{};
+    out.sin_family = AF_INET;
+    out.sin_port = htons(port);
+    inet_pton(AF_INET, address, &out.sin_addr);
+    return out;
+}
+
+SOCKET datagrams() { return socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); }
+
+int64_t listenOn(const char* address, uint16_t port) {
+    const sockaddr_in to = at(address, port);
+    return bind(datagrams(), reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+}
+
+#ifdef SATELLITE_TEST_NETWORK_UNGUARDED
+bool hearsThisPcOnly() { return true; } // the sanitizer has the network's calls
+#else
+bool hearsThisPcOnly() {
+    netInit();
+    const SOCKET everywhere = datagrams();
+    const sockaddr_in any = at("0.0.0.0", 0);
+    if (bind(everywhere, reinterpret_cast<const sockaddr*>(&any), sizeof(any)) != 0) return false;
+#ifdef _WIN32
+    sockaddr_in got{};
+    int size = sizeof(got);
+    const bool isKept = getsockname(everywhere, reinterpret_cast<sockaddr*>(&got), &size) == 0 &&
+                        ntohl(got.sin_addr.s_addr) == INADDR_LOOPBACK;
+#elif defined(__linux__)
+    std::array<char, IFNAMSIZ> device{};
+    socklen_t size = device.size();
+    const bool isKept =
+        getsockopt(everywhere, SOL_SOCKET, SO_BINDTODEVICE, device.data(), &size) == 0 &&
+        std::string(device.data()) == "lo";
+#else
+    unsigned int device = 0;
+    socklen_t size = sizeof(device);
+    const bool isKept = getsockopt(everywhere, IPPROTO_IP, IP_BOUND_IF, &device, &size) == 0 &&
+                        device == if_nametoindex("lo0");
+#endif
+    closesocket(everywhere);
+    return isKept;
+}
+#endif
+
+#ifdef _WIN32
+void testThePortClaims() {
+    TEST("a test can tell a port that was asked for alone from one that was not");
+    for (const bool isClaimed : {false, true}) {
+        const SOCKET one = datagrams();
+        if (isClaimed) EXPECT(netClaimPortAlone(one));
+        sockaddr_in here = at("127.0.0.1", 0);
+        int size = sizeof(here);
+        auto* const address = reinterpret_cast<sockaddr*>(&here);
+        EXPECT(bind(one, address, size) == 0 && getsockname(one, address, &size) == 0);
+        EXPECT_EQ(satellite::test::askedAlone(ntohs(here.sin_port)), isClaimed);
+        closesocket(one);
+    }
+}
+#endif
+
 // A static object: made before main and gone after it, when the linker wants it.
 struct Bystander {
     bool isKeptApart = false;
@@ -122,19 +185,9 @@ struct Bystander {
     Bystander(const Bystander&) = delete;
     Bystander& operator=(const Bystander&) = delete;
 
-    void look() { isKeptApart = hasItsOwnAccount() && injectsNothing(); }
+    void look() { isKeptApart = hasItsOwnAccount() && injectsNothing() && hearsThisPcOnly(); }
 };
 const Bystander bystander;
-
-sockaddr_in at(const char* address, uint16_t port) {
-    sockaddr_in out{};
-    out.sin_family = AF_INET;
-    out.sin_port = htons(port);
-    inet_pton(AF_INET, address, &out.sin_addr);
-    return out;
-}
-
-SOCKET datagrams() { return socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); }
 
 // More than a datagram holds, so no system would send it.
 int64_t send(const char* address) {
@@ -146,7 +199,6 @@ int64_t send(const char* address) {
 
 int64_t attempt(const std::string& what) {
     const sockaddr_in elsewhere = at("192.0.2.1", 9);
-    const sockaddr_in notPicked = at("127.0.0.1", 1);
     if (what == "send") return send("192.0.2.1");
     if (what == "broadcast") return send("255.255.255.255");
     if (what == "multicast") return send("224.0.0.251");
@@ -154,9 +206,8 @@ int64_t attempt(const std::string& what) {
         return connect(datagrams(), reinterpret_cast<const sockaddr*>(&elsewhere),
                        sizeof(elsewhere));
     }
-    if (what == "listen") {
-        return bind(datagrams(), reinterpret_cast<const sockaddr*>(&notPicked), sizeof(notPicked));
-    }
+    if (what == "listen") return listenOn("127.0.0.1", 1);
+    if (what == "expose") return listenOn("192.0.2.1", 0); // no address of this PC
     if (what == "lookup") {
         addrinfo* found = nullptr;
         return getaddrinfo("satellite.invalid", nullptr, nullptr, &found);
@@ -187,9 +238,11 @@ int64_t attempt(const std::string& what) {
 
 int main(int argc, char** argv) {
     return satellite::test::runMain("test_hermetic", [argc, argv] {
-        EXPECT(netInit());
         testTheAccount();
+        TEST("a socket bound to every address hears this PC only");
+        EXPECT(hearsThisPcOnly());
 #ifdef _WIN32
+        testThePortClaims();
         testTheDesktop();
 #endif
         TEST("all of it was there before the first static object was made");

@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "cast_loopback.h"
+#include "hermetic.h"
 #include "test_util.h"
 
 using namespace std::chrono_literals;
@@ -352,10 +353,11 @@ void testControllerPortAlone() {
     g_appRunning.store(true, std::memory_order_seq_cst);
     std::thread receiver([&] { receiverThread(svc, client); });
     EXPECT(waitFor([] { return g_listening.load(); }, 30s));
-    const auto takes = [ours](uint32_t address, bool reuse) {
+#ifdef _WIN32
+    EXPECT(satellite::test::askedAlone(ours)); // or a socket that asks for reuse takes it
+#endif
+    const auto takes = [ours](uint32_t address) {
         const SOCKET other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        const int on = reuse ? 1 : 0;
-        setsockopt(other, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
         sockaddr_in to{};
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = htonl(address);
@@ -364,13 +366,8 @@ void testControllerPortAlone() {
         closesocket(other);
         return bound;
     };
-    EXPECT_TELLING(!takes(INADDR_LOOPBACK, false), "port " << ours);
-    EXPECT_TELLING(!takes(INADDR_ANY, false), "port " << ours);
-#ifdef _WIN32
-    // Where a socket that asks for reuse needs nobody's leave.
-    EXPECT_TELLING(!takes(INADDR_LOOPBACK, true), "port " << ours);
-    EXPECT_TELLING(!takes(INADDR_ANY, true), "port " << ours);
-#endif
+    EXPECT_TELLING(!takes(INADDR_LOOPBACK), "port " << ours);
+    EXPECT_TELLING(!takes(INADDR_ANY), "port " << ours);
 
     const auto stop = [&receiver] {
         g_appRunning.store(false, std::memory_order_seq_cst);

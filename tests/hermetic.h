@@ -24,5 +24,9 @@ Function replaceImport(const wchar_t* module, const char* function, Function sta
 // The mouse, key and touch events the program has injected so far. They went nowhere.
 uint64_t injectedInputs() noexcept;
 
+// Whether the program asked for this port for itself alone when it last bound it, or tried to.
+// Every address is this PC's own here, so no second socket on another one can show it.
+bool askedAlone(uint16_t port) noexcept;
+
 } // namespace satellite::test
 #endif

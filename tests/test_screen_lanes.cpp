@@ -8,6 +8,7 @@
 #include "adapters/screen/synthetic_sound.h"
 #include "net/screen_lanes.h"
 #include "net/udp_media_socket.h"
+#include "hermetic.h"
 #include "picture_port_duties.h"
 #include "screen_lane_viewer.h"
 #include "test_env.h"
@@ -680,10 +681,11 @@ void testPortAlone() {
     UdpMediaSocket ours;
     std::string error;
     EXPECT(ours.open(0, error));
-    const auto takes = [&ours](uint32_t address, bool reuse) {
+#ifdef _WIN32
+    EXPECT(satellite::test::askedAlone(ours.port())); // or a socket that asks for reuse takes it
+#endif
+    const auto takes = [&ours](uint32_t address) {
         const SOCKET other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        const int on = reuse ? 1 : 0;
-        setsockopt(other, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
         sockaddr_in to{};
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = htonl(address);
@@ -692,13 +694,8 @@ void testPortAlone() {
         closesocket(other);
         return taken;
     };
-    EXPECT(!takes(INADDR_LOOPBACK, false));
-    EXPECT(!takes(INADDR_ANY, false));
-#ifdef _WIN32
-    // Where a socket that asks for reuse needs nobody's leave.
-    EXPECT(!takes(INADDR_LOOPBACK, true));
-    EXPECT(!takes(INADDR_ANY, true));
-#endif
+    EXPECT(!takes(INADDR_LOOPBACK));
+    EXPECT(!takes(INADDR_ANY));
 
     TEST("and a port somebody holds on one address is taken, and said to be");
     const TestSocket squatter;
@@ -711,6 +708,9 @@ void testPortIsHeld() {
     TEST("a port is said to be held, whoever holds it and however, until it is let go");
     const auto expectHeld = [](uint16_t port) {
         EXPECT_TELLING(netUdpPortIsHeld(port), "taking it gave error " << netTryUdpPort(port));
+#ifdef _WIN32
+        EXPECT(satellite::test::askedAlone(port)); // or one held on another address looks free
+#endif
     };
     const TestSocket onOneAddress;
     expectHeld(onOneAddress.port());
