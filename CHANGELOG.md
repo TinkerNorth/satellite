@@ -140,8 +140,9 @@ settled at protocol 1 to 5 are unchanged.
   and could receive the controllers' packets. Satellite now treats the port as taken,
   shows that it is not listening, and binds it once it is free.
 - Windows: registry texts are read to where they end. An autostart entry with a stray byte
-  behind it showed **Start with Windows** as off, and a game folder that names an
-  environment variable came back with leftovers of the text it was expanded from.
+  behind it showed **Start with Windows** as off, a game folder that names an
+  environment variable came back with leftovers of the text it was expanded from, and
+  leftovers behind the folder of Intel's driver hid its video encoder.
 
 ### Clarified
 

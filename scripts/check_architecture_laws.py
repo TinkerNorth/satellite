@@ -6,8 +6,9 @@ Satellite Architecture Laws Gate (Laws A1-A9).
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
-ratchets, web ES-module / CSP hygiene, a test guard that covers what src/ can do
-to the PC, and no source that nothing builds.
+ratchets, web ES-module / CSP hygiene, one home for what is easy to get wrong, a
+test guard that covers what src/ can do to the PC, and no source that nothing
+builds.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -22,6 +23,7 @@ import posixpath
 import re
 import sys
 import tempfile
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -256,6 +258,23 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/app/screen_service_host.cpp": 1046,
     "src/net/screen_sender.cpp": 763,
 }
+
+# ── Law A7 constants ─────────────────────────────────────────────────────────
+class OneHome(NamedTuple):
+    """Something that was written by hand in several places, and wrong in some of them."""
+
+    pattern: re.Pattern[str]
+    instead: str
+    homes: frozenset[str]
+
+
+ONE_HOME = (
+    OneHome(
+        re.compile(r"\bReg(?:Get|Query)Value\w*"),
+        "registryString and registryDword read the registry",
+        frozenset({"src/platform/windows/win_registry.h"}),
+    ),
+)
 
 # ── Law A8 constants ─────────────────────────────────────────────────────────
 # What acts on the PC beyond the program that calls it. tests/hermetic_*.cpp refuses each of these
@@ -788,6 +807,25 @@ def check_law_a5(root: Path, errors: list[str]) -> None:
             errors.append(f"[A5] stale FILE_LOC_RATCHET entry (file missing or outside scope): {rel}")
 
 
+def check_law_a7(root: Path, errors: list[str], rules: tuple[OneHome, ...] = ONE_HOME) -> None:
+    """Law A7: what is easy to get wrong has one home, where it is right and tested."""
+    in_use: set[tuple[OneHome, str]] = set()
+    for f in iter_cpp_files(root / "src"):
+        rel = rel_posix(f, root)
+        cleaned = strip_cpp(f.read_text(encoding="utf-8", errors="replace"), strip_strings=True)
+        for rule in rules:
+            for m in rule.pattern.finditer(cleaned):
+                if rel in rule.homes:
+                    in_use.add((rule, rel))
+                    continue
+                lineno = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(f"[A7] {rel}:{lineno}: '{m.group(0)}' by hand: {rule.instead}")
+    for rule in rules:
+        for rel in sorted(rule.homes):
+            if (rule, rel) not in in_use:
+                errors.append(f"[A7] {rel}: has none of '{rule.pattern.pattern}'; take it off ONE_HOME")
+
+
 def pc_acts_in(text: str) -> set[str]:
     """The PC_CALLS and PC_CLASSES that code has. Its strings count: some are looked up by name."""
     cleaned = strip_cpp(text, strip_strings=False)
@@ -968,7 +1006,8 @@ def run_self_test() -> int:
     )
     assert acts == {"Shell_NotifyIconW", "SetSuspendState", "kill", "PolicyConfigClient"}, acts
 
-    # 8. A repository in small: laws A8 and A9 name what is unguarded and what nothing builds.
+    # 8. A repository in small: laws A7 to A9 name what is done by hand, what is unguarded and what
+    # nothing builds.
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
 
@@ -983,7 +1022,19 @@ def run_self_test() -> int:
 
         write("CMakeLists.txt", "add(src/a.cpp) # src/old.cpp\nforeach(t IN ITEMS test_a)\n")
         write("src/a.cpp", '#include "a.h"\nvoid f() { PostMessageW(0, 0, 0, 0); }\n')
-        write("src/a.h", "")
+        write("src/a.h", "// no Hand made here\n\nvoid g() { HandMade(); }\n")
+        by_hand = re.compile(r"\bHand\w+")
+        for homes, wanted in (
+            ({"src/a.h"}, []),
+            (set(), ["[A7] src/a.h:3: 'HandMade' by hand: use the helper"]),
+            (
+                {"src/a.h", "src/a.cpp"},
+                [r"[A7] src/a.cpp: has none of '\bHand\w+'; take it off ONE_HOME"],
+            ),
+        ):
+            errors: list[str] = []
+            check_law_a7(root, errors, (OneHome(by_hand, "use the helper", frozenset(homes)),))
+            assert errors == wanted, errors
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"
@@ -1020,6 +1071,7 @@ def main() -> int:
     check_law_a4(REPO_ROOT, errors)
     check_law_a5(REPO_ROOT, errors)
     check_law_a6(REPO_ROOT, errors)
+    check_law_a7(REPO_ROOT, errors)
     check_law_a8(REPO_ROOT, errors)
     check_law_a9(REPO_ROOT, errors)
 
@@ -1033,7 +1085,7 @@ def main() -> int:
         f"architecture laws: OK (A1 DAG, A2 OS #ifdef, A3 0-friend/0-zombie/single-Win-owner, "
         f"A4 0 hot-path locks [{len(HOT_PATH_FILES)} files], A5 shrink-only LOC ratchet "
         f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene, "
-        f"A8 0 acts on the PC open to a test, "
+        f"A7 one home for {len(ONE_HOME)} things, A8 0 acts on the PC open to a test, "
         f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt])"
     )
     return 0

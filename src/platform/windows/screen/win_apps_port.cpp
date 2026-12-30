@@ -521,13 +521,9 @@ void WinAppsPort::setDiscoverLocalGames(bool enabled) {
 namespace {
 
 uint64_t readSteamRunningAppIdReg() noexcept {
-    DWORD val = 0;
-    DWORD sz = sizeof(val);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"RunningAppID",
-                     RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
-        return static_cast<uint64_t>(val);
-    }
-    return 0ULL;
+    return satellite::win::registryDword(HKEY_CURRENT_USER, L"Software\\Valve\\Steam",
+                                         L"RunningAppID")
+        .value_or(0);
 }
 
 struct RunningWinProc {

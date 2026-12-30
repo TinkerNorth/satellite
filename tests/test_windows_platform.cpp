@@ -2,7 +2,6 @@
 // The registry and the profile folders these tests write to are this program's own (hermetic.h).
 #include "../src/platform/windows/config.h"
 #include "../src/platform/windows/ui_access.h"
-#include "../src/platform/windows/install_defaults_registry.h"
 #include "../src/platform/windows/crypto.h"
 #include "../src/net/sha256_util.h"
 #include "../src/net/pairing_keys.h"
@@ -256,17 +255,6 @@ static void testAutoStartEntryOfAnOddByteCount() {
     lifecycle::reconcileAutoStart();
     g_configStore.reset();
     EXPECT(satellite::win::registryString(HKEY_CURRENT_USER, RUN_SUBKEY, L"Satellite") == other);
-}
-
-static void testRegistryStringThatExpandsToLess() {
-    const wchar_t path[] = L"%SATELLITE_TEST_GAMES%\\game";
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"App", L"path", REG_EXPAND_SZ, path, sizeof(path));
-    SetEnvironmentVariableW(L"SATELLITE_TEST_GAMES", L"D:");
-
-    TEST("registryString: a value that expands to less than it was ends where the expansion does");
-    EXPECT(satellite::win::registryString(HKEY_CURRENT_USER, L"App", L"path",
-                                          RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ) == L"D:\\game");
-    SetEnvironmentVariableW(L"SATELLITE_TEST_GAMES", nullptr);
 }
 
 static void testGetExeDir() {
@@ -830,39 +818,6 @@ static void testUiAccess() {
     EXPECT(integrityLevelName(rid).rfind("0x", 0) != 0);
 }
 
-static void testInstallDefaultsRegistry() {
-    const wchar_t* subkey = L"Software\\TinkerNorth\\Satellite\\TestInstallDefaults";
-    RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
-
-    TEST("readInstallDefaults: a missing key reads as no stamp, updates on, crash reports off");
-    const auto missing = installdefaults::readInstallDefaults(HKEY_CURRENT_USER, subkey);
-    EXPECT(missing.stamp.empty());
-    EXPECT(missing.autoCheck);
-    EXPECT(!missing.crashReporting);
-
-    TEST("readInstallDefaults: the installer's values come back as written");
-    HKEY key = nullptr;
-    // Windows' status macros are named outside EXPECT: MinGW builds them by
-    // token pasting, which clang-tidy reads as a literal in no file.
-    const bool created = RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE,
-                                         nullptr, &key, nullptr) == ERROR_SUCCESS;
-    EXPECT(created);
-    const wchar_t stamp[] = L"20261018123456-42";
-    RegSetValueExW(key, L"Stamp", 0, REG_SZ, reinterpret_cast<const BYTE*>(stamp), sizeof(stamp));
-    DWORD off = 0;
-    DWORD on = 1;
-    RegSetValueExW(key, L"AutoCheckUpdates", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&off),
-                   sizeof(off));
-    RegSetValueExW(key, L"CrashReports", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&on),
-                   sizeof(on));
-    RegCloseKey(key);
-    const auto written = installdefaults::readInstallDefaults(HKEY_CURRENT_USER, subkey);
-    EXPECT_EQ(written.stamp, std::string("20261018123456-42"));
-    EXPECT(!written.autoCheck);
-    EXPECT(written.crashReporting);
-    RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
-}
-
 struct TempLogDir {
     std::wstring path;
     TempLogDir() {
@@ -1010,7 +965,6 @@ int main() {
         testAutoStartDisable();
         testAutoStartIdempotent();
         testAutoStartEntryOfAnOddByteCount();
-        testRegistryStringThatExpandsToLess();
         testGetExeDir();
         testGetCurrentDate();
         testHexCodec();
@@ -1026,7 +980,6 @@ int main() {
         testUpdateToast();
         testUpdateToastWithTheRealService();
         testUiAccess();
-        testInstallDefaultsRegistry();
         testFileLoggerFlush();
         return 0;
     });

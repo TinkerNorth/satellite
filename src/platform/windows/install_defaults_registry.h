@@ -1,40 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <winsock2.h>
-#include <windows.h>
-
-#include <string>
-
 #include "core/install_defaults.h"
+#include "platform/windows/win_registry.h"
 #include "platform/windows/win_utf8.h"
 
 namespace installdefaults {
 
 inline const wchar_t* const kRegistrySubkey = L"SOFTWARE\\TinkerNorth\\Satellite\\InstallDefaults";
 
-inline void readSwitch(HKEY key, const wchar_t* name, bool& out) {
-    DWORD value = 0;
-    DWORD size = sizeof(value);
-    if (RegGetValueW(key, nullptr, name, RRF_RT_REG_DWORD, nullptr, &value, &size) ==
-        ERROR_SUCCESS) {
-        out = value != 0;
-    }
-}
-
 inline satellite::InstallDefaults readInstallDefaults(HKEY root, const wchar_t* subkey) {
+    using satellite::win::registryDword;
     satellite::InstallDefaults d;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return d;
-    wchar_t stamp[128] = {};
-    DWORD size = sizeof(stamp);
-    if (RegGetValueW(key, nullptr, L"Stamp", RRF_RT_REG_SZ, nullptr, stamp, &size) ==
-        ERROR_SUCCESS) {
-        d.stamp = satellite::win::wideToUtf8(stamp);
-    }
-    readSwitch(key, L"AutoCheckUpdates", d.autoCheck);
-    readSwitch(key, L"CrashReports", d.crashReporting);
-    RegCloseKey(key);
+    d.stamp = satellite::win::wideToUtf8(satellite::win::registryString(root, subkey, L"Stamp"));
+    d.autoCheck = registryDword(root, subkey, L"AutoCheckUpdates").value_or(d.autoCheck) != 0;
+    d.crashReporting = registryDword(root, subkey, L"CrashReports").value_or(d.crashReporting) != 0;
     return d;
 }
 

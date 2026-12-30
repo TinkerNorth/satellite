@@ -6,6 +6,7 @@
 
 #include "core/screen/win_vpl_lookup.h"
 #include "platform/windows/screen/win_bitstream.h"
+#include "platform/windows/win_registry.h"
 
 #include <d3d10.h>
 #include <vpl/mfximplcaps.h>
@@ -152,31 +153,9 @@ mfxStatus MFX_CDECL vplFree(mfxHDL pthis, mfxFrameAllocResponse* response) {
     return MFX_ERR_NONE;
 }
 
-std::string readRegistryString(HKEY key, const wchar_t* valueName) {
-    DWORD type = 0;
-    DWORD byteSize = 0;
-    if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &byteSize) != ERROR_SUCCESS ||
-        (type != REG_SZ && type != REG_EXPAND_SZ) || byteSize < sizeof(wchar_t) ||
-        byteSize > 32768U) {
-        return {};
-    }
-    std::wstring buf(byteSize / sizeof(wchar_t), L'\0');
-    if (RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()),
-                         &byteSize) != ERROR_SUCCESS) {
-        return {};
-    }
-    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
-    if (type == REG_EXPAND_SZ) {
-        const DWORD expandedLen = ExpandEnvironmentStringsW(buf.c_str(), nullptr, 0);
-        if (expandedLen > 0U && expandedLen <= 32768U) {
-            std::wstring expanded(expandedLen, L'\0');
-            if (ExpandEnvironmentStringsW(buf.c_str(), expanded.data(), expandedLen) > 0U) {
-                while (!expanded.empty() && expanded.back() == L'\0') expanded.pop_back();
-                buf = std::move(expanded);
-            }
-        }
-    }
-    return wideToUtf8(buf);
+std::string driverDirAt(HKEY driver, const wchar_t* valueName) {
+    return wideToUtf8(satellite::win::registryString(driver, nullptr, valueName,
+                                                     RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ));
 }
 
 std::vector<std::string> listDllNamesInDir(const std::string& dirUtf8) {
@@ -240,9 +219,8 @@ UniqueModule loadHardenedIntelRuntime(uint32_t targetDeviceId, std::string& erro
                             hkey == nullptr) {
                             continue;
                         }
-                        std::string vplDir = readRegistryString(hkey, L"DriverStorePathForVPL");
-                        std::string msdkDir =
-                            readRegistryString(hkey, L"DriverStorePathForMediaSDK");
+                        std::string vplDir = driverDirAt(hkey, L"DriverStorePathForVPL");
+                        std::string msdkDir = driverDirAt(hkey, L"DriverStorePathForMediaSDK");
                         RegCloseKey(hkey);
 
                         const bool exact =

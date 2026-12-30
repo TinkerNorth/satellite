@@ -3090,6 +3090,7 @@ endif()
 # software devices and no HIDMaestro driver. It needs elevation: elsewhere it
 # skips, and on GitHub Actions a skip fails.
 if(WIN32)
+    satellite_add_pure_test(test_win_registry tests/test_win_registry.cpp)
     satellite_add_pure_test(test_windows_devnode_probe tests/test_windows_devnode_probe.cpp)
     target_compile_definitions(test_windows_devnode_probe PRIVATE _WIN32_WINNT=0x0A00)
     target_link_libraries(test_windows_devnode_probe PRIVATE cfgmgr32 setupapi advapi32)
