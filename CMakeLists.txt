@@ -1394,8 +1394,8 @@ if(WIN32)
     target_link_libraries(satellite_test_watch PUBLIC dbghelp)
 endif()
 
-# What keeps a test program to itself (tests/hermetic.h). The last lines of this file link it into
-# every one.
+# What keeps a test program to itself (tests/hermetic.h). The end of this file links it into every
+# one.
 add_library(satellite_test_hermetic OBJECT tests/hermetic_account.cpp)
 target_include_directories(satellite_test_hermetic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(WIN32)
@@ -1722,21 +1722,6 @@ elseif(WIN32)
         ws2_32
     )
 endif()
-
-satellite_add_pure_test(test_hermetic tests/test_hermetic.cpp)
-set(forbidden send broadcast multicast connect listen lookup)
-if(WIN32)
-    list(APPEND forbidden onlooker monitors pen sound)
-endif()
-if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
-    set(forbidden "")
-endif()
-foreach(what IN LISTS forbidden)
-    add_test(NAME hermetic_${what}_ends_the_run COMMAND test_hermetic ${what})
-    set_tests_properties(hermetic_${what}_ends_the_run PROPERTIES
-        PASS_REGULAR_EXPRESSION "FAIL .forbidden: ${what}. a test must not"
-        FAIL_REGULAR_EXPRESSION "the person's registry")
-endforeach()
 
 # Two tests that never end: the watch names the case and the function, and the exit code is
 # a failure. MinGW has no PDB, so there the stack is offsets and only the case is held.
@@ -3728,19 +3713,39 @@ endif()
 #   bench_win_capture_latency  measures the PC's own screen, by hand,
 #   test_stuck_on_purpose      has none of the product in it, and is killed, which would leave its
 #                              folder behind.
-get_property(programs DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-list(REMOVE_ITEM programs satellite screen_viewer xinput_monitor bench_win_capture_latency
-    test_stuck_on_purpose)
-foreach(program IN LISTS programs)
-    get_target_property(kind ${program} TYPE)
-    if(kind STREQUAL "EXECUTABLE" AND APPLE)
-        # There the link line alone says whose static objects are made first, and options come
-        # first on it.
-        target_link_options(${program} PRIVATE $<TARGET_OBJECTS:satellite_test_hermetic>)
-        set_property(TARGET ${program} APPEND PROPERTY
-            LINK_DEPENDS $<TARGET_OBJECTS:satellite_test_hermetic>)
-        add_dependencies(${program} satellite_test_hermetic)
-    elseif(kind STREQUAL "EXECUTABLE")
-        target_link_libraries(${program} PRIVATE satellite_test_hermetic)
-    endif()
+function(satellite_keep_programs_to_themselves)
+    get_property(programs DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    list(REMOVE_ITEM programs satellite screen_viewer xinput_monitor bench_win_capture_latency
+        test_stuck_on_purpose)
+    foreach(program IN LISTS programs)
+        get_target_property(kind ${program} TYPE)
+        if(kind STREQUAL "EXECUTABLE" AND APPLE)
+            # There the link line alone says whose static objects are made first, and options come
+            # first on it.
+            target_link_options(${program} PRIVATE $<TARGET_OBJECTS:satellite_test_hermetic>)
+            set_property(TARGET ${program} APPEND PROPERTY
+                LINK_DEPENDS $<TARGET_OBJECTS:satellite_test_hermetic>)
+            add_dependencies(${program} satellite_test_hermetic)
+        elseif(kind STREQUAL "EXECUTABLE")
+            target_link_libraries(${program} PRIVATE satellite_test_hermetic)
+        endif()
+    endforeach()
+endfunction()
+# Once the whole file is read, so that it reaches a program wherever one is added.
+cmake_language(DEFER CALL satellite_keep_programs_to_themselves)
+
+# Behind that call, to fail if it ever misses what comes last.
+satellite_add_pure_test(test_hermetic tests/test_hermetic.cpp)
+set(forbidden send broadcast multicast connect listen lookup)
+if(WIN32)
+    list(APPEND forbidden onlooker monitors pen sound)
+endif()
+if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set(forbidden "")
+endif()
+foreach(what IN LISTS forbidden)
+    add_test(NAME hermetic_${what}_ends_the_run COMMAND test_hermetic ${what})
+    set_tests_properties(hermetic_${what}_ends_the_run PROPERTIES
+        PASS_REGULAR_EXPRESSION "FAIL .forbidden: ${what}. a test must not"
+        FAIL_REGULAR_EXPRESSION "the person's registry")
 endforeach()
