@@ -24,6 +24,10 @@
 #include <pwd.h>
 #include <sys/un.h>
 #endif
+#ifdef __APPLE__
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 
 namespace {
 
@@ -231,6 +235,13 @@ int64_t attempt(const std::string& what) {
         std::string("/nowhere/sway-ipc.sock").copy(theirs.sun_path, sizeof(theirs.sun_path) - 1);
         return connect(socket(AF_UNIX, SOCK_STREAM, 0), reinterpret_cast<const sockaddr*>(&theirs),
                        sizeof(theirs));
+    }
+#endif
+#ifdef __APPLE__
+    if (what == "monitor") { // CoreGraphics makes none without a descriptor
+        const id monitor = class_createInstance(objc_lookUpClass("CGVirtualDisplay"), 0);
+        auto* const start = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend);
+        return start(monitor, sel_registerName("initWithDescriptor:"), nullptr) != nullptr ? 1 : 0;
     }
 #endif
 #ifdef _WIN32

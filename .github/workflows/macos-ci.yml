@@ -94,6 +94,13 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release -j "$(sysctl -n hw.ncpu)"
 
+      # The tests above have stand-ins for it (tests/fake_mac_displays.h), and one that adds a real
+      # monitor is ended (tests/hermetic_desktop.cpp). This desktop is nobody's.
+      - name: Add a real monitor
+        env:
+          SATELLITE_TEST_REAL_DISPLAY: "1"
+        run: build/test_mac_vdisplay
+
       # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
       # starts a Satellite, which does write there.
       - name: The tests left nothing in this account

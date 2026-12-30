@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// See hermetic.h. What a test program does to the PC it runs on, taken at the program's own import
-// table: input is counted and goes nowhere, names that every program on the PC sees become its own,
-// and what no test may do ends the run and names the test. Windows only: the other systems' tests
-// reach a desktop only through the session hermetic_account.cpp takes away.
+// See hermetic.h. What a test program does to the PC it runs on. On Windows it is taken at the
+// program's own import table: input is counted and goes nowhere, names that every program on the PC
+// sees become its own, and what no test may do ends the run and names the test. On Linux a desktop
+// is reached through its session, which hermetic_account.cpp takes away. On macOS the window server
+// is there for every program, and what a test could do to it, a monitor of its own, ends the run.
 #include "before_static_objects.h"
 #include "hermetic.h"
 #include "test_watch.h"
+
+#ifdef _WIN32
 
 #include <winsock2.h>
 #include <windows.h>
@@ -152,3 +155,44 @@ uint64_t injectedInputs() noexcept { return injected.load(std::memory_order_rela
 SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 
 } // namespace satellite::test
+
+#elif defined(__APPLE__)
+
+#include "test_env.h"
+
+#include <dlfcn.h>
+#include <objc/runtime.h>
+
+namespace satellite::test {
+
+namespace {
+
+// Null in a program that has not loaded the library, which then has no desktop to reach either.
+template <typename Function> Function* loaded(const char* name) {
+    return reinterpret_cast<Function*>(dlsym(RTLD_DEFAULT, name));
+}
+
+id refuseMonitor(id /*self*/, SEL /*how*/, id /*descriptor*/) {
+    endRun("a test must not add a monitor to this Mac (CGVirtualDisplay)");
+}
+
+// CI asks for a real one, on a runner whose desktop is nobody's.
+void takeTheDesktop() {
+    if (environmentValue("SATELLITE_TEST_REAL_DISPLAY")) return;
+    auto* const lookUp = loaded<decltype(objc_lookUpClass)>("objc_lookUpClass");
+    auto* const selector = loaded<decltype(sel_registerName)>("sel_registerName");
+    auto* const replace = loaded<decltype(class_replaceMethod)>("class_replaceMethod");
+    if (lookUp == nullptr || selector == nullptr || replace == nullptr) return;
+    const Class monitor = lookUp("CGVirtualDisplay");
+    if (monitor == nullptr) return;
+    replace(monitor, selector("initWithDescriptor:"), reinterpret_cast<IMP>(&refuseMonitor),
+            "@@:@");
+}
+
+} // namespace
+
+SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
+
+} // namespace satellite::test
+
+#endif
