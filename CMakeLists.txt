@@ -1396,11 +1396,8 @@ endif()
 
 # What keeps a test program to itself (tests/hermetic.h). The end of this file links it into every
 # one.
-add_library(satellite_test_hermetic OBJECT tests/hermetic_account.cpp)
+add_library(satellite_test_hermetic OBJECT tests/hermetic_account.cpp tests/hermetic_desktop.cpp)
 target_include_directories(satellite_test_hermetic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-if(WIN32 OR APPLE)
-    target_sources(satellite_test_hermetic PRIVATE tests/hermetic_desktop.cpp)
-endif()
 if(WIN32)
     target_link_libraries(satellite_test_hermetic PUBLIC ws2_32)
 endif()
@@ -3741,23 +3738,16 @@ satellite_add_pure_test(test_hermetic tests/test_hermetic.cpp)
 # What a person's environment may hold, to be gone in the test.
 set_tests_properties(test_hermetic PROPERTIES ENVIRONMENT "DISPLAY=:0;WAYLAND_DISPLAY=wayland-0;\
 SWAYSOCK=/nowhere/sway-ipc.sock;HYPRLAND_INSTANCE_SIGNATURE=theirs;SATELLITE_CONFIG_DIR=theirs")
-set(forbidden send broadcast multicast satellite connect listen expose lookup)
+satellite_add_pure_test(test_hermetic_refusals tests/test_hermetic_refusals.cpp)
 if(WIN32)
-    list(APPEND forbidden onlooker monitors pen sound)
-else()
-    list(APPEND forbidden desktop)
+    target_link_libraries(test_hermetic_refusals PRIVATE cfgmgr32 ole32 runtimeobject shell32 uuid winhttp)
+elseif(APPLE)
+    target_link_libraries(test_hermetic_refusals PRIVATE "-framework CoreGraphics" objc)
 endif()
-if(APPLE)
-    list(APPEND forbidden monitor)
-    target_link_libraries(test_hermetic PRIVATE "-framework CoreGraphics" objc)
-endif()
+add_test(NAME hermetic_refusals_each COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:test_hermetic_refusals>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/try_refusals.cmake)
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
-    set(forbidden "")
     target_compile_definitions(test_hermetic PRIVATE SATELLITE_TEST_NETWORK_UNGUARDED)
+    target_compile_definitions(test_hermetic_refusals PRIVATE SATELLITE_TEST_NETWORK_UNGUARDED)
 endif()
-foreach(what IN LISTS forbidden)
-    add_test(NAME hermetic_${what}_ends_the_run COMMAND test_hermetic ${what})
-    set_tests_properties(hermetic_${what}_ends_the_run PROPERTIES
-        PASS_REGULAR_EXPRESSION "FAIL .forbidden: ${what}. a test must not"
-        FAIL_REGULAR_EXPRESSION "the person's registry")
-endforeach()

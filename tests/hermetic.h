@@ -8,11 +8,16 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace satellite::test {
 
 // The one folder that is the program's own, and gone when it ends. The rest are in it.
 const std::filesystem::path& ownFolder();
+
+// The calls that end the run for what they would do to the PC. test_hermetic_refusals tries each.
+std::vector<std::string> refusals();
 
 #ifdef _WIN32
 

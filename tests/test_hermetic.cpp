@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // hermetic.h from the inside: a test program is given nothing that belongs to the person who runs
-// it. Given a word, the program does one thing no test may do, which has to end the run; CTest
-// reads what the run says of it. None of them would do harm if it were let through.
-#include "core/types.h"
-#include "gamestream/gs_types.h"
+// it. What ends a run is tried in test_hermetic_refusals.cpp.
 #include "hermetic.h"
 #include "net/net_compat.h"
+#include "plain_sockets.h"
 #include "test_env.h"
 #include "test_util.h"
 
@@ -13,25 +11,20 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
-#include <thread>
 #include <vector>
 
 #ifdef _WIN32
-#include <mmdeviceapi.h>
 #include <shlobj.h>
 #else
 #include <net/if.h>
 #include <pwd.h>
-#include <sys/un.h>
-#endif
-#ifdef __APPLE__
-#include <objc/message.h>
-#include <objc/runtime.h>
 #endif
 
 namespace {
 
 namespace fs = std::filesystem;
+using satellite::test::at;
+using satellite::test::datagrams;
 
 bool isOfThisRun(const fs::path& folder) {
     return folder.string().find("satellite-test-") != std::string::npos && fs::is_directory(folder);
@@ -125,21 +118,6 @@ void testTheEnvironment() {
     }
 }
 
-sockaddr_in at(const char* address, uint16_t port) {
-    sockaddr_in out{};
-    out.sin_family = AF_INET;
-    out.sin_port = htons(port);
-    inet_pton(AF_INET, address, &out.sin_addr);
-    return out;
-}
-
-SOCKET datagrams() { return socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); }
-
-int64_t listenOn(const char* address, uint16_t port) {
-    const sockaddr_in to = at(address, port);
-    return bind(datagrams(), reinterpret_cast<const sockaddr*>(&to), sizeof(to));
-}
-
 #ifdef SATELLITE_TEST_NETWORK_UNGUARDED
 bool hearsThisPcOnly() { return true; } // the sanitizer has the network's calls
 #else
@@ -204,72 +182,10 @@ struct Bystander {
 };
 const Bystander bystander;
 
-// More than a datagram holds, so no system would send it.
-int64_t send(const char* address, uint16_t port = 9) {
-    const std::vector<char> tooMuch(70'000);
-    const sockaddr_in to = at(address, port);
-    return sendto(datagrams(), tooMuch.data(), 70'000, 0, reinterpret_cast<const sockaddr*>(&to),
-                  sizeof(to));
-}
-
-int64_t attempt(const std::string& what) {
-    const sockaddr_in elsewhere = at("192.0.2.1", 9);
-    if (what == "send") return send("192.0.2.1");
-    if (what == "broadcast") return send("255.255.255.255");
-    if (what == "multicast") return send("224.0.0.251");
-    if (what == "satellite") return send("127.0.0.1", DEFAULT_UDP_PORT);
-    if (what == "connect") {
-        return connect(datagrams(), reinterpret_cast<const sockaddr*>(&elsewhere),
-                       sizeof(elsewhere));
-    }
-    if (what == "listen") return listenOn("127.0.0.1", satellite::gamestream::DEFAULT_HTTP_PORT);
-    if (what == "expose") return listenOn("192.0.2.1", 0); // no address of this PC
-    if (what == "lookup") {
-        addrinfo* found = nullptr;
-        return getaddrinfo("satellite.invalid", nullptr, nullptr, &found);
-    }
-#ifndef _WIN32
-    if (what == "desktop") { // as a compositor is reached, or a bus
-        sockaddr_un theirs{};
-        theirs.sun_family = AF_UNIX;
-        std::string("/nowhere/sway-ipc.sock").copy(theirs.sun_path, sizeof(theirs.sun_path) - 1);
-        return connect(socket(AF_UNIX, SOCK_STREAM, 0), reinterpret_cast<const sockaddr*>(&theirs),
-                       sizeof(theirs));
-    }
-#endif
-#ifdef __APPLE__
-    if (what == "monitor") { // CoreGraphics makes none without a descriptor
-        const id monitor = class_createInstance(objc_lookUpClass("CGVirtualDisplay"), 0);
-        auto* const start = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend);
-        return start(monitor, sel_registerName("initWithDescriptor:"), nullptr) != nullptr ? 1 : 0;
-    }
-#endif
-#ifdef _WIN32
-    if (what == "onlooker") { // another thread goes on looking while the run is ended
-        std::thread([] {
-            while (hasItsOwnAccount()) continue;
-            satellite::io::stderrWritten(std::fputs("it sees the person's registry\n", stderr));
-        }).detach();
-        return send("192.0.2.1");
-    }
-    if (what == "monitors") return SetDisplayConfig(0, nullptr, 0, nullptr, 0);
-    if (what == "pen") { // found by name, as Satellite finds it
-        const HMODULE user32 = GetModuleHandleW(L"user32.dll");
-        return GetProcAddress(user32, "CreateSyntheticPointerDevice") != nullptr ? 1 : 0;
-    }
-    if (what == "sound") {
-        void* devices = nullptr;
-        return CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                                __uuidof(IMMDeviceEnumerator), &devices);
-    }
-#endif
-    return 0;
-}
-
 } // namespace
 
-int main(int argc, char** argv) {
-    return satellite::test::runMain("test_hermetic", [argc, argv] {
+int main() {
+    return satellite::test::runMain("test_hermetic", [] {
         testTheAccount();
         testTheEnvironment();
         TEST("a socket bound to every address hears this PC only");
@@ -280,10 +196,5 @@ int main(int argc, char** argv) {
 #endif
         TEST("all of it was there before the first static object was made");
         EXPECT(bystander.isKeptApart);
-        if (argc < 2) return;
-        const std::string forbidden = argv[1];
-        TEST("forbidden: " + forbidden);
-        const int64_t answer = attempt(forbidden);
-        EXPECT_TELLING(false, "it was let through: " << answer);
     });
 }
