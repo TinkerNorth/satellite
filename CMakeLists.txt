@@ -2922,9 +2922,9 @@ endif()
 
 # Exercises the Windows-only adapters that don't need a desktop session,
 # ViGEm bus driver, or paired client: JSON helpers, config persistence,
-# HKCU\...\Run autostart, and path utilities. The suite writes to a config
-# directory and an HKCU of its own, so it is safe to run on a developer machine
-# with a Satellite installed as well as in CI.
+# HKCU\...\Run autostart, the TLS certificate pair, and path utilities. The
+# suite writes to a config directory and an HKCU of its own, so it is safe to
+# run on a developer machine with a Satellite installed as well as in CI.
 if(WIN32)
     add_executable(test_windows_platform
         tests/test_windows_platform.cpp
@@ -2936,6 +2936,7 @@ if(WIN32)
         src/platform/windows/file_log.cpp
         src/net/pin_rotation.cpp
         src/net/pairing_keys.cpp
+        src/net/tls.cpp
     )
     target_include_directories(test_windows_platform PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src

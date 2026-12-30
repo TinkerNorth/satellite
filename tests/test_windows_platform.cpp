@@ -8,6 +8,7 @@
 #include "../src/platform/windows/crypto.h"
 #include "../src/net/sha256_util.h"
 #include "../src/net/pairing_keys.h"
+#include "../src/net/tls.h"
 #include "../src/platform/windows/autostart_rule.h"
 #include "../src/platform/windows/tray_menu.h"
 #include "../src/platform/windows/pair_uri.h"
@@ -458,6 +459,24 @@ static void testAtomicWriteFile() {
     EXPECT_EQ(fileHex, satellite::net::sha256Hex("ota-payload"));
     std::error_code ec;
     std::filesystem::remove(unicodeFile, ec);
+}
+
+static void testServerCertUnderANameTheCodePageLacks() {
+    const ScratchConfigDir dir(L"satellite-test-tls-Jos\u00e9-\u65e5\u672c-");
+    if (!dir.ready) return;
+
+    TEST("ensureServerCert: the pair is made beside the config, whatever letters the path has");
+    std::string certPath, keyPath;
+    EXPECT(ensureServerCert(certPath, keyPath));
+    std::error_code ec;
+    EXPECT(std::filesystem::is_regular_file(dir.path / "server-cert.pem", ec));
+    EXPECT(std::filesystem::is_regular_file(dir.path / "server-key.pem", ec));
+    const std::string fingerprint = serverCertSha256Hex();
+    EXPECT_EQ(fingerprint.size(), size_t{64});
+
+    TEST("ensureServerCert: the next start finds that pair instead of making another");
+    EXPECT(ensureServerCert(certPath, keyPath));
+    EXPECT_EQ(serverCertSha256Hex(), fingerprint);
 }
 
 static void testResolvePairingSharedKey() {
@@ -1054,6 +1073,7 @@ int main() {
         testGetCurrentDate();
         testHexCodec();
         testPointerRefusalMessage();
+        testServerCertUnderANameTheCodePageLacks();
         testResolvePairingSharedKey();
         testRunEntryRule();
         testUpdateMenuItem();
