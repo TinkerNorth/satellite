@@ -70,7 +70,7 @@ class OwnAccount {
         root_ = fs::temp_directory_path(error) /
                 (L"satellite-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                  std::to_wstring(ticks.QuadPart));
-        require(fs::create_directory(root_, error), "folder");
+        require(!error && fs::create_directory(root_, error), "folder");
         require(RegLoadAppKeyW((root_ / L"hkcu.dat").c_str(), &hive_, KEY_ALL_ACCESS,
                                REG_PROCESS_APPKEY, 0) == ERROR_SUCCESS &&
                     RegOverridePredefKey(HKEY_CURRENT_USER, hive_) == ERROR_SUCCESS,
@@ -120,7 +120,7 @@ class OwnAccount {
         owner_ = getpid();
         std::error_code error;
         std::string root = (fs::temp_directory_path(error) / "satellite-test-XXXXXX").string();
-        require(mkdtemp(root.data()) != nullptr, "folder");
+        require(!error && mkdtemp(root.data()) != nullptr, "folder");
         root_ = root;
         for (const char* folder : {"tmp", "run"}) {
             require(fs::create_directory(root_ / folder, error), "folder");
