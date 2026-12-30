@@ -24,6 +24,6 @@ void stopHttpServers(HttpServers& servers);
 
 // Each runs one server until it is stopped. `clientApi` is what the admin
 // surface reports as the client API; null when that server is absent.
-void adminHttpThread(httplib::Server& server, RouteServices services,
+void adminHttpThread(httplib::Server& server, const RouteServices& services,
                      const httplib::Server* clientApi);
-void clientApiThread(httplib::SSLServer& server, RouteServices services);
+void clientApiThread(httplib::SSLServer& server, const RouteServices& services);

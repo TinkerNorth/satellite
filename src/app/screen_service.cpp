@@ -36,9 +36,7 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                   wake_.get()},
                  crypto_, waits.silence, waits.udpPortFrees, log),
       poolWakePort_(orderWakeHub_),
-      encodePool_(std::in_place, ports_.encodePoolFactories, &orderWakeHub_),
-      audioSupervisor_(std::in_place), castSupervisor_(std::in_place),
-      pictureSupervisor_(std::in_place), selfCheckRunner_(std::in_place) {
+      encodePool_(std::in_place, ports_.encodePoolFactories, &orderWakeHub_) {
     if (castMediaBridge_) { castMediaBridge_->attachWake(wake_); }
 }
 
