@@ -22,6 +22,7 @@
 #else
 #include <net/if.h>
 #include <pwd.h>
+#include <sys/un.h>
 #endif
 
 namespace {
@@ -96,11 +97,11 @@ void testTheAccount() {
     const passwd* const person = getpwuid(getuid());
     const std::string home = satellite::test::environmentValue("HOME").value_or("");
     EXPECT(hasItsOwnAccount() && person != nullptr && home != person->pw_dir);
-    for (const char* variable : {"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "DISPLAY",
-                                 "WAYLAND_DISPLAY", "SATELLITE_CONFIG_DIR"}) {
-        EXPECT(!satellite::test::environmentValue(variable));
-    }
     EXPECT(isOfThisRun(satellite::test::environmentValue("XDG_RUNTIME_DIR").value_or("")));
+    for (const char* bus : {"DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"}) {
+        const std::string address = satellite::test::environmentValue(bus).value_or("");
+        EXPECT_TELLING(address.starts_with("unix:path=" + home), bus << " " << address);
+    }
 #ifdef __linux__
     passwd entry{};
     passwd* found = nullptr;
@@ -111,6 +112,14 @@ void testTheAccount() {
 }
 
 #endif
+
+void testTheEnvironment() {
+    TEST("nothing of the person's environment is passed on"); // CTest puts these there
+    for (const char* variable : {"DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK",
+                                 "HYPRLAND_INSTANCE_SIGNATURE", "SATELLITE_CONFIG_DIR"}) {
+        EXPECT_TELLING(!satellite::test::environmentValue(variable), variable);
+    }
+}
 
 sockaddr_in at(const char* address, uint16_t port) {
     sockaddr_in out{};
@@ -215,6 +224,15 @@ int64_t attempt(const std::string& what) {
         addrinfo* found = nullptr;
         return getaddrinfo("satellite.invalid", nullptr, nullptr, &found);
     }
+#ifndef _WIN32
+    if (what == "desktop") { // as a compositor is reached, or a bus
+        sockaddr_un theirs{};
+        theirs.sun_family = AF_UNIX;
+        std::string("/nowhere/sway-ipc.sock").copy(theirs.sun_path, sizeof(theirs.sun_path) - 1);
+        return connect(socket(AF_UNIX, SOCK_STREAM, 0), reinterpret_cast<const sockaddr*>(&theirs),
+                       sizeof(theirs));
+    }
+#endif
 #ifdef _WIN32
     if (what == "onlooker") { // another thread goes on looking while the run is ended
         std::thread([] {
@@ -242,6 +260,7 @@ int64_t attempt(const std::string& what) {
 int main(int argc, char** argv) {
     return satellite::test::runMain("test_hermetic", [argc, argv] {
         testTheAccount();
+        testTheEnvironment();
         TEST("a socket bound to every address hears this PC only");
         EXPECT(hearsThisPcOnly());
 #ifdef _WIN32

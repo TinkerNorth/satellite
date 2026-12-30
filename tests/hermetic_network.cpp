@@ -23,6 +23,7 @@
 #else
 #include <dlfcn.h>
 #include <net/if.h>
+#include <sys/un.h>
 #endif
 
 namespace {
@@ -94,9 +95,23 @@ bool isASatellites(uint16_t port) {
     return !picked[port] && std::ranges::find(SATELLITES, port) != SATELLITES.end();
 }
 
+#ifdef _WIN32
+void mayReach(const sockaddr* /*to*/) {} // Satellite for Windows has no such socket
+#else
+// A socket in a folder is another program's door: a compositor's, a bus's, a sound server's.
+void mayReach(const sockaddr* to) {
+    if (to->sa_family != AF_UNIX) return;
+    const auto* const door = reinterpret_cast<const sockaddr_un*>(to);
+    const std::string path(door->sun_path, strnlen(door->sun_path, sizeof(door->sun_path)));
+    if (path.starts_with(satellite::test::ownFolder().native())) return;
+    endRun("a test must not reach " + (path.empty() ? "a socket with no path" : path));
+}
+#endif
+
 // No address: the socket is connected, and that was judged when it was.
 void mayTalk(SOCKET from, const sockaddr* to) {
-    if (to == nullptr || !isNetwork(to)) return;
+    if (to == nullptr) return;
+    if (!isNetwork(to)) return mayReach(to);
     if (staysHere(from, to) && !isASatellites(portOf(to))) return;
     endRun("a test must not reach " + named(to));
 }

@@ -6,10 +6,15 @@
 // every program without being asked. A test that needs a stand-in more finds the means here.
 #pragma once
 
-#ifdef _WIN32
 #include <cstdint>
+#include <filesystem>
 
 namespace satellite::test {
+
+// The one folder that is the program's own, and gone when it ends. The rest are in it.
+const std::filesystem::path& ownFolder();
+
+#ifdef _WIN32
 
 // This program's own calls of a system function go to `standIn` from now on. Returns where they
 // went until now, the system's own or an earlier stand-in; null when the program has none.
@@ -27,6 +32,6 @@ uint64_t injectedInputs() noexcept;
 // Whether the program asked for this port for itself alone when it last bound it, or tried to.
 // Every address is this PC's own here, so no second socket on another one can show it.
 bool askedAlone(uint16_t port) noexcept;
+#endif
 
 } // namespace satellite::test
-#endif

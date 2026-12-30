@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// See hermetic.h. The registry hive, the profile and temporary folders and, on Linux, the desktop
-// session of a test program are its own, and are gone when it ends. A program that cannot have
-// them ends before it can use the person's.
+// See hermetic.h. The registry hive and the profile and temporary folders of a test program are its
+// own, and are gone when it ends. Of the person's environment it is told a short list: a desktop, a
+// bus and a sound server are found through the rest. A program that cannot have this ends before it
+// can use what is the person's.
 #include "before_static_objects.h"
 #include "hermetic.h"
 #include "test_watch.h"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -35,7 +39,45 @@ void require(bool done, const char* what) {
                              " of its own, and would use the person's");
 }
 
+// All a test program is told of the person's environment: what the system needs to run one, and
+// what CI and a sanitizer ask of a test.
+constexpr std::array<std::string_view, 7> KEPT = {"PATH",       "LANG",   "LC_ALL",        "TERM",
+                                                  "SystemRoot", "windir", "GITHUB_ACTIONS"};
+constexpr std::array<std::string_view, 7> KEPT_FAMILIES = {
+    "SATELLITE_TEST_", "ASAN_", "LSAN_", "TSAN_", "UBSAN_", "LLVM_PROFILE_", "GCOV_"};
+
+using Text = fs::path::string_type;
+
+int lower(int letter) { return letter >= 'A' && letter <= 'Z' ? letter + ('a' - 'A') : letter; }
+
+// Windows does not tell capitals apart here.
+bool isKept(const Text& variable) {
+    const auto begins = [&variable](std::string_view name) {
+        return name.size() <= variable.size() &&
+               std::equal(name.begin(), name.end(), variable.begin(),
+                          [](auto one, auto other) { return lower(one) == lower(other); });
+    };
+    return std::ranges::any_of(KEPT_FAMILIES, begins) ||
+           std::ranges::any_of(KEPT, [&](std::string_view name) {
+               return name.size() == variable.size() && begins(name);
+           });
+}
+
 #ifdef _WIN32
+
+void set(const wchar_t* variable, const fs::path& value) {
+    require(_wputenv_s(variable, value.c_str()) == 0, "environment");
+}
+
+std::vector<Text> environmentNames() {
+    std::vector<Text> names;
+    wchar_t* const all = GetEnvironmentStringsW();
+    for (const wchar_t* entry = all; *entry != L'\0'; entry += Text(entry).size() + 1) {
+        names.push_back(Text(entry).substr(0, Text(entry).find(L'=')));
+    }
+    FreeEnvironmentStringsW(all);
+    return names;
+}
 
 struct Folder {
     const wchar_t* variable;
@@ -76,19 +118,17 @@ class OwnAccount {
                                REG_PROCESS_APPKEY, 0) == ERROR_SUCCESS &&
                     RegOverridePredefKey(HKEY_CURRENT_USER, hive_) == ERROR_SUCCESS,
                 "registry");
+        for (const Text& variable : environmentNames()) {
+            if (!variable.empty() && !isKept(variable)) set(variable.c_str(), {});
+        }
         for (const Folder& folder : FOLDERS) {
             const fs::path own = root_ / folder.variable;
-            require(fs::create_directory(own, error) &&
-                        _wputenv_s(folder.variable, own.c_str()) == 0,
-                    "profile folder");
+            require(fs::create_directory(own, error), "profile folder");
+            set(folder.variable, own);
         }
+        set(L"TMP", root_ / L"TEMP");
         realKnownFolder =
             satellite::test::replaceImport(L"shell32.dll", "SHGetKnownFolderPath", &ownKnownFolder);
-        // Of a developer: where their Satellite keeps its config, and where crashes are sent.
-        require(_wputenv_s(L"TMP", (root_ / L"TEMP").c_str()) == 0 &&
-                    _wputenv_s(L"SATELLITE_CONFIG_DIR", L"") == 0 &&
-                    _wputenv_s(L"SENTRY_DSN", L"") == 0,
-                "environment");
     }
 
     // Not back to the person's registry: other threads still run, and other static objects still
@@ -117,12 +157,26 @@ class OwnAccount {
     OwnAccount(const OwnAccount&) = delete;
     OwnAccount& operator=(const OwnAccount&) = delete;
 
+    const fs::path& folder() const { return root_; }
+
   private:
     fs::path root_;
     HKEY hive_ = nullptr;
 };
 
 #else
+
+void set(const char* variable, const std::string& value) {
+    require(setenv(variable, value.c_str(), 1) == 0, "environment");
+}
+
+std::vector<Text> environmentNames() {
+    std::vector<Text> names;
+    for (char** entry = environ; *entry != nullptr; ++entry) {
+        names.push_back(Text(*entry).substr(0, Text(*entry).find('=')));
+    }
+    return names;
+}
 
 class OwnAccount {
   public:
@@ -135,21 +189,17 @@ class OwnAccount {
         for (const char* folder : {"tmp", "run"}) {
             require(fs::create_directory(root_ / folder, error), "folder");
         }
-        const std::string nobody = "unix:path=" + root + "/nobody";
-        const std::string noServer = "unix:" + root + "/nobody"; // named, so none is started
-        const bool said = setenv("HOME", root.c_str(), 1) == 0 &&
-                          setenv("TMPDIR", (root + "/tmp").c_str(), 1) == 0 &&
-                          setenv("XDG_RUNTIME_DIR", (root + "/run").c_str(), 1) == 0 &&
-                          setenv("DBUS_SESSION_BUS_ADDRESS", nobody.c_str(), 1) == 0 &&
-                          setenv("PULSE_SERVER", noServer.c_str(), 1) == 0;
-        require(said, "environment");
-        // The rest follow HOME and the runtime folder, or are the person's display and sound.
-        for (const char* variable :
-             {"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "DISPLAY",
-              "WAYLAND_DISPLAY", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "SATELLITE_CONFIG_DIR",
-              "SENTRY_DSN"}) {
-            require(unsetenv(variable) == 0, "environment");
+        for (const Text& variable : environmentNames()) {
+            if (!isKept(variable)) require(unsetenv(variable.c_str()) == 0, "environment");
         }
+        set("HOME", root);
+        set("TMPDIR", root + "/tmp");
+        set("XDG_RUNTIME_DIR", root + "/run");
+        // A bus and a sound server that are not named are looked for in fixed places, or started.
+        set("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + root + "/nobody");
+        set("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=" + root + "/nobody");
+        set("PULSE_SERVER", "unix:" + root + "/nobody");
+        set("PIPEWIRE_LOG_SYSTEMD", "false"); // it would write to the person's journal
     }
 
     void giveBack() noexcept {
@@ -163,7 +213,7 @@ class OwnAccount {
     OwnAccount(const OwnAccount&) = delete;
     OwnAccount& operator=(const OwnAccount&) = delete;
 
-    const std::string& home() const { return root_.native(); }
+    const fs::path& folder() const { return root_; }
 
   private:
     pid_t owner_ = 0;
@@ -187,6 +237,8 @@ void takeTheAccount() {
 
 SATELLITE_BEFORE_STATIC_OBJECTS(takeTheAccount)
 
+const std::filesystem::path& satellite::test::ownFolder() { return ownAccount().folder(); }
+
 #ifdef __linux__
 // Some of Satellite's Linux code asks the password file where home is, whatever HOME says.
 extern "C" int getpwuid_r(uid_t uid, struct passwd* resultbuf, char* buffer, size_t buflen,
@@ -195,7 +247,7 @@ extern "C" int getpwuid_r(uid_t uid, struct passwd* resultbuf, char* buffer, siz
         reinterpret_cast<decltype(&::getpwuid_r)>(dlsym(RTLD_NEXT, "getpwuid_r"));
     const int error = real(uid, resultbuf, buffer, buflen, result);
     if (error != 0 || *result == nullptr) return error;
-    resultbuf->pw_dir = const_cast<char*>(ownAccount().home().c_str());
+    resultbuf->pw_dir = const_cast<char*>(ownAccount().folder().c_str());
     return 0;
 }
 #endif

@@ -3736,9 +3736,14 @@ cmake_language(DEFER CALL satellite_keep_programs_to_themselves)
 
 # Behind that call, to fail if it ever misses what comes last.
 satellite_add_pure_test(test_hermetic tests/test_hermetic.cpp)
+# What a person's environment may hold, to be gone in the test.
+set_tests_properties(test_hermetic PROPERTIES ENVIRONMENT "DISPLAY=:0;WAYLAND_DISPLAY=wayland-0;\
+SWAYSOCK=/nowhere/sway-ipc.sock;HYPRLAND_INSTANCE_SIGNATURE=theirs;SATELLITE_CONFIG_DIR=theirs")
 set(forbidden send broadcast multicast satellite connect listen expose lookup)
 if(WIN32)
     list(APPEND forbidden onlooker monitors pen sound)
+else()
+    list(APPEND forbidden desktop)
 endif()
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
     set(forbidden "")
