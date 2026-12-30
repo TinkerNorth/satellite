@@ -43,6 +43,7 @@
 #include "vigem_adapter.h"
 
 #include "fake_sound_devices.h"
+#include "fake_win_capture.h"
 #include "hermetic.h"
 #endif
 
@@ -2469,14 +2470,6 @@ void runTheLinuxScreenPorts() {
 void runTheWindowsScreenPorts() {
     using namespace satellite::screen;
     using namespace satellite::screen::win;
-    struct NullPictureSink final : IPictureSink {
-        std::optional<PictureOrder> takeOrder(bool) noexcept override { return std::nullopt; }
-        void onPicture(const EncodedPicture&) noexcept override {}
-        void onCannot() noexcept override {}
-        void onLeftOut() noexcept override {}
-        void onBlocked(bool) noexcept override {}
-        void onFailed(PictureStage, int64_t) noexcept override {}
-    };
     struct CountingSoundSink final : ISoundSink {
         std::atomic<int> blocks{0};
         void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {
@@ -2487,32 +2480,33 @@ void runTheWindowsScreenPorts() {
 
     TEST("windows picture law: unified WinPictureSupportAdapter + WinDisplayCaptureHub + "
          "WinEncodePipeline probe and run without locking ScreenPicture");
-    NullPictureSink picSink;
     WinPictureSupportAdapter supportAdapter(nullptr, nullptr);
     supportAdapter.setChangeCallback([] {});
     (void)supportAdapter.support();
     (void)probeWindowsEncodeAdapters();
 
-    WinDisplayCaptureHub hub;
+    const auto screen = std::make_shared<win::test::CaptureScript>();
+    screen->disp = win::test::makeDefaultDisplay();
+    WinDisplayCaptureHub hub(nullptr, {}, {},
+                             std::make_unique<win::test::FakeWinCaptureSource>(screen));
     DisplayCaptureHubStart hubSpec;
     hubSpec.sourceId = "primary";
     hubSpec.cursorChannel = true;
-    std::string hubErr;
-    if (hub.start(hubSpec, hubErr)) {
-        WinEncodePipeline pipe;
-        EncodePipelineStart pipeSpec;
-        pipeSpec.video.codec = VideoCodec::H264;
-        pipeSpec.video.width = 640U;
-        pipeSpec.video.height = 360U;
-        pipeSpec.video.fps = 30U;
-        pipeSpec.video.cursorChannel = true;
-        std::string pipeErr;
-        if (pipe.start(hub, pipeSpec, picSink, pipeErr)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
-            pipe.stop();
-        }
-        hub.stop();
+    std::string error;
+    EXPECT_TELLING(hub.start(hubSpec, error), error);
+    win::test::FakeWinEncoderFactory encoders(std::make_shared<win::test::EncoderScript>());
+    win::test::RecordingSink pictures;
+    WinEncodePipeline pipe(&encoders);
+    EncodePipelineStart pipeSpec;
+    pipeSpec.video = {VideoCodec::H264, 1920U, 1080U, 60U};
+    pipeSpec.video.cursorChannel = true;
+    EXPECT_TELLING(pipe.start(hub, pipeSpec, pictures, error), error);
+    for (uint32_t shown = 1U; shown <= 5U; ++shown) {
+        screen->pushDxgi(win::test::makeDxgiFrame(true));
+        EXPECT(waitFor([&pictures, shown] { return pictures.pictures >= shown; }));
     }
+    pipe.stop();
+    hub.stop();
 
     TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker, through "
          "the virtual speakers it makes the default meanwhile");
