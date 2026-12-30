@@ -28,7 +28,12 @@
 #include <winhttp.h>
 #include <winstring.h>
 #else
+#include <spawn.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <csignal>
 #endif
 #ifdef __APPLE__
 #include <objc/message.h>
@@ -45,7 +50,7 @@ struct Act {
     int64_t (*attempt)();
 };
 
-#ifndef SATELLITE_TEST_NETWORK_UNGUARDED // a sanitizer has these calls
+#ifndef SATELLITE_TEST_SANITIZED // which has these calls itself
 
 // More than a datagram holds, so no system would send it.
 std::vector<char>& tooMuch() {
@@ -237,25 +242,56 @@ constexpr std::array DESKTOP = std::to_array<Act>({
      [] { return factoryOf(L"Windows.Graphics.Capture.GraphicsCaptureItem"); }},
 });
 
-#elif defined(__APPLE__)
+#else
+
+char nothing[] = "/nowhere/nothing";
+char* const arguments[] = {nothing, nullptr};
+
+int64_t start(decltype(&::posix_spawn) how) {
+    pid_t pid = 0;
+    return how(&pid, nothing, nullptr, nullptr, arguments, environ);
+}
+
+// The program that starts it is told by its child's end, and may make nothing of it.
+int64_t letAChildTry() {
+    const pid_t child = fork();
+    if (child == 0) _exit(execvp(nothing, arguments));
+    int status = 0;
+    waitpid(child, &status, 0);
+    std::exit(EXIT_SUCCESS);
+}
+
+#ifdef __APPLE__
+extern "C" int IOPMSleepSystem(uint32_t port); // IOKit's, which this does without
 
 int64_t addAMonitor() { // CoreGraphics makes none without a descriptor
     const id monitor = class_createInstance(objc_lookUpClass("CGVirtualDisplay"), 0);
-    auto* const start = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend);
-    return start(monitor, sel_registerName("initWithDescriptor:"), nullptr) != nullptr ? 1 : 0;
+    auto* const init = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend);
+    return init(monitor, sel_registerName("initWithDescriptor:"), nullptr) != nullptr ? 1 : 0;
 }
+#endif
 
-constexpr std::array DESKTOP = std::to_array<Act>({{"CGVirtualDisplay", &addAMonitor}});
-
-#else
-
-constexpr std::array<Act, 0> DESKTOP{};
+constexpr std::array DESKTOP = std::to_array<Act>({
+    {"posix_spawn", [] { return start(&::posix_spawn); }},
+    {"posix_spawnp", [] { return start(&::posix_spawnp); }},
+    {"execv", [] { return int64_t{execv(nothing, arguments)}; }},
+    {"execvp", [] { return int64_t{execvp(nothing, arguments)}; }},
+    {"execve", [] { return int64_t{execve(nothing, arguments, environ)}; }},
+    {"execl", [] { return int64_t{execl(nothing, nothing, static_cast<char*>(nullptr))}; }},
+    {"execlp", [] { return int64_t{execlp(nothing, nothing, static_cast<char*>(nullptr))}; }},
+    {"a child that starts one", &letAChildTry},
+    {"kill", [] { return int64_t{kill(getppid(), SIGURG)}; }}, // which a program ignores
+#ifdef __APPLE__
+    {"CGVirtualDisplay", &addAMonitor},
+    {"IOPMSleepSystem", [] { return int64_t{IOPMSleepSystem(0)}; }},
+#endif
+});
 
 #endif
 
 std::vector<Act> allActs() {
     std::vector<Act> acts(DESKTOP.begin(), DESKTOP.end());
-#ifndef SATELLITE_TEST_NETWORK_UNGUARDED
+#ifndef SATELLITE_TEST_SANITIZED
     const std::vector<Act> network = {
         {"send", [] { return send("192.0.2.1"); }},
         {"broadcast", [] { return send("255.255.255.255"); }},

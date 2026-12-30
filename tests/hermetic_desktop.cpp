@@ -1,33 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// See hermetic.h. What a test program does to the PC it runs on. On Windows it is taken at the
-// program's own import table: input is counted and goes nowhere, names that every program on the PC
-// sees become its own, and what no test may do ends the run and names the test. On Linux a desktop
-// is reached through its session, which hermetic_account.cpp takes away. On macOS the window server
-// is there for every program, and what a test could do to it, a monitor of its own, ends the run.
-// scripts/check_architecture_laws.py holds this to what Satellite calls, and test_hermetic tries
-// each act.
+// See hermetic.h. What a test program does to the PC it runs on: input is counted and goes nowhere,
+// names that every program on the PC sees become its own, and what no test may do ends the run and
+// names the test. Windows' calls come here through the program's import table, the others' because
+// the program has these names first. On Linux a desktop is reached through its session, which
+// hermetic_account.cpp takes away. On macOS the window server is there for every program.
+// scripts/check_architecture_laws.py holds this to what Satellite calls, and
+// test_hermetic_refusals.cpp tries each act.
 #include "before_static_objects.h"
 #include "hermetic.h"
 #include "test_watch.h"
 
-#ifdef _WIN32
-
-#include <winsock2.h>
-#include <windows.h>
-
-#include <cfgmgr32.h>
-#include <hstring.h>
-#include <mmdeviceapi.h>
-
-#include <array>
 #include <atomic>
-#include <cstddef>
-#include <cstring>
-#include <map>
-#include <span>
-#include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace satellite::test {
@@ -39,6 +23,32 @@ namespace {
 }
 
 std::atomic<uint64_t> injected{0};
+
+} // namespace
+
+uint64_t injectedInputs() noexcept { return injected.load(std::memory_order_relaxed); }
+
+} // namespace satellite::test
+
+#ifdef _WIN32
+
+#include <winsock2.h>
+#include <windows.h>
+
+#include <cfgmgr32.h>
+#include <hstring.h>
+#include <mmdeviceapi.h>
+
+#include <array>
+#include <cstddef>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+namespace satellite::test {
+
+namespace {
 
 UINT WINAPI takeInput(UINT count, LPINPUT /*events*/, int /*size*/) {
     injected.fetch_add(count, std::memory_order_relaxed);
@@ -277,8 +287,6 @@ void* replaceImport(const wchar_t* module, const char* function, void* standIn) 
     return replaced;
 }
 
-uint64_t injectedInputs() noexcept { return injected.load(std::memory_order_relaxed); }
-
 std::vector<std::string> refusals() {
     std::vector<std::string> names = {
         "TerminateProcess",    "PostMessageW",        "PostMessageA", "SendMessageW",
@@ -293,28 +301,85 @@ SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 
 } // namespace satellite::test
 
-#elif defined(__APPLE__)
+#else
 
 #include "test_env.h"
 
-#include <dlfcn.h>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <csignal>
+#ifdef __APPLE__
+#include <libproc.h>
 #include <objc/runtime.h>
+#endif
 
 namespace satellite::test {
 
 namespace {
 
-// Null in a program that has not loaded the library, which then has no desktop to reach either.
+decltype(&::posix_spawnp) realSpawnByName = nullptr;
+decltype(&::kill) realKill = nullptr;
+StartedPrograms* recorder = nullptr;
+
+int startInstead(pid_t* pid, const char* program, char* const* arguments, char* const* environment,
+                 const char* call) {
+    if (recorder == nullptr) refuse(std::string("start ") + program, call);
+    std::string line = program;
+    for (char* const* argument = arguments + 1; *argument != nullptr; ++argument) {
+        line += std::string(" ") + *argument;
+    }
+    recorder->lines.push_back(std::move(line));
+    std::string other = recorder->instead;
+    char* const alone[] = {other.data(), nullptr};
+    return realSpawnByName(pid, other.c_str(), nullptr, nullptr, alone, environment);
+}
+
+// A child that would have become another program ends itself, which its parent may take for that
+// program's end. So it leaves word, in a page they share, and the run ends as a failure too.
+std::atomic<bool>* aChildTried = nullptr;
+
+[[noreturn]] void refuseToBecome(const char* program, const char* call) {
+    if (aChildTried != nullptr) aChildTried->store(true);
+    refuse(std::string("start ") + program, call);
+}
+
+struct LastLook {
+    ~LastLook() {
+        if (aChildTried != nullptr && aChildTried->load()) {
+            endRun("a child of this test would have started a program");
+        }
+    }
+};
+
+#ifdef __APPLE__
+
+// Its own child, or one it had the system start from its own folder.
+bool isOwnProgram(pid_t pid) {
+    proc_bsdinfo about{};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &about, sizeof(about)) == sizeof(about) &&
+        about.pbi_ppid == static_cast<uint32_t>(getpid())) {
+        return true;
+    }
+    std::string path(PROC_PIDPATHINFO_MAXSIZE, '\0');
+    proc_pidpath(pid, path.data(), static_cast<uint32_t>(path.size()));
+    std::error_code error;
+    return path.starts_with(std::filesystem::canonical(ownFolder(), error).native());
+}
+
+id refuseMonitor(id /*self*/, SEL /*how*/, id /*descriptor*/) {
+    refuse("add a monitor to this Mac", "CGVirtualDisplay");
+}
+
+// Null in a program that has not loaded the library, which then has no monitor to add either.
 template <typename Function> Function* loaded(const char* name) {
     return reinterpret_cast<Function*>(dlsym(RTLD_DEFAULT, name));
 }
 
-id refuseMonitor(id /*self*/, SEL /*how*/, id /*descriptor*/) {
-    endRun("a test must not add a monitor to this Mac (CGVirtualDisplay)");
-}
-
 // CI asks for a real one, on a runner whose desktop is nobody's.
-void takeTheDesktop() {
+void refuseMonitors() {
     if (environmentValue("SATELLITE_TEST_REAL_DISPLAY")) return;
     auto* const lookUp = loaded<decltype(objc_lookUpClass)>("objc_lookUpClass");
     auto* const selector = loaded<decltype(sel_registerName)>("sel_registerName");
@@ -326,16 +391,86 @@ void takeTheDesktop() {
             "@@:@");
 }
 
+#else
+
+// Only a child can be waited for. This looks, and leaves it to be waited for.
+bool isOwnProgram(pid_t pid) {
+    siginfo_t state{};
+    return pid > 0 &&
+           waitid(P_PID, static_cast<id_t>(pid), &state, WEXITED | WNOHANG | WNOWAIT) == 0;
+}
+
+void refuseMonitors() {}
+
+#endif
+
+void takeTheDesktop() {
+    realSpawnByName = systems(&::posix_spawnp, "posix_spawnp");
+    realKill = systems(&::kill, "kill");
+    void* const shared = mmap(nullptr, sizeof(std::atomic<bool>), PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared != MAP_FAILED) aChildTried = new (shared) std::atomic<bool>(false);
+    static const LastLook lastLook;
+    refuseMonitors();
+}
+
 } // namespace
 
-std::vector<std::string> refusals() { return {"CGVirtualDisplay"}; }
+StartedPrograms::StartedPrograms() { recorder = this; }
+StartedPrograms::~StartedPrograms() { recorder = nullptr; }
+
+std::vector<std::string> refusals() {
+    std::vector<std::string> names = {"posix_spawn", "posix_spawnp", "execv",  "execvp",
+                                      "execve",      "execl",        "execlp", "kill"};
+#ifdef __APPLE__
+    names.insert(names.end(), {"CGVirtualDisplay", "IOPMSleepSystem"});
+#endif
+    return names;
+}
 
 SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 
 } // namespace satellite::test
 
-#else
+using satellite::test::refuse;
+using satellite::test::refuseToBecome;
 
-std::vector<std::string> satellite::test::refusals() { return {}; }
+extern "C" {
+
+int posix_spawn(pid_t* pid, const char* path, const posix_spawn_file_actions_t* /*file_actions*/,
+                const posix_spawnattr_t* /*attrp*/, char* const argv[], char* const envp[]) {
+    return satellite::test::startInstead(pid, path, argv, envp, "posix_spawn");
+}
+
+int posix_spawnp(pid_t* pid, const char* file, const posix_spawn_file_actions_t* /*file_actions*/,
+                 const posix_spawnattr_t* /*attrp*/, char* const argv[], char* const envp[]) {
+    return satellite::test::startInstead(pid, file, argv, envp, "posix_spawnp");
+}
+
+int execv(const char* path, char* const /*argv*/[]) { refuseToBecome(path, "execv"); }
+int execvp(const char* file, char* const /*argv*/[]) { refuseToBecome(file, "execvp"); }
+int execve(const char* path, char* const /*argv*/[], char* const /*envp*/[]) {
+    refuseToBecome(path, "execve");
+}
+int execl(const char* path, const char* /*arg*/, ...) { refuseToBecome(path, "execl"); }
+int execlp(const char* file, const char* /*arg*/, ...) { refuseToBecome(file, "execlp"); }
+
+int kill(pid_t pid, int sig) {
+    const bool onlyAsks = sig == 0;
+    if (!onlyAsks && pid != getpid() && !satellite::test::isOwnProgram(pid)) {
+        refuse("signal another program", "kill");
+    }
+    return satellite::test::realKill(pid, sig);
+}
+
+#ifdef __APPLE__
+// CoreGraphics' and IOKit's, whose headers a test program does without.
+void CGEventPost(uint32_t /*tap*/, void* /*event*/) {
+    satellite::test::injected.fetch_add(1, std::memory_order_relaxed);
+}
+int IOPMSleepSystem(uint32_t /*port*/) { refuse("put the Mac to sleep", "IOPMSleepSystem"); }
+#endif
+
+} // extern "C"
 
 #endif

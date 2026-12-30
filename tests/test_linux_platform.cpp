@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "hermetic.h"
 #include "private_files_cases.h"
 #include "test_util.h"
 
@@ -44,7 +45,8 @@ int runBash(const std::string& script) {
     std::string path = script;
     char* argv[] = {bash.data(), path.data(), nullptr};
     pid_t pid = 0;
-    if (posix_spawn(&pid, argv[0], nullptr, nullptr, argv, environ) != 0) return -1;
+    auto* const start = satellite::test::systems(&::posix_spawn, "posix_spawn");
+    if (start(&pid, argv[0], nullptr, nullptr, argv, environ) != 0) return -1;
     int status = 0;
     pid_t waited = 0;
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);

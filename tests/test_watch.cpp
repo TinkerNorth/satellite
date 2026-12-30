@@ -2,6 +2,7 @@
 #include "test_watch.h"
 
 #include "../src/core/checked_io.h"
+#include "hermetic.h"
 #include "test_env.h"
 
 #include <algorithm>
@@ -395,7 +396,9 @@ void nameWithAddr2line(const std::string& program, const std::vector<std::string
     if (posix_spawn_file_actions_init(&files) != 0) return;
     pid_t child = 0;
     const bool ours = posix_spawn_file_actions_adddup2(&files, STDERR_FILENO, STDOUT_FILENO) == 0;
-    if (ours && posix_spawnp(&child, argv[0], &files, nullptr, argv.data(), environ) == 0) {
+    // The system's: a test program may start none (hermetic_desktop.cpp).
+    auto* const start = systems(&::posix_spawnp, "posix_spawnp");
+    if (ours && start(&child, argv[0], &files, nullptr, argv.data(), environ) == 0) {
         int status = 0;
         waitpid(child, &status, 0);
     }

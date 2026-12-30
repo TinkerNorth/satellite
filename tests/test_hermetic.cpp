@@ -18,6 +18,9 @@
 #else
 #include <net/if.h>
 #include <pwd.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -118,7 +121,7 @@ void testTheEnvironment() {
     }
 }
 
-#ifdef SATELLITE_TEST_NETWORK_UNGUARDED
+#ifdef SATELLITE_TEST_SANITIZED
 bool hearsThisPcOnly() { return true; } // the sanitizer has the network's calls
 #else
 bool hearsThisPcOnly() {
@@ -164,6 +167,28 @@ void testThePortClaims() {
 }
 #endif
 
+#ifndef _WIN32
+int exitOf(const char* program) {
+    std::string name = program;
+    std::string argument = "--now";
+    char* const arguments[] = {name.data(), argument.data(), nullptr};
+    pid_t pid = 0;
+    int status = -1;
+    if (posix_spawnp(&pid, program, nullptr, nullptr, arguments, environ) != 0) return -1;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+void testStartedPrograms() {
+    TEST("a program that would be started is written down, and another runs in its place");
+    satellite::test::StartedPrograms programs;
+    EXPECT_EQ(exitOf("no-such-program"), 0);
+    programs.instead = "false";
+    EXPECT_EQ(exitOf("nor-this-one"), 1);
+    EXPECT(programs.lines ==
+           (std::vector<std::string>{"no-such-program --now", "nor-this-one --now"}));
+}
+#endif
+
 // A static object: made before main and gone after it, when the linker wants it.
 struct Bystander {
     bool isKeptApart = false;
@@ -193,6 +218,8 @@ int main() {
 #ifdef _WIN32
         testThePortClaims();
         testTheDesktop();
+#else
+        testStartedPrograms();
 #endif
         TEST("all of it was there before the first static object was made");
         EXPECT(bystander.isKeptApart);

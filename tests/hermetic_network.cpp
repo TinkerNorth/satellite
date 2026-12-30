@@ -21,7 +21,6 @@
 #ifdef _WIN32
 #include <mswsock.h>
 #else
-#include <dlfcn.h>
 #include <net/if.h>
 #include <sys/un.h>
 #endif
@@ -244,10 +243,6 @@ decltype(&::getaddrinfo) realLookUp = nullptr;
 decltype(&::sendmmsg) realSendMany = nullptr;
 #endif
 
-template <typename Function> void find(Function*& systems, const char* name) {
-    systems = reinterpret_cast<Function*>(dlsym(RTLD_NEXT, name));
-}
-
 // Whatever address the socket is bound to then, nothing from another machine reaches it, and
 // nothing it sends reaches one.
 #ifdef __linux__
@@ -265,13 +260,14 @@ bool keepHere(int fd, int family) {
 
 // Not at the first call: some tests count what a thread allocates, and finding them may.
 void takeTheNetwork() {
-    find(realSendTo, "sendto");
-    find(realSendMsg, "sendmsg");
-    find(realConnect, "connect");
-    find(realBind, "bind");
-    find(realLookUp, "getaddrinfo");
+    using satellite::test::systems;
+    realSendTo = systems(&::sendto, "sendto");
+    realSendMsg = systems(&::sendmsg, "sendmsg");
+    realConnect = systems(&::connect, "connect");
+    realBind = systems(&::bind, "bind");
+    realLookUp = systems(&::getaddrinfo, "getaddrinfo");
 #ifdef __linux__
-    find(realSendMany, "sendmmsg");
+    realSendMany = systems(&::sendmmsg, "sendmmsg");
 #endif
 }
 

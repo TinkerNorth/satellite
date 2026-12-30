@@ -1401,8 +1401,8 @@ target_include_directories(satellite_test_hermetic PRIVATE ${CMAKE_CURRENT_SOURC
 if(WIN32)
     target_link_libraries(satellite_test_hermetic PUBLIC ws2_32)
 endif()
-# A sanitizer stands in for the same calls, to learn from them. What its lanes run, the others run
-# with this.
+# A sanitizer stands in for the network's calls itself, to learn from them. What its lanes run, the
+# others run with this.
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
     target_sources(satellite_test_hermetic PRIVATE tests/hermetic_network.cpp)
 endif()
@@ -3748,6 +3748,6 @@ add_test(NAME hermetic_refusals_each COMMAND ${CMAKE_COMMAND}
     -DPROGRAM=$<TARGET_FILE:test_hermetic_refusals>
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/try_refusals.cmake)
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
-    target_compile_definitions(test_hermetic PRIVATE SATELLITE_TEST_NETWORK_UNGUARDED)
-    target_compile_definitions(test_hermetic_refusals PRIVATE SATELLITE_TEST_NETWORK_UNGUARDED)
+    target_compile_definitions(test_hermetic PRIVATE SATELLITE_TEST_SANITIZED)
+    target_compile_definitions(test_hermetic_refusals PRIVATE SATELLITE_TEST_SANITIZED)
 endif()

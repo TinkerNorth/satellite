@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
 namespace satellite::test {
 
 // The one folder that is the program's own, and gone when it ends. The rest are in it.
@@ -18,6 +22,9 @@ const std::filesystem::path& ownFolder();
 
 // The calls that end the run for what they would do to the PC. test_hermetic_refusals tries each.
 std::vector<std::string> refusals();
+
+// The mouse, key and touch events the program has injected so far. They went nowhere.
+uint64_t injectedInputs() noexcept;
 
 #ifdef _WIN32
 
@@ -31,12 +38,31 @@ Function replaceImport(const wchar_t* module, const char* function, Function sta
         replaceImport(module, function, reinterpret_cast<void*>(standIn)));
 }
 
-// The mouse, key and touch events the program has injected so far. They went nowhere.
-uint64_t injectedInputs() noexcept;
-
 // Whether the program asked for this port for itself alone when it last bound it, or tried to.
 // Every address is this PC's own here, so no second socket on another one can show it.
 bool askedAlone(uint16_t port) noexcept;
+
+#else
+
+// The system's own function of this name, for a stand-in to hand on to, and for a test that means
+// it: to start a program that is its own.
+template <typename Function> Function* systems(Function* /*itsType*/, const char* name) {
+    return reinterpret_cast<Function*>(dlsym(RTLD_NEXT, name));
+}
+
+// While one lives, no program ends the run that Satellite would start: it is written down, with its
+// arguments, and `instead` runs in its place.
+class StartedPrograms {
+  public:
+    StartedPrograms();
+    ~StartedPrograms();
+    StartedPrograms(const StartedPrograms&) = delete;
+    StartedPrograms& operator=(const StartedPrograms&) = delete;
+
+    std::vector<std::string> lines;
+    std::string instead = "true";
+};
+
 #endif
 
 } // namespace satellite::test
