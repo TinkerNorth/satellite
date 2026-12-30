@@ -124,9 +124,18 @@ else()
     message(STATUS "satellite: Sentry SDK not available; crash reporting stubbed out")
 endif()
 
-# The presets' warnings-as-errors holds for the linker too, where CMake (4.0) knows its flag.
+# The presets' warnings-as-errors holds for the linker too. CMake knows the linker's flag from 4.0 on
+# and the compiler's from 3.24 on; the Linux that the packages are built on has older ones.
 # Behind the SDK above, which keeps its own policy.
 set(CMAKE_LINK_WARNING_AS_ERROR "${CMAKE_COMPILE_WARNING_AS_ERROR}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_COMPILE_WARNING_AS_ERROR)
+    if(CMAKE_VERSION VERSION_LESS 4.0)
+        add_link_options(LINKER:--fatal-warnings)
+    endif()
+    if(CMAKE_VERSION VERSION_LESS 3.24)
+        add_compile_options(-Werror)
+    endif()
+endif()
 
 # Vendored single-header libraries (nlohmann/json, cpp-httplib) under lib/.
 # SYSTEM keeps their internal warnings out of -Wall/-Wextra//W4, and every
