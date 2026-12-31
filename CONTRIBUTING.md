@@ -269,14 +269,27 @@ work at all.
   longer than the thing it tests is usually two tests.
 - **A test keeps to itself.** Whoever runs the suite may have a Satellite
   installed, a TV in the next room and music on. `tests/hermetic.h` gives every
-  test program a registry and folders of its own, takes the input it injects,
-  and ends a run that would change a monitor, touch a sound device, start a
-  program, talk to another machine or listen on a real program's port, with the
-  test's name. The end of `CMakeLists.txt` links it into every program, wherever
-  one is added, and says which few go without and why. What the code under test
-  needs from the system it gets from a stand-in (`tests/fake_sound_devices.h`),
-  and CI checks after the tests that they left nothing
+  test program a registry and folders of its own and a short list of the
+  environment, takes the input it injects, and ends a run that would change a
+  monitor, touch a sound device or the clipboard, start a program, end
+  another's, or talk to anything but its own ports on loopback, with the test's
+  name. It is there before the first static object is made. The end of
+  `CMakeLists.txt` links it into every program, wherever one is added, and says
+  which few go without and why. `test_hermetic_refusals` tries every single
+  thing that is refused, and law A8 (below) adds what `src/` learns to do to the
+  PC. What the code under test needs from the system it gets from a stand-in
+  (`tests/fake_sound_devices.h`, `fake_win_capture.h`, `fake_mac_displays.h`);
+  the programs it would start are written down (`StartedPrograms`). CI checks
+  after the tests that they left nothing
   (`scripts/check-tests-left-nothing.sh`).
+- **A unit has one test file, named for it**, and what a unit does on several
+  systems is tested on all of them there, not in a copy per system. "Suites by
+  area" in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) lists them all.
+- **A mistake that was made in several places gets a law.**
+  `scripts/check_architecture_laws.py` names its laws, A1 to A11, with why each
+  is there, and `--self-test` shows each of them failing. A7 is the table of
+  what has one home (reading the registry, writing a file to its end, making a
+  path of the settings' name): a new row costs three lines.
 
 ## Branching & PRs
 

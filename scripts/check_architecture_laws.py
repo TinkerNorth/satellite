@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """
-Satellite Architecture Laws Gate (Laws A1-A10).
+Satellite Architecture Laws Gate (Laws A1-A11).
 
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
 ratchets, web ES-module / CSP hygiene, one home for what is easy to get wrong, a
 test guard that covers what src/ can do to the PC, no source that nothing builds,
-and no code of the product that a test's build leaves out.
+no code of the product that a test's build leaves out, and every suite on the list
+that says what is tested.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -969,6 +970,25 @@ def check_law_a10(root: Path, errors: list[str]) -> None:
         errors.append(f"[A10] {rel}: has no such code any more; take it off OTHER_CODE_IN_TESTS")
 
 
+def check_law_a11(root: Path, errors: list[str]) -> None:
+    """Law A11: docs/ARCHITECTURE.md has every suite in its list by area."""
+    doc = (root / "docs/ARCHITECTURE.md").read_text(encoding="utf-8", errors="replace")
+    section = doc.partition("### Suites by area")[2].partition("\n#")[0]
+    rows = [line for line in section.splitlines() if line.startswith("|")]
+    listed = re.findall(r"`(\w+)`", "\n".join(rows))
+    there = {
+        f.stem.removeprefix("test_")
+        for f in (root / "tests").glob("test_*")
+        if f.suffix in SOURCE_EXTS
+    }
+    for name in sorted(there - set(listed)):
+        errors.append(f"[A11] docs/ARCHITECTURE.md: '{name}' is not in \"Suites by area\"")
+    for name in sorted(set(listed) - there):
+        errors.append(f"[A11] docs/ARCHITECTURE.md: there is no suite '{name}' any more")
+    for name in sorted({name for name in listed if listed.count(name) > 1}):
+        errors.append(f"[A11] docs/ARCHITECTURE.md: '{name}' has two places in the list")
+
+
 JS_IMPORT_RE = re.compile(
     r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]""",
     re.MULTILINE,
@@ -1108,8 +1128,8 @@ def run_self_test() -> int:
         "#ifndef SATELLITE_BUILD_TESTS\n#endif\n#if !defined(SATELLITE_BUILD_TESTS)\n#endif\n"
     ) == [5, 8, 10]
 
-    # 9. A repository in small: laws A7 to A9 name what is done by hand, what is unguarded and what
-    # nothing builds.
+    # 9. A repository in small: laws A7 to A9 and A11 name what is done by hand, what is unguarded,
+    # what nothing builds and what nobody can find.
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
 
@@ -1161,13 +1181,21 @@ def run_self_test() -> int:
             "[A9] src/tested.h",
             "[A9] tools/unused.h",
         ]
+        write("docs/ARCHITECTURE.md", "### Suites by area\n| Area | `gone`, `gone` |\n### Next\n| `a` |\n")
+        assert [e.partition(": ")[2] for e in broken(check_law_a11)] == [
+            "'a' is not in \"Suites by area\"",
+            "there is no suite 'gone' any more",
+            "'gone' has two places in the list",
+        ]
+        write("docs/ARCHITECTURE.md", "### Suites by area\n| Area | `a` |\n")
+        assert broken(check_law_a11) == []
 
     print("check_architecture_laws.py --self-test: OK (9/9 assertions passed)")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A10).")
+    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A11).")
     parser.add_argument("--self-test", action="store_true", help="Run tokenizer & detector self-tests.")
     args = parser.parse_args()
 
@@ -1185,6 +1213,7 @@ def main() -> int:
     check_law_a8(REPO_ROOT, errors)
     check_law_a9(REPO_ROOT, errors)
     check_law_a10(REPO_ROOT, errors)
+    check_law_a11(REPO_ROOT, errors)
 
     if errors:
         print(f"architecture laws: FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -1198,7 +1227,8 @@ def main() -> int:
         f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene, "
         f"A7 one home for {len(ONE_HOME)} things, A8 0 acts on the PC open to a test, "
         f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt], "
-        f"A10 0 lines left out of tests [{len(OTHER_CODE_IN_TESTS)} files exempt])"
+        f"A10 0 lines left out of tests [{len(OTHER_CODE_IN_TESTS)} files exempt], "
+        f"A11 every suite listed)"
     )
     return 0
 
