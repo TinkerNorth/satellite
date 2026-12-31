@@ -423,7 +423,7 @@ jobs:
           ccache -z
           cmake --build build-tsan -j "$(nproc)" --target \
             test_screen_lanes test_screen_sender test_screen_service \
-            test_picture_link test_idle_wakeups
+            test_picture_link test_idle_wakeups test_hermetic test_hermetic_refusals
           ccache -s
 
       - name: Run under ThreadSanitizer
@@ -433,7 +433,7 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: |
           ctest --test-dir build-tsan --output-on-failure -j 2 \
-            -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
+            -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups|test_hermetic|test_hermetic_refusals|hermetic_refusals_each)$'
 
   asan-ubsan:
     name: Address + UndefinedBehavior sanitizers (core, screen, session, cast, gamestream, supervisors)
@@ -489,7 +489,7 @@ jobs:
             test_gamestream_pairing test_gamestream_rtsp test_gamestream_media \
             test_gamestream_control test_gamestream_adapter \
             test_routes_client test_routes_admin test_routes_screen \
-            test_steam_vdf test_library_index
+            test_steam_vdf test_library_index test_hermetic test_hermetic_refusals
           ccache -s
 
       - name: Run under ASan + UBSan
@@ -500,7 +500,7 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: |
           ctest --test-dir build-asan-ubsan --output-on-failure -j "$(nproc)" \
-            -R '^(test_screen_domain|test_screen_subdomains|test_screen_pure_helpers|test_audio_pipeline_supervisor|test_picture_pipeline_supervisor|test_cast_session_supervisor|test_screen_self_check_runner|test_screen_collaborators|session_collaborators|session_service|session_hot_path|session_topology|test_multistream_fanout|test_screen_lanes|test_screen_sender|test_screen_service|test_sctp_codec|test_cast_media|test_gamestream_pairing|test_gamestream_rtsp|test_gamestream_media|test_gamestream_control|test_gamestream_adapter|test_routes_client|test_routes_admin|test_routes_screen|test_steam_vdf|test_library_index)$'
+            -R '^(test_screen_domain|test_screen_subdomains|test_screen_pure_helpers|test_audio_pipeline_supervisor|test_picture_pipeline_supervisor|test_cast_session_supervisor|test_screen_self_check_runner|test_screen_collaborators|session_collaborators|session_service|session_hot_path|session_topology|test_multistream_fanout|test_screen_lanes|test_screen_sender|test_screen_service|test_sctp_codec|test_cast_media|test_gamestream_pairing|test_gamestream_rtsp|test_gamestream_media|test_gamestream_control|test_gamestream_adapter|test_routes_client|test_routes_admin|test_routes_screen|test_steam_vdf|test_library_index|test_hermetic|test_hermetic_refusals|hermetic_refusals_each)$'
 
   reproducibility:
     name: Build reproducibility

@@ -166,10 +166,10 @@ if have cmake; then
       -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
     cmake --build build-tsan -j "${jobs}" --target \
       test_screen_lanes test_screen_sender test_screen_service \
-      test_picture_link test_idle_wakeups
+      test_picture_link test_idle_wakeups test_hermetic test_hermetic_refusals
     TSAN_OPTIONS="halt_on_error=1" SATELLITE_TEST_STUCK_AFTER_MS=180000 \
       ctest --test-dir build-tsan --output-on-failure \
-        -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
+        -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups|test_hermetic|test_hermetic_refusals|hermetic_refusals_each)$'
   else
     rm -rf "${tsan_probe}" "${tsan_probe}.dSYM"
     echo "::notice:: ThreadSanitizer runtime not available on this toolchain; skipping TSan lane."
