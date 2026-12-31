@@ -644,9 +644,9 @@ ScreenOverview ScreenService::chooseScreen() {
     std::shared_future<void> answer;
     if (worker_.joinable()) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (!consent_) {
-            consent_ = std::make_shared<std::promise<void>>();
-            consentAnswer_ = consent_->get_future().share();
+        if (!asked_.consent) {
+            asked_.consent = std::make_shared<std::promise<void>>();
+            consentAnswer_ = asked_.consent->get_future().share();
         }
         answer = consentAnswer_;
     }
@@ -660,9 +660,9 @@ ScreenCheck ScreenService::check() {
     std::shared_future<ScreenCheck> answer;
     if (worker_.joinable()) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (!check_) {
-            check_ = std::make_shared<std::promise<ScreenCheck>>();
-            checkAnswer_ = check_->get_future().share();
+        if (!asked_.check) {
+            asked_.check = std::make_shared<std::promise<ScreenCheck>>();
+            checkAnswer_ = asked_.check->get_future().share();
         }
         answer = checkAnswer_;
     }
@@ -995,7 +995,7 @@ void ScreenService::endCast(const CastEnding& ending) {
 void ScreenService::run() {
     while (true) {
         const bool stopping = stopping_.load(std::memory_order_seq_cst);
-        const auto askedCheck = checkAskedFor();
+        const Questions asked = askedSoFar();
         const bool needSupport = supportChanged_.exchange(false, std::memory_order_seq_cst);
         const bool needConfig = configChanged_.exchange(false, std::memory_order_seq_cst);
         if (needSupport || needConfig) { refreshSupport(); }
@@ -1049,8 +1049,8 @@ void ScreenService::run() {
         laneCoord_.tellDestinations(mutex_,
                                     [this](const std::function<void()>& fn) { onPort(fn); });
         convergeLanes();
-        answerConsent();
-        answerCheck(askedCheck);
+        answerConsent(asked.consent);
+        answerCheck(asked.check);
         if (stopping && !laneCoord_.lanes().running()) {
             pictureSupervisor_.get().detachMultiPictures(*this);
             encodePool_.get().shutdownAll();

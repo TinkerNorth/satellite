@@ -428,8 +428,14 @@ class ScreenService final : public IScreenSessionsPort,
     void convergeLanes();
     void collectClosed();
     void watch();
-    void answerConsent();
-    std::shared_ptr<std::promise<ScreenCheck>> checkAskedFor();
+    // What somebody waits for. A round answers what was asked before it looked at anything else, so
+    // that all that was asked for earlier has begun by then.
+    struct Questions {
+        std::shared_ptr<std::promise<void>> consent;
+        std::shared_ptr<std::promise<ScreenCheck>> check;
+    };
+    Questions askedSoFar();
+    void answerConsent(const std::shared_ptr<std::promise<void>>& asked);
     void answerCheck(const std::shared_ptr<std::promise<ScreenCheck>>& asked);
     void failPicture(PictureReason reason, const std::string& detail);
     void pictureWorks();
@@ -519,9 +525,8 @@ class ScreenService final : public IScreenSessionsPort,
     SoundStrategyDecision soundDecision_{};
 
     DeviceRef nextDevice_ = 1U;
-    std::shared_ptr<std::promise<ScreenCheck>> check_;
+    Questions asked_;
     std::shared_future<ScreenCheck> checkAnswer_;
-    std::shared_ptr<std::promise<void>> consent_;
     std::shared_future<void> consentAnswer_;
     std::function<void()> changeCallback_;
 

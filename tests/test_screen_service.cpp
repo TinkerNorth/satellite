@@ -1077,6 +1077,28 @@ void testCheckAskedForBesideANewPicture() {
     EXPECT_EQ(host.sound.starts.load(), 1U);
 }
 
+void testConsentAskedForBesideANewPicture() {
+    TEST("the person is asked for consent after what a device asked for earlier has begun");
+    ScreenWaits waits;
+    waits.portReturns = 1s;
+    waits.consentAnswersWithin = 50ms;
+    ScreenHostFixture host({}, waits);
+    host.screen.start();
+    ScreenDevice listener(host, "a");
+    ScreenDevice watcher(host, "b");
+    // As above: the sound that hangs holds the worker behind the pictures of this round.
+    host.sound.how = BreakableSound::Break::HangsInStart;
+    EXPECT(listener.ask(listener.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+    EXPECT(waitUntil([&] { return host.sound.starts == 1; }));
+    EXPECT(watcher.ask(watcher.request(PictureTarget::Self, std::nullopt)) == ScreenAnswer::Ok);
+    host.screen.chooseScreen(); // whose caller gave up, but the question stands
+    EXPECT_EQ(host.picture.consentCalls.load(), 0U);
+    host.sound.letGo = true;
+    EXPECT(waitUntil([&] { return host.picture.consentCalls == 1; }));
+    EXPECT_EQ(host.picture.startsBeforeConsent.load(), 1U);
+    EXPECT(watcher.sees() && listener.hears());
+}
+
 void testCheckThatHangs() {
     TEST("a call that never comes back: the check says so with its step, and does not wait");
     ScreenHostFixture host({}, shortWaits());
@@ -2216,6 +2238,7 @@ int main() {
         testCheckOfThePort();
         testCheckWhileViewing();
         testCheckAskedForBesideANewPicture();
+        testConsentAskedForBesideANewPicture();
         testCheckThatHangs();
         testConsentAndChangeCallback();
         testD95CapabilitiesTelemetryAndBlankingConfirm();

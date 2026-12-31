@@ -165,6 +165,7 @@ class BreakablePicture final : public IPicturePort {
     std::atomic<uint32_t> stops{0};
     std::atomic<uint32_t> supportReads{0};
     std::atomic<uint32_t> consentCalls{0};
+    std::atomic<uint32_t> startsBeforeConsent{0};
     std::atomic<uint32_t> consentDelayMs{0};
     std::atomic<bool> hdr10Supported{false};
     std::atomic<bool> cursorChannel{false};
@@ -206,6 +207,7 @@ class BreakablePicture final : public IPicturePort {
         return out;
     }
     PictureSupport requestConsent() override {
+        startsBeforeConsent = starts.load();
         consentCalls++;
         const uint32_t delay = consentDelayMs.load();
         if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
