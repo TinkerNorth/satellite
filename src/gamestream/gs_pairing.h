@@ -117,6 +117,12 @@ class GameStreamPairing {
         std::array<uint8_t, 32> clientExpectedHash{};
         int phase = 0; // 1..4
         std::chrono::steady_clock::time_point expiresAt{};
+
+        // A move copies the arrays, so each side wipes its own when it goes.
+        PendingSession() = default;
+        PendingSession(PendingSession&&) noexcept = default;
+        PendingSession& operator=(PendingSession&&) noexcept = default;
+        ~PendingSession() { wipeSecrets(); }
         void wipeSecrets() noexcept;
     };
 

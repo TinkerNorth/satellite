@@ -2,6 +2,7 @@
 
 #include "gamestream/gs_pairing.h"
 #include "gamestream/gs_trust_store.h"
+#include "given_back_memory.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -9,8 +10,10 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace satellite::gamestream;
@@ -40,15 +43,22 @@ TestClientCreds makeClient(std::string uuid, std::string name) {
     return TestClientCreds{std::move(uuid), std::move(name), std::move(*id), std::move(*fp)};
 }
 
-// Runs a full 5-phase Moonlight/Sunshine client handshake against `pairing`.
+std::array<uint8_t, 16> clientSalt() {
+    std::array<uint8_t, 16> salt{};
+    for (size_t i = 0; i < 16U; ++i) { salt[i] = static_cast<uint8_t>(0x10U + i); }
+    return salt;
+}
+
+// Runs a full 5-phase Moonlight/Sunshine client handshake against `pairing`, or the first three
+// phases of one, where Satellite has told its secret and waits for the client's.
 PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& client,
                              std::string_view clientIp, std::string_view clientPin,
-                             bool corruptClientSig = false) {
-    std::array<uint8_t, 16> salt{};
+                             bool corruptClientSig = false,
+                             std::array<uint8_t, 16>* onlyUntilServerSecret = nullptr) {
+    const std::array<uint8_t, 16> salt = clientSalt();
     std::array<uint8_t, 16> clientChallenge{};
     std::array<uint8_t, 16> clientSecret{};
     for (size_t i = 0; i < 16U; ++i) {
-        salt[i] = static_cast<uint8_t>(0x10U + i);
         clientChallenge[i] = static_cast<uint8_t>(0x40U + i);
         clientSecret[i] = static_cast<uint8_t>(0x80U + i);
     }
@@ -114,6 +124,10 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
                                               srvSecretAndSig->size() - 16U);
         EXPECT(verifyRsaSha256(srvCertPem, srvSecret, srvSig));
     }
+    if (onlyUntilServerSecret != nullptr) {
+        std::memcpy(onlyUntilServerSecret->data(), srvSecretAndSig->data(), 16U);
+        return r3;
+    }
 
     // Phase 4
     auto sig = signRsaSha256(client.id.keyPem, clientSecret);
@@ -151,6 +165,91 @@ void testDestructionWipesOpenWindows() {
     };
     destroy(pairing);
     EXPECT_EQ(held(), 0);
+}
+
+using satellite::test::GivenBackMemory;
+
+std::string_view textOf(const std::array<uint8_t, 16>& secret) {
+    return {reinterpret_cast<const char*>(secret.data()), secret.size()};
+}
+
+void testNoKeyIsLeftBehind() {
+    TEST("a pairing that goes through leaves its AES key in no memory that is given back");
+    GameStreamTrustStore store;
+    EXPECT(store.initialize());
+    GameStreamPairing pairing(store);
+    const TestClientCreds client = makeClient("uuid-key", "TV");
+    EXPECT(pairing.openPinWindow("4821"));
+    const auto key = GameStreamPairing::derivePairingKey(clientSalt(), "4821");
+    const GivenBackMemory watched(textOf(key));
+    EXPECT(runFivePhaseClient(pairing, client, "192.168.1.50", "4821").status == PairStatus::Ok);
+    EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+}
+
+void testDestructionWipesAPairingThatIsHalfway() {
+    const auto key = GameStreamPairing::derivePairingKey(clientSalt(), "4821");
+    for (const bool isTheKey : {true, false}) {
+        TEST(std::string("~GameStreamPairing: ") +
+             (isTheKey ? "the AES key" : "the server's secret") +
+             " of a pairing that is halfway is wiped");
+        GameStreamTrustStore store;
+        EXPECT(store.initialize());
+        auto pairing = std::make_unique<GameStreamPairing>(store);
+        const TestClientCreds client = makeClient("uuid-half", "TV");
+        EXPECT(pairing->openPinWindow("4821"));
+        std::array<uint8_t, 16> secret{};
+        EXPECT(
+            runFivePhaseClient(*pairing, client, "192.168.1.50", "4821", false, &secret).status ==
+            PairStatus::Ok);
+        const GivenBackMemory watched(textOf(isTheKey ? key : secret));
+        pairing.reset();
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+}
+
+void testLockedOutAtEveryStep() {
+    TEST("an address that is locked out is turned away at every step");
+    GameStreamTrustStore store;
+    EXPECT(store.initialize());
+    GameStreamPairing pairing(store);
+    const TestClientCreds client = makeClient("atk-2", "BruteForcer");
+    EXPECT(pairing.openPinWindow("7391"));
+    EXPECT(runFivePhaseClient(pairing, client, "10.0.0.99", "0000").status ==
+           PairStatus::PinBurned);
+    const std::string hex(64, 'a');
+    const PairReply replies[] = {
+        pairing.handleClientChallenge("10.0.0.99", client.uuid, hex),
+        pairing.handleServerChallengeResp("10.0.0.99", client.uuid, hex),
+        pairing.handleClientPairingSecret("10.0.0.99", client.uuid, hex),
+        pairing.handleApolloOtpPair("10.0.0.99", client.uuid, "", hex, hex, hex, hex),
+    };
+    for (const PairReply& reply : replies) {
+        EXPECT(reply.status == PairStatus::LockedOut);
+        EXPECT(reply.retryAfterSec > 0U);
+    }
+}
+
+void testOtpSignedByAnother() {
+    TEST("Apollo OTP: the right words signed with another's key burn the window");
+    GameStreamTrustStore store;
+    EXPECT(store.initialize());
+    GameStreamPairing pairing(store);
+    const TestClientCreds shown = makeClient("art-2", "Artemis");
+    const TestClientCreds signing = makeClient("art-3", "Another");
+    const std::array<uint8_t, 16> salt = clientSalt();
+    const auto signature = signRsaSha256(signing.id.keyPem, salt);
+    EXPECT(signature.has_value());
+    if (!signature) return;
+    EXPECT(pairing.openOtpWindow("6543", "correct-horse"));
+    const auto proof = GameStreamPairing::deriveApolloOtpProof("6543", "correct-horse", salt);
+    const std::string& cert = shown.id.certPem;
+    const PairReply reply = pairing.handleApolloOtpPair(
+        "192.168.1.88", shown.uuid, shown.name, toHexUpper(salt),
+        toHexUpper({reinterpret_cast<const uint8_t*>(cert.data()), cert.size()}), toHexUpper(proof),
+        toHexUpper(*signature));
+    EXPECT(reply.status == PairStatus::PinBurned);
+    EXPECT(!pairing.isOtpWindowOpen());
+    EXPECT_EQ(store.clientCount(), size_t{0});
 }
 
 } // namespace
@@ -331,6 +430,10 @@ int main() {
         }
 
         testDestructionWipesOpenWindows();
+        testNoKeyIsLeftBehind();
+        testDestructionWipesAPairingThatIsHalfway();
+        testLockedOutAtEveryStep();
+        testOtpSignedByAnother();
 
         satellite::test::removeTestDir(tmpDir);
     });

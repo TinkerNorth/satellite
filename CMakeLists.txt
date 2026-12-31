@@ -2005,6 +2005,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # again. SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
     satellite_add_pure_test(test_pin_rotation
         tests/test_pin_rotation.cpp
+        tests/given_back_memory.cpp
     )
     target_compile_definitions(test_pin_rotation PRIVATE SATELLITE_BUILD_TESTS)
     target_link_libraries(test_pin_rotation PRIVATE satellite_test_session_seams)
@@ -3564,6 +3565,9 @@ if(TARGET satellite)
             tests/${gs_test}.cpp
             src/net/mdns_protocol.cpp
         )
+        if(gs_test STREQUAL "test_gamestream_pairing")
+            target_sources(${gs_test} PRIVATE tests/given_back_memory.cpp)
+        endif()
         if(gs_test STREQUAL "test_gamestream_http")
             target_sources(${gs_test} PRIVATE src/net/mdns_records.cpp)
             target_compile_definitions(${gs_test} PRIVATE

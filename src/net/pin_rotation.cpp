@@ -302,7 +302,7 @@ PinVerifyResult PinRotation::beginPake(const std::string& suite, const std::stri
     outServer.pakeSessionId = entry.pakeSessionId;
     // Do NOT hand the unconfirmed key out before Step 2 completes; callers
     // receive it only from confirmPake() after the client proves PIN knowledge.
-    outServer.sharedKeyHex.clear();
+    wipeString(outServer.sharedKeyHex);
     pendingPake_.push_back(std::move(entry));
     return {PinVerifyStatus::Ok, 0};
 }

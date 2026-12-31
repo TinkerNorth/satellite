@@ -41,10 +41,6 @@ void GameStreamPairing::wipeWindowsAndPendingLocked() noexcept {
     wipeString(activePin_);
     wipeString(activeOtpPin_);
     wipeString(activeOtpPassphrase_);
-    for (auto& [id, sess] : pendingByUniqueId_) {
-        (void)id;
-        sess.wipeSecrets();
-    }
     pendingByUniqueId_.clear();
 }
 
@@ -87,10 +83,6 @@ bool GameStreamPairing::openPinWindow(std::string pin, uint32_t ttlSec) {
     wipeString(activePin_);
     activePin_ = std::move(pin);
     pinExpiresAt_ = t + std::chrono::seconds(ttlSec);
-    for (auto& [id, sess] : pendingByUniqueId_) {
-        (void)id;
-        sess.wipeSecrets();
-    }
     pendingByUniqueId_.clear();
     return true;
 }
@@ -111,10 +103,6 @@ bool GameStreamPairing::openOtpWindow(std::string otpPin, std::string passphrase
 void GameStreamPairing::closePairingWindows() {
     std::lock_guard<TrackedMutex> lock(mutex_);
     wipeWindowsAndPendingLocked();
-    for (auto& [fp, sess] : phase4ReadyByFingerprint_) {
-        (void)fp;
-        sess.wipeSecrets();
-    }
     phase4ReadyByFingerprint_.clear();
 }
 
@@ -157,22 +145,9 @@ void GameStreamPairing::pruneExpiredLocked(std::chrono::steady_clock::time_point
         wipeString(activeOtpPin_);
         wipeString(activeOtpPassphrase_);
     }
-    for (auto it = pendingByUniqueId_.begin(); it != pendingByUniqueId_.end();) {
-        if (t >= it->second.expiresAt) {
-            it->second.wipeSecrets();
-            it = pendingByUniqueId_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = phase4ReadyByFingerprint_.begin(); it != phase4ReadyByFingerprint_.end();) {
-        if (t >= it->second.expiresAt) {
-            it->second.wipeSecrets();
-            it = phase4ReadyByFingerprint_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    const auto isOver = [t](const auto& session) { return t >= session.second.expiresAt; };
+    std::erase_if(pendingByUniqueId_, isOver);
+    std::erase_if(phase4ReadyByFingerprint_, isOver);
 }
 
 PairReply GameStreamPairing::handleGetServerCert(std::string_view clientIp,
