@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "globals.h"
+#include "net/own_exe_path.h"
 #include "platform/windows/win_utf8.h"
 #include "resource.h"
 #include "tray_icon.h"
@@ -25,14 +26,6 @@ namespace shell_integration {
 namespace {
 
 std::wstring toWide(const std::string& s) { return satellite::win::utf8ToWide(s); }
-
-// Inlined rather than shared from app_lifecycle: shell_integration is the lower layer.
-std::wstring exePathWide() {
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0 || n == MAX_PATH) return {};
-    return {buf, n};
-}
 
 // Caller must Release(). nullptr on failure.
 IShellLinkW* makeShellLink(const std::wstring& target, const std::wstring& args,
@@ -120,7 +113,7 @@ static bool logsFolder(std::wstring& out) {
 // launches a second satellite.exe with --check-updates that the singleton
 // mutex routes to the running instance's second-instance handler.
 static void addUserTasks(IObjectCollection* coll) {
-    const std::wstring exe = exePathWide();
+    const std::wstring exe = satellite::win::ownExePath();
     const std::wstring explorer = explorerPath();
     addTask(coll, explorer, dashboardUrl(), L"Open Dashboard",
             L"Open the Satellite dashboard in your browser", exe);

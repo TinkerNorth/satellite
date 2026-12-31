@@ -266,6 +266,7 @@ class OneHome(NamedTuple):
     pattern: re.Pattern[str]
     instead: str
     homes: dict[str, str]  # each file that has it all the same, and what for
+    in_strings: bool = False  # whether it is looked for in the code's texts as well
 
 
 ONE_HOME = (
@@ -300,6 +301,17 @@ ONE_HOME = (
             "src/platform/linux/config.cpp": "knows where Linux wants the settings",
             "src/platform/macos/config.mm": "knows where macOS wants the settings",
         },
+    ),
+    OneHome(
+        re.compile(r"\bGetModuleFileName\w*"),
+        "ownExePath (net/own_exe_path.h) is this program's path, however long",
+        {"src/net/own_exe_path.h": "is where it is"},
+    ),
+    OneHome(
+        re.compile(r"CurrentVersion\\\\Run\b"),
+        "setAutoStart, getAutoStart and reconcileAutoStart have the entry that starts Satellite",
+        {"src/platform/windows/run_entry.cpp": "is where they are"},
+        in_strings=True,
     ),
 )
 
@@ -850,8 +862,10 @@ def check_law_a7(root: Path, errors: list[str], rules: tuple[OneHome, ...] = ONE
     in_use: set[tuple[str, str]] = set()
     for f in iter_cpp_files(root / "src"):
         rel = rel_posix(f, root)
-        cleaned = strip_cpp(f.read_text(encoding="utf-8", errors="replace"), strip_strings=True)
+        text = f.read_text(encoding="utf-8", errors="replace")
+        code = {kept: strip_cpp(text, strip_strings=not kept) for kept in (False, True)}
         for rule in rules:
+            cleaned = code[rule.in_strings]
             for m in rule.pattern.finditer(cleaned):
                 if rel in rule.homes:
                     in_use.add((rule.instead, rel))

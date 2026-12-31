@@ -4,15 +4,15 @@
 
 #include "core/crash_reporting.h"
 
+#ifdef _WIN32
+#include "core/file_util.h"
+#include "net/own_exe_path.h"
+#endif
+
 #include <atomic>
 
 #ifdef SATELLITE_HAS_SENTRY
-#include <sentry.h>
-#ifdef _WIN32
-#include <windows.h>
-
-#include <cstddef>
-#endif
+#include <sentry.h> // has windows.h, which winsock2.h has to be ahead of
 #endif
 
 namespace satellite::crash {
@@ -35,22 +35,6 @@ bool sdkAvailable() {
 #ifdef SATELLITE_HAS_SENTRY
 namespace {
 
-#ifdef _WIN32
-// The crashpad backend is a separate process, staged beside satellite.exe by
-// CMake and shipped by the installer. The SDK's own lookup is relative to the
-// working directory, which a tray app launched from Explorer, or the service,
-// does not control. Empty when the exe path cannot be read.
-std::string crashpadHandlerPath() {
-    char exe[MAX_PATH];
-    const DWORD len = GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return "";
-    std::string handler(exe, len);
-    const std::size_t cut = handler.find_last_of("\\/");
-    if (cut != std::string::npos) handler.erase(cut + 1);
-    return handler + "crashpad_handler.exe";
-}
-#endif
-
 // Ownership passes to sentry_init, which takes the options whether or not it
 // succeeds.
 sentry_options_t* buildOptions() {
@@ -62,11 +46,18 @@ sentry_options_t* buildOptions() {
 
     // Not the working directory. A tray app launched from Explorer, or the
     // service, has no cwd worth writing run state into.
-    sentry_options_set_database_path(options, g_databaseDir.c_str());
-
 #ifdef _WIN32
-    const std::string handler = crashpadHandlerPath();
-    if (!handler.empty()) sentry_options_set_handler_path(options, handler.c_str());
+    sentry_options_set_database_pathw(options, pathFromUtf8(g_databaseDir).c_str());
+
+    // The crashpad backend is a separate process, staged beside satellite.exe by
+    // CMake and shipped by the installer. The SDK's own lookup is relative to the
+    // working directory, which a tray app launched from Explorer, or the service,
+    // does not control.
+    const std::filesystem::path exe = win::ownExePath();
+    const std::filesystem::path handler = exe.parent_path() / "crashpad_handler.exe";
+    if (!exe.empty()) sentry_options_set_handler_pathw(options, handler.c_str());
+#else
+    sentry_options_set_database_path(options, g_databaseDir.c_str());
 #endif
 
     sentry_options_set_release(options, release());

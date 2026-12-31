@@ -20,6 +20,7 @@
 #include "platform/windows/win_clipboard_bridge.h"
 #include "pointer_inject.h"
 #include "process_barrier.h"
+#include "run_entry.h"
 #include "shell_integration.h"
 #include "toast.h"
 #include "tray.h"
@@ -306,7 +307,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
 
     crash::init(g_configStore->current()->crashReporting, lifecycle::sentryDir());
     lifecycle::rearmCrashFilterChain();
-    lifecycle::reconcileAutoStart();
+    lifecycle::reconcileAutoStart(g_configStore->current()->autoStart);
 
     lifecycle::startFileLogger(lifecycle::logDir());
     if (g_installDefaultsApplied) {

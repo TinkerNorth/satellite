@@ -458,6 +458,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/gamepad_backend.cpp
     src/platform/windows/updater_adapter.cpp
     src/platform/windows/app_lifecycle.cpp
+    src/platform/windows/run_entry.cpp
     src/platform/windows/single_instance.cpp
     src/platform/windows/file_log.cpp
     src/platform/windows/shell_integration.cpp
@@ -2600,6 +2601,9 @@ if(TARGET satellite)
     satellite_add_settings_test(test_config_io)
     satellite_add_settings_test(test_machine_id src/net/machine_id.cpp)
     satellite_add_settings_test(test_tls src/net/tls.cpp)
+endif()
+if(WIN32)
+    satellite_add_settings_test(test_run_entry src/platform/windows/run_entry.cpp)
 endif()
 
 # Catalog builder + the locale completeness gate: WEB_LANG_DIR points the test

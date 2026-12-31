@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "config.h"
 
+#include "core/file_util.h"
 #include "net/atomic_file.h"
-#include "platform/windows/win_registry.h"
+#include "net/own_exe_path.h"
 #include "platform/windows/win_utf8.h"
 
-#include <cwchar>
 #include <filesystem>
 
 static bool configDirOverride(std::wstring& dir) {
@@ -46,66 +46,9 @@ bool atomicWriteFile(const std::string& path, const std::string& bytes) {
     return !wpath.empty() && satellite::atomicWriteFilePath(std::filesystem::path(wpath), bytes);
 }
 
-// Value name must match the literal Inno Setup writes ({#MyAppName}); keep its
-// casing consistent across writes. Value data is always the quoted absolute path:
-// an unquoted Run-key value into "C:\Program Files\..." is a binary-planting vector.
-static constexpr const wchar_t* kRunSubkeyW = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-static constexpr const wchar_t* kRunValueNameW = L"Satellite";
-
-static std::wstring moduleFilePathW() {
-    std::wstring buf(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-        if (n == 0) return {};
-        if (n < buf.size()) {
-            buf.resize(n);
-            return buf;
-        }
-        if (buf.size() >= 32768U) return {};
-        buf.resize(buf.size() * 2U);
-    }
-}
-
-// Tolerate either form; pre-1.0 installs wrote the value unquoted.
-static std::wstring stripQuotesW(const std::wstring& s) {
-    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') return s.substr(1, s.size() - 2);
-    return s;
-}
-
-void setAutoStart(bool enable) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunSubkeyW, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                        nullptr) != ERROR_SUCCESS) {
-        return;
-    }
-    if (enable) {
-        const std::wstring exe = moduleFilePathW();
-        if (!exe.empty()) {
-            const std::wstring q = L"\"" + exe + L"\"";
-            RegSetValueExW(key, kRunValueNameW, 0, REG_SZ, reinterpret_cast<const BYTE*>(q.c_str()),
-                           static_cast<DWORD>((q.size() + 1) * sizeof(wchar_t)));
-        }
-    } else {
-        RegDeleteValueW(key, kRunValueNameW);
-    }
-    RegCloseKey(key);
-}
-
-bool getAutoStart() {
-    const std::wstring entry =
-        satellite::win::registryString(HKEY_CURRENT_USER, kRunSubkeyW, kRunValueNameW);
-    const std::wstring self = moduleFilePathW();
-    if (self.empty()) return !entry.empty();
-
-    // A value pointing at a different exe (stale/side-loaded) reads as disabled
-    // so the UI doesn't lie. Case-insensitive per Windows path rules.
-    return _wcsicmp(stripQuotesW(entry).c_str(), self.c_str()) == 0;
-}
-
 std::string getExeDir() {
-    const std::wstring path = moduleFilePathW();
-    const auto pos = path.find_last_of(L"\\/");
-    return (pos != std::wstring::npos) ? satellite::win::wideToUtf8(path.substr(0, pos)) : ".";
+    const std::filesystem::path folder = satellite::win::ownExePath().parent_path();
+    return folder.empty() ? "." : satellite::utf8FromPath(folder);
 }
 
 std::string getCurrentDate() {

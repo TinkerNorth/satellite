@@ -9,6 +9,7 @@
 #include "core/semver.h"
 #include "driver_pins.h"
 #include "hidmaestro_report.h"
+#include "net/own_exe_path.h"
 
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -82,13 +83,8 @@ constexpr const wchar_t* kBrokerServiceName = L"SatelliteHmBroker";
 constexpr const wchar_t* kBrokerPipe = L"\\\\.\\pipe\\satellite-hm-broker";
 
 std::wstring modulePathDirFile(const wchar_t* filename) {
-    wchar_t buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return L"";
-    std::wstring path(buf, n);
-    const size_t slash = path.find_last_of(L'\\');
-    if (slash == std::wstring::npos) return L"";
-    return path.substr(0, slash + 1) + filename;
+    const std::filesystem::path exe = satellite::win::ownExePath();
+    return exe.empty() ? std::wstring() : (exe.parent_path() / filename).wstring();
 }
 
 std::wstring driverStoreRepository() {

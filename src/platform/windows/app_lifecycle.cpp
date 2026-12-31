@@ -6,7 +6,6 @@
 #include "platform/windows/win_utf8.h"
 
 #include "adapters/crash_adapter.h"
-#include "autostart_rule.h"
 #include "core/log_writer.h"
 #include "core/tracked_mutex.h"
 #include "hidmaestro_helper_client.h"
@@ -387,53 +386,6 @@ void applyRuntimeMitigations() {
     // time on OEM cross-signed driver shims/AV hooks; dynamic-code policy crashes
     // us when third-party hook DLLs (Discord overlay, RTSS) trampoline. We must
     // coexist with unsigned in-process tooling.
-}
-
-static std::wstring currentExePathW() {
-    std::wstring buf(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-        if (n == 0) return {};
-        if (n < buf.size()) {
-            buf.resize(n);
-            return buf;
-        }
-        if (buf.size() >= 32768U) return {};
-        buf.resize(buf.size() * 2U);
-    }
-}
-
-// Never deletes (the user toggle does that); the write rule is
-// runEntryNeedsWrite, which keeps an entry pointing at a DIFFERENT real exe.
-void reconcileAutoStart() {
-    if (!g_configStore->current()->autoStart) return;
-
-    const std::wstring exeW = currentExePathW();
-    if (exeW.empty()) return;
-
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
-                        nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key,
-                        nullptr) != ERROR_SUCCESS) {
-        return;
-    }
-
-    const std::wstring existingW = satellite::win::registryString(key, nullptr, L"Satellite");
-    const std::string existing = satellite::win::wideToUtf8(existingW);
-    const std::string exe = satellite::win::wideToUtf8(exeW);
-    const std::wstring existingPathW =
-        (existingW.size() >= 2 && existingW.front() == L'"' && existingW.back() == L'"')
-            ? existingW.substr(1, existingW.size() - 2)
-            : existingW;
-    const bool existingTargetExists =
-        !existingPathW.empty() &&
-        GetFileAttributesW(existingPathW.c_str()) != INVALID_FILE_ATTRIBUTES;
-    if (runEntryNeedsWrite(existing, exe, existingTargetExists)) {
-        const std::wstring quotedW = L"\"" + exeW + L"\"";
-        RegSetValueExW(key, L"Satellite", 0, REG_SZ, reinterpret_cast<const BYTE*>(quotedW.c_str()),
-                       static_cast<DWORD>((quotedW.size() + 1) * sizeof(wchar_t)));
-    }
-    RegCloseKey(key);
 }
 
 } // namespace lifecycle

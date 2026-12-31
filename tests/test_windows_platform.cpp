@@ -4,14 +4,12 @@
 #include "../src/platform/windows/ui_access.h"
 #include "../src/platform/windows/crypto.h"
 #include "../src/net/pairing_keys.h"
-#include "../src/platform/windows/autostart_rule.h"
 #include "../src/platform/windows/tray_menu.h"
 #include "../src/platform/windows/pair_uri.h"
 #include "../src/platform/windows/installer_launch_error.h"
 #include "../src/platform/windows/update_toast.h"
 #include "../src/platform/windows/pointer_inject.h"
 #include "../src/platform/windows/app_lifecycle.h"
-#include "../src/platform/windows/win_registry.h"
 #include "../src/core/log_rotation.h"
 #include "../src/core/update_service.h"
 
@@ -189,71 +187,6 @@ static void testDiscoveryBroadcastConfig() {
     }
 }
 
-static void testAutoStartEnable() {
-    setAutoStart(false);
-
-    TEST("getAutoStart: false on a clean profile");
-    EXPECT_EQ(getAutoStart(), false);
-
-    setAutoStart(true);
-
-    TEST("getAutoStart: true after enable");
-    EXPECT_EQ(getAutoStart(), true);
-}
-
-static void testAutoStartDisable() {
-    setAutoStart(true);
-    EXPECT_EQ(getAutoStart(), true);
-
-    setAutoStart(false);
-
-    TEST("getAutoStart: false after disable");
-    EXPECT_EQ(getAutoStart(), false);
-}
-
-static void testAutoStartIdempotent() {
-    setAutoStart(false);
-
-    TEST("setAutoStart(false): no-op when not previously enabled");
-    setAutoStart(false);
-    EXPECT_EQ(getAutoStart(), false);
-
-    TEST("setAutoStart(true) twice: still enabled");
-    setAutoStart(true);
-    setAutoStart(true);
-    EXPECT_EQ(getAutoStart(), true);
-}
-
-static const wchar_t* const RUN_SUBKEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-
-// The Run entry as a writer that miscounts leaves it: the command, its end, and one byte more.
-static bool writeOddRunEntry(const std::wstring& command) {
-    std::vector<BYTE> bytes((command.size() + 1) * sizeof(wchar_t) + 1, BYTE{'Z'});
-    std::memcpy(bytes.data(), command.c_str(), bytes.size() - 1);
-    return RegSetKeyValueW(HKEY_CURRENT_USER, RUN_SUBKEY, L"Satellite", REG_SZ, bytes.data(),
-                           static_cast<DWORD>(bytes.size())) == ERROR_SUCCESS;
-}
-
-static void testAutoStartEntryOfAnOddByteCount() {
-    TEST("getAutoStart: an entry with an odd byte behind its end is still this exe's");
-    wchar_t self[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    EXPECT(writeOddRunEntry(L"\"" + std::wstring(self) + L"\""));
-    EXPECT(getAutoStart());
-
-    TEST("reconcileAutoStart: another exe's entry with an odd byte behind its end is left alone");
-    wchar_t system[MAX_PATH] = {};
-    GetSystemDirectoryW(system, MAX_PATH);
-    const std::wstring other = L"\"" + std::wstring(system) + L"\\cmd.exe\"";
-    EXPECT(writeOddRunEntry(other));
-    Config cfg;
-    cfg.autoStart = true;
-    g_configStore = std::make_unique<ConfigStore>(cfg, nullptr);
-    lifecycle::reconcileAutoStart();
-    g_configStore.reset();
-    EXPECT(satellite::win::registryString(HKEY_CURRENT_USER, RUN_SUBKEY, L"Satellite") == other);
-}
-
 static void testGetExeDir() {
     TEST("getExeDir: returns a non-empty path");
     std::string d = getExeDir();
@@ -375,30 +308,6 @@ static void testResolvePairingSharedKey() {
     PairingKeyOutcome o5 = resolvePairingSharedKey(allZero, serverPk, serverSk, k5);
     EXPECT(o5 == PairingKeyOutcome::InvalidClientKey);
     EXPECT(k5.empty());
-}
-
-static void testRunEntryRule() {
-    TEST("runEntryNeedsWrite: an absent entry is written");
-    EXPECT(lifecycle::runEntryNeedsWrite("", "C:\\a\\satellite.exe", false));
-
-    TEST("runEntryNeedsWrite: an entry already pointing at this exe is rewritten, whatever "
-         "its quoting or case");
-    EXPECT(lifecycle::runEntryNeedsWrite("\"C:\\A\\SATELLITE.EXE\"", "C:\\a\\satellite.exe", true));
-    EXPECT(lifecycle::runEntryNeedsWrite("C:\\a\\satellite.exe", "C:\\a\\satellite.exe", true));
-
-    TEST("runEntryNeedsWrite: another exe that still exists is left alone");
-    EXPECT(!lifecycle::runEntryNeedsWrite("\"C:\\other\\satellite.exe\"", "C:\\a\\satellite.exe",
-                                          true));
-
-    TEST("runEntryNeedsWrite: another exe that is gone is replaced");
-    EXPECT(lifecycle::runEntryNeedsWrite("\"C:\\gone\\satellite.exe\"", "C:\\a\\satellite.exe",
-                                         false));
-
-    TEST("stripQuotes: only a matched pair comes off");
-    EXPECT(lifecycle::stripQuotes("\"x\"") == "x");
-    EXPECT(lifecycle::stripQuotes("\"x") == "\"x");
-    EXPECT(lifecycle::stripQuotes("x") == "x");
-    EXPECT(lifecycle::stripQuotes("\"") == "\"");
 }
 
 // Named outside EXPECT: MinGW builds MF_GRAYED by
@@ -877,16 +786,11 @@ int main() {
         testLogRotationPreservesPreviousFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();
-        testAutoStartEnable();
-        testAutoStartDisable();
-        testAutoStartIdempotent();
-        testAutoStartEntryOfAnOddByteCount();
         testGetExeDir();
         testGetCurrentDate();
         testHexCodec();
         testPointerRefusalMessage();
         testResolvePairingSharedKey();
-        testRunEntryRule();
         testUpdateMenuItem();
         testScreenItems();
         testSystemLanguages();

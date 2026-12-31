@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "toast.h"
+#include "net/own_exe_path.h"
 #include "net/pairing_service.h"
 #include "pair_uri.h"
 #include "platform/windows/win_utf8.h"
@@ -207,8 +208,8 @@ bool showScreenToast(const std::string& sentence) {
 }
 
 void registerPairProtocol() {
-    wchar_t exePath[MAX_PATH]{};
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
+    const std::wstring exe = satellite::win::ownExePath();
+    if (exe.empty()) return;
 
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\satellite-pair", 0, nullptr, 0,
@@ -225,7 +226,7 @@ void registerPairProtocol() {
     HKEY cmdKey = nullptr;
     if (RegCreateKeyExW(key, L"shell\\open\\command", 0, nullptr, 0, KEY_WRITE, nullptr, &cmdKey,
                         nullptr) == ERROR_SUCCESS) {
-        const std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" \"%1\"";
+        const std::wstring cmd = L"\"" + exe + L"\" \"%1\"";
         RegSetValueExW(cmdKey, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
                        static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(cmdKey);
