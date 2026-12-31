@@ -9,6 +9,7 @@
 #include "cast_test_chain.h"
 
 #include "core/cast/cast_message.h"
+#include "core/json.h"
 #include "net/cast_querier.h"
 #include "net/openssl_handles.h"
 #include "net/socket_wait.h"
@@ -93,8 +94,8 @@ class FakeTv {
     void hear(const CastMessage& message);
     void hearPlatform(const std::string& type, const std::string& request);
     void hearReceiver(const std::string& type, const std::string& request, const std::string& sdp,
-                      const std::string& reason, const std::string& overlay,
-                      const std::string& captureStrategy);
+                      const std::string& reason);
+    void keep(const std::string& type, const Json& body); // with the lock held
     void prove(ByteView challenge);
     void start(const std::string& request);
     void endStream(const std::string& reason);

@@ -323,9 +323,13 @@ void FakeTv::hear(const CastMessage& message) {
     const Json body =
         message.text() != nullptr ? Json::parse(*message.text(), nullptr, false) : Json::object();
     const std::string type = jsonStr(body, "type");
+    const bool toReceiver =
+        message.nameSpace == DISH_NAMESPACE && message.destination == transport();
     if (message.nameSpace != HEARTBEAT_NAMESPACE) {
+        // One lock for both: who finds a message among told() finds what came with it.
         const std::lock_guard lock(mutex_);
         told_.push_back(std::string(space->second) + (type.empty() ? "" : ":" + type));
+        if (toReceiver) keep(type, body);
     }
     const Json id = body.contains("requestId") ? body["requestId"] : Json();
     if (message.nameSpace == AUTH_NAMESPACE) {
@@ -337,9 +341,20 @@ void FakeTv::hear(const CastMessage& message) {
         }
     } else if (message.nameSpace == PLATFORM_NAMESPACE) {
         hearPlatform(type, id.dump());
-    } else if (message.nameSpace == DISH_NAMESPACE && message.destination == transport()) {
-        hearReceiver(type, id.dump(), jsonStr(body, "sdp"), jsonStr(body, "reason"),
-                     jsonStr(body, "overlay"), jsonStr(body, "captureStrategy"));
+    } else if (toReceiver) {
+        hearReceiver(type, id.dump(), jsonStr(body, "sdp"), jsonStr(body, "reason"));
+    }
+}
+
+void FakeTv::keep(const std::string& type, const Json& body) {
+    if (type == "STREAM_START") {
+        lastStartOverlay_ = jsonStr(body, "overlay");
+        lastStartCaptureStrategy_ = jsonStr(body, "captureStrategy");
+    } else if (type == "STREAM_OVERLAY") {
+        lastOverlayMode_ = jsonStr(body, "overlay");
+    } else if (type == "STOP") {
+        lastStopReason_ = jsonStr(body, "reason");
+        if (lastStopReason_ == "failed") sawFailedStop_.store(true);
     }
 }
 
@@ -376,22 +391,12 @@ void FakeTv::hearPlatform(const std::string& type, const std::string& request) {
 }
 
 void FakeTv::hearReceiver(const std::string& type, const std::string& request,
-                          const std::string& sdp, const std::string& reason,
-                          const std::string& overlay, const std::string& captureStrategy) {
+                          const std::string& sdp, const std::string& reason) {
     if (type == "PING") {
         sayReceiverStatus();
     } else if (type == "STREAM_START") {
-        {
-            const std::lock_guard lock(mutex_);
-            lastStartOverlay_ = overlay;
-            lastStartCaptureStrategy_ = captureStrategy;
-        }
         start(request);
     } else if (type == "STREAM_OVERLAY") {
-        {
-            const std::lock_guard lock(mutex_);
-            lastOverlayMode_ = overlay;
-        }
         sayToAll(transport(), DISH_NAMESPACE,
                  jsonDump({{"type", "STREAM_ACK"},
                            {"sessionId", stream_},
@@ -404,17 +409,10 @@ void FakeTv::hearReceiver(const std::string& type, const std::string& request,
         sayToAll(transport(), DISH_NAMESPACE,
                  R"({"type":"STREAM_METRICS","requestId":)" + request +
                      R"(,"metrics":{"fps":59.9,"width":1920,"height":1080,"codec":"video/H264"}})");
+    } else if (type == "STOP" && reason == "failed") {
+        endStream("sender-failed");
     } else if (type == "STOP") {
-        {
-            const std::lock_guard lock(mutex_);
-            lastStopReason_ = reason;
-        }
-        if (reason == "failed") {
-            sawFailedStop_.store(true);
-            endStream("sender-failed");
-        } else {
-            closeApp();
-        }
+        closeApp();
     }
 }
 
