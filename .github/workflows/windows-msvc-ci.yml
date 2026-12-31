@@ -138,11 +138,23 @@ jobs:
         run: (Get-CimInstance Win32_Processor).Name
 
       - name: Test
+        id: tests
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         shell: pwsh
         run: ctest --preset windows-msvc-ninja -j $env:NUMBER_OF_PROCESSORS
+
+      # CTest shows what a test said only when it fails. All of it is in this file, the lock laws'
+      # pairs, nestings and blocking regions too.
+      - name: Upload what the tests said
+        if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-windows-x64-msvc
+          path: build-msvc/Testing/Temporary/LastTest.log
+          retention-days: 14
+          if-no-files-found: error
 
       # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
       # starts a Satellite, which does write there.
