@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "controller_db_adapter.h"
 
+#include "core/file_util.h"
 #include "net/sha256_util.h"
 
-#include <chrono>
-#include <cstdio>
-#include <fstream>
 #include <algorithm>
-#include <iterator>
+#include <chrono>
+#include <system_error>
 #include <utility>
 
 using satellite::ControllerDbFiles;
@@ -17,37 +16,23 @@ namespace {
 
 constexpr const char* CACHE_PREFIX = "controllerdb-";
 
-bool readWhole(const std::string& path, std::string& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    const std::streampos endPos = f.tellg();
-    if (endPos < 0) {
-        f.clear();
-        f.seekg(0, std::ios::beg);
-        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        return !f.bad();
-    }
-    const auto size = static_cast<size_t>(endPos);
-    out.resize(size);
-    f.seekg(0, std::ios::beg);
-    return size == 0 || static_cast<bool>(f.read(out.data(), static_cast<std::streamsize>(size)));
-}
-
-using FilePathOf = std::function<std::string(const std::string&, const satellite::ManifestFile&)>;
+using FilePathOf =
+    std::function<std::filesystem::path(const std::string&, const satellite::ManifestFile&)>;
 
 // The manifest at `manifestPath`, then every file it lists, each read by
 // `pathOf`. False when the manifest or a listed file is missing; whether the
 // bytes match is the snapshot's question.
-bool readCopy(const std::string& manifestPath, const FilePathOf& pathOf, ControllerDbFiles& out) {
+bool readCopy(const std::filesystem::path& manifestPath, const FilePathOf& pathOf,
+              ControllerDbFiles& out) {
     out = ControllerDbFiles{};
-    if (!readWhole(manifestPath, out.manifest)) return false;
+    if (!satellite::readFileBytes(manifestPath, out.manifest)) return false;
     ControllerDbManifest manifest;
     if (satellite::parseControllerDbManifest(out.manifest, manifest) != satellite::DbParse::Ok) {
         return false;
     }
     for (const auto& entry : manifest.files) {
         std::string bytes;
-        if (!readWhole(pathOf(entry.first, entry.second), bytes)) return false;
+        if (!satellite::readFileBytes(pathOf(entry.first, entry.second), bytes)) return false;
         out.files[entry.first] = std::move(bytes);
     }
     return true;
@@ -80,13 +65,9 @@ std::string controllerDbCacheFileName(const std::string& manifestPath, const std
     return controllerDbCacheName(sha256 + "-" + manifestPath);
 }
 
-std::string controllerDbCacheDirFor(const std::string& configFilePath) {
-    const size_t slash = configFilePath.find_last_of("/\\");
-    return slash == std::string::npos ? std::string(".") : configFilePath.substr(0, slash);
-}
-
-ControllerDbAdapter::ControllerDbAdapter(std::string bundledDir, std::string cacheDir,
-                                         DbHttpGet get, DbWriteFile write)
+ControllerDbAdapter::ControllerDbAdapter(std::filesystem::path bundledDir,
+                                         std::filesystem::path cacheDir, DbHttpGet get,
+                                         DbWriteFile write)
     : bundledDir_(std::move(bundledDir)), cacheDir_(std::move(cacheDir)), get_(std::move(get)),
       write_(std::move(write)) {}
 
@@ -101,22 +82,20 @@ std::string ControllerDbAdapter::sha256Hex(const std::string& bytes) {
 
 bool ControllerDbAdapter::readBundled(ControllerDbFiles& out) {
     return readCopy(
-        bundledDir_ + "/" + satellite::CONTROLLER_DB_MANIFEST,
-        [this](const std::string& p, const satellite::ManifestFile&) {
-            return bundledDir_ + "/" + p;
-        },
+        bundledDir_ / satellite::CONTROLLER_DB_MANIFEST,
+        [this](const std::string& p, const satellite::ManifestFile&) { return bundledDir_ / p; },
         out);
 }
 
-std::string ControllerDbAdapter::cacheManifestPath() const {
-    return cacheDir_ + "/" + controllerDbCacheName(satellite::CONTROLLER_DB_MANIFEST);
+std::filesystem::path ControllerDbAdapter::cacheManifestPath() const {
+    return cacheDir_ / controllerDbCacheName(satellite::CONTROLLER_DB_MANIFEST);
 }
 
 bool ControllerDbAdapter::readCache(ControllerDbFiles& out) {
     return readCopy(
         cacheManifestPath(),
         [this](const std::string& p, const satellite::ManifestFile& f) {
-            return cacheDir_ + "/" + controllerDbCacheFileName(p, f.sha256);
+            return cacheDir_ / controllerDbCacheFileName(p, f.sha256);
         },
         out);
 }
@@ -129,7 +108,7 @@ bool ControllerDbAdapter::readCache(ControllerDbFiles& out) {
 // unread file.
 bool ControllerDbAdapter::writeCache(const ControllerDbFiles& files) {
     std::string previous;
-    const bool hadCache = readWhole(cacheManifestPath(), previous);
+    const bool hadCache = satellite::readFileBytes(cacheManifestPath(), previous);
     ControllerDbManifest manifest;
     if (satellite::parseControllerDbManifest(files.manifest, manifest) != satellite::DbParse::Ok) {
         return false;
@@ -137,8 +116,8 @@ bool ControllerDbAdapter::writeCache(const ControllerDbFiles& files) {
     for (const auto& entry : manifest.files) {
         const auto bytes = files.files.find(entry.first);
         if (bytes == files.files.end()) return false;
-        const std::string path =
-            cacheDir_ + "/" + controllerDbCacheFileName(entry.first, entry.second.sha256);
+        const std::filesystem::path path =
+            cacheDir_ / controllerDbCacheFileName(entry.first, entry.second.sha256);
         if (!write_(path, bytes->second)) return false;
     }
     if (!write_(cacheManifestPath(), files.manifest)) return false;
@@ -158,8 +137,8 @@ void ControllerDbAdapter::removeUnnamed(const std::vector<std::string>& before,
     for (const std::string& name : before) {
         const bool stillNamed = std::find(now.begin(), now.end(), name) != now.end();
         if (stillNamed) continue;
-        const std::string path = cacheDir_ + "/" + name;
-        if (std::remove(path.c_str()) != 0) continue;
+        std::error_code stays;
+        std::filesystem::remove(cacheDir_ / name, stays);
     }
 }
 

@@ -89,12 +89,6 @@ static PrivateFileReport narrowPrivateFile(const std::string& path) {
     return report;
 }
 
-std::string configDir() {
-    const std::string path = configPath();
-    const size_t slash = path.find_last_of('/');
-    return slash != std::string::npos ? path.substr(0, slash) : std::string(".");
-}
-
 std::vector<PrivateFileReport> narrowPrivateFiles(const std::string& configDir) {
     std::vector<PrivateFileReport> reports;
     for (const char* name : PRIVATE_FILES) {

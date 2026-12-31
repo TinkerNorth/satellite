@@ -38,8 +38,5 @@ struct PrivateFileReport {
 // a save is the only other thing that narrows it, so this runs at every start.
 std::vector<PrivateFileReport> narrowPrivateFiles(const std::string& configDir);
 
-// The directory configPath() names a file in.
-std::string configDir();
-
 // The log line for a report, empty for Absent and Private.
 std::string privateFileLogLine(const PrivateFileReport& report);

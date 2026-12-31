@@ -4,18 +4,18 @@
 // generate a self-signed pair on first run and persist it beside the config
 // file for a stable identity.
 #include "tls.h"
-#include "config.h" // configPath()
+#include "core/config_io.h"
+#include "core/file_util.h"
 #include "core/hex.h"
 #include "net/atomic_file.h"
 #include "net/x509_self_signed.h"
 
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
-#include <string_view>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -24,24 +24,23 @@
 
 namespace {
 
-// The cert/key live in the same directory as the config file. configPath() is UTF-8 on every
-// platform; as char, Windows would read it in the process's own code page.
-std::filesystem::path certDir() {
-    const std::string config = configPath();
-    const std::filesystem::path dir =
-        std::filesystem::path(std::u8string(config.begin(), config.end())).parent_path();
-    return dir.empty() ? std::filesystem::path(".") : dir;
-}
-
-// OpenSSL opens a file by its UTF-8 name on every platform.
-std::string utf8Name(const std::filesystem::path& path) {
-    const std::u8string name = path.u8string();
-    return {name.begin(), name.end()};
-}
-
-bool fileExists(const std::filesystem::path& path) {
-    std::ifstream f(path);
-    return f.good();
+// Whether OpenSSL can serve with the two: both are whole, and they belong together.
+bool isUsablePair(const std::filesystem::path& certPath, const std::filesystem::path& keyPath) {
+    using namespace satellite::net;
+    std::string certPem;
+    std::string keyPem;
+    if (!satellite::readFileBytes(certPath, certPem) ||
+        !satellite::readFileBytes(keyPath, keyPem)) {
+        return false;
+    }
+    const BioHandle certBio(BIO_new_mem_buf(certPem.data(), static_cast<int>(certPem.size())));
+    const BioHandle keyBio(BIO_new_mem_buf(keyPem.data(), static_cast<int>(keyPem.size())));
+    const X509Handle cert(PEM_read_bio_X509(certBio.get(), nullptr, nullptr, nullptr));
+    const KeyHandle key(PEM_read_bio_PrivateKey(keyBio.get(), nullptr, nullptr, nullptr));
+    OPENSSL_cleanse(keyPem.data(), keyPem.size());
+    const bool isUsable = cert && key && X509_check_private_key(cert.get(), key.get()) == 1;
+    ERR_clear_error(); // what the two were not is no news to the next caller
+    return isUsable;
 }
 
 std::string bioToString(BIO* bio) {
@@ -79,14 +78,13 @@ bool generateSelfSigned(const std::filesystem::path& certPath,
 } // namespace
 
 bool ensureServerCert(std::string& certPath, std::string& keyPath) {
-    const std::filesystem::path dir = certDir();
+    const std::filesystem::path dir = configFolder();
     const std::filesystem::path cert = dir / "server-cert.pem";
     const std::filesystem::path key = dir / "server-key.pem";
-    certPath = utf8Name(cert);
-    keyPath = utf8Name(key);
+    certPath = satellite::utf8FromPath(cert);
+    keyPath = satellite::utf8FromPath(key);
 
-    if (fileExists(cert) && fileExists(key)) return true;
-    return generateSelfSigned(cert, key);
+    return isUsablePair(cert, key) || generateSelfSigned(cert, key);
 }
 
 bool isSafeNormalizedDir(const std::filesystem::path& dir) {
@@ -121,7 +119,7 @@ FILE* openServerCertReadOnly(const std::filesystem::path& dir) {
 }
 
 std::string serverCertSha256Hex() {
-    FILE* f = openServerCertReadOnly(certDir());
+    FILE* f = openServerCertReadOnly(configFolder());
     if (f == nullptr) return {};
     X509* cert = PEM_read_X509(f, nullptr, nullptr, nullptr);
     (void)std::fclose(f);

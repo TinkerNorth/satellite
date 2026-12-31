@@ -46,15 +46,6 @@ std::string envDsn();
 // machine that is not theirs.
 bool shouldArm(const char* compiled, const char* envOverride, bool userEnabled);
 
-// Derives the SDK's state directory from the config file's path: the config
-// file's own directory, plus a "sentry" subdirectory. Pure and separator-aware
-// so it can be checked against explicit inputs.
-//
-// Windows passes lifecycle::sentryDir() instead, so crash state lands beside
-// the existing dumps\ and logs\ in LocalAppData rather than in the roaming
-// profile.
-std::string databaseDirFor(const std::string& configFilePath);
-
 // Narrow control seam injected into RouteServices so src/net/routes_admin.cpp
 // never includes src/adapters/crash_adapter.h.
 struct CrashControl {

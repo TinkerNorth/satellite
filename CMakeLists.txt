@@ -1839,7 +1839,6 @@ satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
 satellite_add_pure_test(test_firewall_status tests/test_firewall_status.cpp)
 satellite_add_pure_test(test_codecs tests/test_codecs.cpp)
-satellite_add_pure_test(test_machine_id tests/test_machine_id.cpp)
 satellite_add_pure_test(test_discovery tests/test_discovery.cpp)
 satellite_add_pure_test(test_github_release tests/test_github_release.cpp)
 satellite_add_pure_test(test_update_service tests/test_update_service.cpp)
@@ -2459,6 +2458,9 @@ endif()
 # (the Windows list would drag tray/toast/COM surface into a test binary).
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(SATELLITE_ROUTE_TEST_COMMON_SOURCES
+        # Beside the platform's configPath(), which it asks for: a linker goes through this
+        # archive once, and through the shared one after it.
+        src/core/config_io.cpp
         src/net/routes_common.cpp
         src/net/event_stream.cpp
         src/net/admin_json.cpp
@@ -2570,6 +2572,30 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_admin.cpp)
     satellite_add_route_test(test_routes_screen
         "${SATELLITE_ROUTES_CLIENT_SOURCES};${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_screen.cpp)
+endif()
+
+# The settings, and what lies beside them, over the system's own configPath().
+function(satellite_add_settings_test name)
+    add_executable(${name} tests/${name}.cpp ${ARGN})
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(WIN32)
+        target_sources(${name} PRIVATE src/platform/windows/config.cpp)
+        target_include_directories(${name} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vigem/include)
+        target_link_libraries(${name} PRIVATE shell32 ole32 advapi32)
+        if(MINGW)
+            target_link_options(${name} PRIVATE -static)
+        endif()
+    else()
+        target_link_libraries(${name} PRIVATE satellite_test_route_common)
+    endif()
+    satellite_use_platform_headers(${name})
+    satellite_test_target(${name})
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+if(TARGET satellite)
+    satellite_add_settings_test(test_config_io)
+    satellite_add_settings_test(test_machine_id src/net/machine_id.cpp)
+    satellite_add_settings_test(test_tls src/net/tls.cpp)
 endif()
 
 # Catalog builder + the locale completeness gate: WEB_LANG_DIR points the test
@@ -2761,8 +2787,8 @@ endif()
 
 # Exercises the macOS-only adapters that don't need an entitled process or a
 # desktop session: config persistence under ~/Library/Application Support,
-# LaunchAgent autostart plist handling, the keyfile-backed dpapi* keystore,
-# path utilities, and PIN rotation semantics. HOME is redirected into a
+# LaunchAgent autostart plist handling, path utilities, and PIN rotation
+# semantics. HOME is redirected into a
 # per-test tmpdir by the harness, and launchctl registration is compiled out
 # under SATELLITE_BUILD_TESTS, so the suite never touches real user state.
 if(APPLE)
@@ -2928,7 +2954,6 @@ if(WIN32)
         src/platform/windows/file_log.cpp
         src/net/pin_rotation.cpp
         src/net/pairing_keys.cpp
-        src/net/tls.cpp
     )
     target_include_directories(test_windows_platform PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src

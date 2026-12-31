@@ -150,11 +150,12 @@ static int runSatellite() {
         logBackendAvailability();
         if (!startNetwork() || !startCrypto()) return 1;
         LogAdapter logAdapter;
-        const std::vector<PrivateFileReport> privateFiles = narrowPrivateFiles(configDir());
+        const std::vector<PrivateFileReport> privateFiles =
+            narrowPrivateFiles(configFolder().string());
         g_configStore =
             std::make_unique<ConfigStore>(loadConfigSeedingAutostart(), saveConfig, &logAdapter);
 
-        crash::init(g_configStore->current()->crashReporting, crash::databaseDirFor(configPath()));
+        crash::init(g_configStore->current()->crashReporting, (configFolder() / "sentry").string());
         lifecycle::startFileLogger(lifecycle::logDir());
         logPrivateFiles(privateFiles);
 

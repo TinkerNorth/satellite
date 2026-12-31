@@ -31,9 +31,8 @@ void testBytes() {
 
 void testFile() {
     using satellite::net::sha256OfFile;
-    // Letters that a Windows code page lacks, as a person's profile folder may have.
     const std::filesystem::path file =
-        satellite::test::ownFolder() / std::filesystem::path(u8"Jos\u00e9-\u65e5\u672c.bin");
+        satellite::test::ownFolder() / satellite::test::foreignName();
     const auto hashOf = [&file](const std::string& content) {
         std::ofstream(file, std::ios::binary | std::ios::trunc) << content;
         std::string hex;

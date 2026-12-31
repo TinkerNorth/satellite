@@ -34,7 +34,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -223,11 +222,7 @@ static bool g_installDefaultsApplied = false;
 // On first run (no JSON yet) seed autostart from the registry so the
 // installer's task selection survives; the JSON is authoritative after that.
 Config loadConfigSeedingAutostart() {
-    bool firstRun = false;
-    {
-        std::ifstream probe(configPath());
-        firstRun = !probe.is_open();
-    }
+    const bool firstRun = !configExists();
     Config cfg = loadConfig();
     if (firstRun) cfg.autoStart = getAutoStart();
     return cfg;

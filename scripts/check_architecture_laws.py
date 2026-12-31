@@ -289,6 +289,18 @@ ONE_HOME = (
             "src/platform/linux/linux_clipboard_bridge.cpp": "gives up on a full pipe in time",
         },
     ),
+    OneHome(
+        re.compile(r"\bconfigPath\s*\("),
+        "core/config_io.h has the settings, whether there are any, and their folder; "
+        "of the text itself Windows makes another path",
+        {
+            "src/core/config_io.h": "declares it",
+            "src/core/config_io.cpp": "is where a path is made of it",
+            "src/platform/windows/config.cpp": "knows where Windows wants the settings",
+            "src/platform/linux/config.cpp": "knows where Linux wants the settings",
+            "src/platform/macos/config.mm": "knows where macOS wants the settings",
+        },
+    ),
 )
 
 # ── Law A8 constants ─────────────────────────────────────────────────────────

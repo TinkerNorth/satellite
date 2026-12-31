@@ -11,9 +11,10 @@
 #include "app/screen_host.h"
 #include "app/screen_service.h"
 #include "app/screen_settings.h"
-#include "config.h"
+#include "core/config_io.h"
 #include "core/config_store.h"
 #include "core/controller_db_service.h"
+#include "core/file_util.h"
 #include "core/ipv4_util.h"
 #include "core/screen/gf_kernel.h"
 #include "core/session_service.h"
@@ -21,6 +22,7 @@
 #include "core/update_service.h"
 #include "gamestream/gs_satellite_adapter.h"
 #include "globals.h"
+#include "net/atomic_file.h"
 #include "net/discovery.h"
 #include "net/local_iface.h"
 #include "net/machine_id.h"
@@ -61,7 +63,7 @@ buildScreenPorts(const RuntimeHostConfig& cfg,
 
 satellite::gamestream::GameStreamSatelliteOptions buildGameStreamOptions() {
     satellite::gamestream::GameStreamSatelliteOptions gsOpts;
-    gsOpts.isolatedTrustDir = std::filesystem::path(configPath()).parent_path() / "gamestream";
+    gsOpts.isolatedTrustDir = configFolder() / "gamestream";
     gsOpts.uniqueId = ensureMachineId();
     gsOpts.refreshIdentity = [](satellite::gamestream::HostIdentity& id) {
         char hostBuf[128] = {};
@@ -115,9 +117,11 @@ struct RuntimeHost::Impl {
           screen(screenPorts.refs(), screenSettingsFromConfig(), sessions, screenEpoch, *cfg.log,
                  satellite::screen::fastestGfKernel().multiplyAdd, defaultScreenWaits(), castMedia),
           updates(*cfg.updater, *cfg.log, configStore),
-          controllerDbAdapter((std::filesystem::path(cfg.webDir) / "controllers" / "v1").string(),
-                              controllerDbCacheDirFor(configPath()), controllerDbHttpGet,
-                              atomicWriteFile),
+          controllerDbAdapter(satellite::pathFromUtf8(cfg.webDir) / "controllers" / "v1",
+                              configFolder(), controllerDbHttpGet,
+                              [](const std::filesystem::path& path, const std::string& bytes) {
+                                  return satellite::atomicWriteFilePath(path, bytes);
+                              }),
           controllerDb(controllerDbAdapter, *cfg.log, configStore),
           gamestream(buildGameStreamOptions(), sessions, &screen, cfg.log),
           routeServices{

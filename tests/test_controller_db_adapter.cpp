@@ -4,6 +4,7 @@
 // held to its own manifest, and the flat-file cache written and read back.
 #include "../src/adapters/controller_db_adapter.h"
 #include "../src/core/controller_db.h"
+#include "../src/net/atomic_file.h"
 
 #include <sodium.h>
 
@@ -11,7 +12,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <string>
 #include <system_error>
@@ -22,36 +22,21 @@ using namespace satellite;
 
 namespace {
 
-bool writeBesideAndRename(const std::string& path, const std::string& bytes) {
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary);
-        if (!f.is_open()) return false;
-        f << bytes;
-    }
-    // std::rename refuses an existing target on Windows; this replaces it on every lane, as the
-    // production writers do.
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    return !ec;
+bool writeBesideAndRename(const std::filesystem::path& path, const std::string& bytes) {
+    return atomicWriteFilePath(path, bytes); // as the product does
 }
 
-// Portable: the suite runs on the Windows lanes too.
 struct TempDir {
-    std::string path;
-    std::filesystem::path dir;
+    std::filesystem::path path;
     TempDir() {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const std::filesystem::path p =
-            std::filesystem::temp_directory_path() / ("satellite-cdb-" + std::to_string(stamp));
+        path = std::filesystem::temp_directory_path() / satellite::test::foreignName();
+        path += std::to_string(stamp);
         std::error_code ec;
-        std::filesystem::create_directories(p, ec);
-        path = ec ? "" : p.string();
-        dir = p;
+        std::filesystem::create_directories(path, ec);
+        EXPECT(!ec);
     }
-    ~TempDir() {
-        if (!path.empty()) satellite::test::removeTestDir(dir);
-    }
+    ~TempDir() { satellite::test::removeTestDir(path); }
 };
 
 std::string bundledDir() { return std::string(WEB_DIR) + "/controllers/v1"; }
@@ -103,10 +88,10 @@ static void test_cache_round_trip() {
     EXPECT(back.files == shipped.files);
     const std::string deName =
         controllerDbCacheFileName("strings/de.json", a.sha256Hex(shipped.files["strings/de.json"]));
-    EXPECT(std::filesystem::exists(dir.path + "/" + deName));
+    EXPECT(std::filesystem::exists(dir.path / deName));
 
     TEST("a cache missing a file its manifest lists reads as absent");
-    std::filesystem::remove(dir.path + "/" + deName);
+    std::filesystem::remove(dir.path / deName);
     EXPECT(!a.readCache(back));
 }
 
@@ -114,7 +99,7 @@ static void test_cache_round_trip() {
 struct FailingWriter {
     int failAt = 0;
     int calls = 0;
-    bool operator()(const std::string& path, const std::string& bytes) {
+    bool operator()(const std::filesystem::path& path, const std::string& bytes) {
         calls++;
         if (calls == failAt) return false;
         return writeBesideAndRename(path, bytes);
@@ -163,10 +148,10 @@ static void test_cache_swap_is_atomic() {
     TEST("after the swap the previous set's file no longer named is gone");
     const std::string oldDe = controllerDbCacheFileName(
         "strings/de.json", good.sha256Hex(shipped.files.at("strings/de.json")));
-    EXPECT(!std::filesystem::exists(dir.path + "/" + oldDe));
+    EXPECT(!std::filesystem::exists(dir.path / oldDe));
     const std::string keptEn = controllerDbCacheFileName(
         "strings/en.json", good.sha256Hex(shipped.files.at("strings/en.json")));
-    EXPECT(std::filesystem::exists(dir.path + "/" + keptEn));
+    EXPECT(std::filesystem::exists(dir.path / keptEn));
 }
 
 static void test_fetch_without_transport() {

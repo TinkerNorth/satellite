@@ -107,10 +107,9 @@ std::string contentOf(const fs::path& path) {
 
 fs::path beside(fs::path path) { return path += ".tmp"; }
 
-// A new empty folder with a name that a Windows code page has no letters for.
 fs::path freshFolder() {
     static int count = 0;
-    fs::path folder = satellite::test::ownFolder() / fs::path(u8"Jos\u00e9-\u65e5\u672c");
+    fs::path folder = satellite::test::ownFolder() / satellite::test::foreignName();
     folder += std::to_string(++count);
     fs::create_directories(folder);
     return folder;

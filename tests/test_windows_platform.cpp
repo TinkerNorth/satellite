@@ -4,7 +4,6 @@
 #include "../src/platform/windows/ui_access.h"
 #include "../src/platform/windows/crypto.h"
 #include "../src/net/pairing_keys.h"
-#include "../src/net/tls.h"
 #include "../src/platform/windows/autostart_rule.h"
 #include "../src/platform/windows/tray_menu.h"
 #include "../src/platform/windows/pair_uri.h"
@@ -326,26 +325,6 @@ static void testHexCodec() {
 // The session-crypto interop vectors (HKDF, HMAC proof, AEAD bindings) live in
 // tests/test_session_crypto.cpp, which runs on every CI lane. This suite keeps
 // only the Windows-specific surfaces.
-
-static void testServerCertUnderANameTheCodePageLacks() {
-    const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() / L"Jos\u00e9-\u65e5\u672c";
-    SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", dir.c_str());
-
-    TEST("ensureServerCert: the pair is made beside the config, whatever letters the path has");
-    std::string certPath, keyPath;
-    EXPECT(ensureServerCert(certPath, keyPath));
-    std::error_code ec;
-    EXPECT(std::filesystem::is_regular_file(dir / "server-cert.pem", ec));
-    EXPECT(std::filesystem::is_regular_file(dir / "server-key.pem", ec));
-    const std::string fingerprint = serverCertSha256Hex();
-    EXPECT_EQ(fingerprint.size(), size_t{64});
-
-    TEST("ensureServerCert: the next start finds that pair instead of making another");
-    EXPECT(ensureServerCert(certPath, keyPath));
-    EXPECT_EQ(serverCertSha256Hex(), fingerprint);
-    SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr);
-}
 
 static void testResolvePairingSharedKey() {
     uint8_t serverPk[32], serverSk[32];
@@ -906,7 +885,6 @@ int main() {
         testGetCurrentDate();
         testHexCodec();
         testPointerRefusalMessage();
-        testServerCertUnderANameTheCodePageLacks();
         testResolvePairingSharedKey();
         testRunEntryRule();
         testUpdateMenuItem();
