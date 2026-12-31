@@ -188,8 +188,10 @@ jobs:
       # DLL characteristics and load config, CET shadow-stack compatibility in
       # the extended characteristics. dumpbin comes from the same toolset
       # vswhere resolves for the generator (scripts/windows-vs-generator.ps1),
-      # so a missing dumpbin is a broken image, not a reason to skip.
-      - name: Confirm CFG / CET bits
+      # so a missing dumpbin is a broken image, not a reason to skip. It also
+      # lists the code, where no loop may be one that MSVC made slow for Intel
+      # processors with AVX-512.
+      - name: Confirm CFG / CET bits, and no loop between SSE and AVX
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -206,6 +208,10 @@ jobs:
           if ($headers -notmatch 'Control Flow Guard') { throw "satellite.exe was linked without Control Flow Guard (/GUARD:CF)" }
           if ($loadconfig -notmatch 'CF instrumented') { throw "satellite.exe's load config does not carry CF instrumentation (/guard:cf)" }
           if ($headers -notmatch 'CET compatible') { throw "satellite.exe was linked without CET shadow-stack compatibility (/CETCOMPAT)" }
+          $listing = Join-Path $env:RUNNER_TEMP "satellite.asm"
+          & $dumpbin.FullName /disasm /nologo "/out:$listing" satellite.exe
+          python -I scripts/check_sse_avx_mixing.py $listing
+          if ($LASTEXITCODE -ne 0) { throw "satellite.exe has a loop that goes back and forth between SSE and AVX" }
 
       - name: Upload MSVC artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
