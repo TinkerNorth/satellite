@@ -8,10 +8,17 @@
 #include <string>
 #include <system_error>
 
+namespace {
+
+// By its folder and its name, as everything that lies there.
+std::filesystem::path configFile() { return configFolder() / "config.json"; }
+
+} // namespace
+
 Config loadConfig() {
     Config cfg;
     std::string content;
-    if (satellite::readFileBytes(satellite::pathFromUtf8(configPath()), content)) {
+    if (satellite::readFileBytes(configFile(), content)) {
         satellite::parseConfigInto(content, cfg);
     }
     return cfg;
@@ -24,7 +31,7 @@ bool saveConfig(const Config& cfg) {
 
 bool configExists() {
     std::error_code ec;
-    return std::filesystem::exists(satellite::pathFromUtf8(configPath()), ec);
+    return std::filesystem::exists(configFile(), ec);
 }
 
 std::filesystem::path configFolder() {
