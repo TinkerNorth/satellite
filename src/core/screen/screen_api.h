@@ -271,9 +271,6 @@ class IScreenServiceApi {
     virtual bool setCastOverlay(cast::StreamOverlayMode overlay) = 0;
     virtual bool startCastAdmin(const std::string& targetId, bool sound,
                                 cast::StreamOverlayMode overlay = cast::StreamOverlayMode::Off) = 0;
-    virtual bool sendCastNotice(const std::string& kind, const std::string& text,
-                                uint32_t durationMs = 4000U,
-                                std::optional<uint32_t> viewerCount = std::nullopt) = 0;
     virtual CastSearch castTargets(uint32_t askerIpv4) = 0;
     virtual ScreenOverview overview() = 0;
     virtual void stopShowing() = 0;
@@ -304,7 +301,6 @@ class IScreenServiceApi {
     virtual DomainError setPanicMuteGuests(DeviceRole role, bool muted) = 0;
     virtual DomainMultiStreamView streamsRoster(const std::string& callerDeviceId,
                                                 DeviceRole role) = 0;
-    virtual StreamRegistrySnapshot adminRegistrySnapshot() = 0;
 };
 
 } // namespace satellite::screen

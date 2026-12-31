@@ -254,7 +254,7 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/core/session_service.cpp": 696,
     "src/core/types.h": 1063,
     "src/app/picture_pipeline_supervisor.cpp": 872,
-    "src/app/screen_service.cpp": 1027,
+    "src/app/screen_service.cpp": 998,
     "src/app/screen_service_host.cpp": 1046,
     "src/net/screen_sender.cpp": 763,
 }
@@ -353,7 +353,7 @@ SOURCE_ROOTS = ("src", "tests", "tools")
 INCLUDE_ROOTS = (".", "src", "tests") + tuple(
     f"src/platform/{own}" for own in ("windows", "linux", "macos", "posix")
 )
-# A source that no target builds, or a header that nothing includes, and why it stays.
+# A source that no target builds, or a header that nothing includes but a test, and why it stays.
 UNBUILT_FILES: dict[str, str] = {}
 
 # ── Law A10 constants ────────────────────────────────────────────────────────
@@ -883,7 +883,7 @@ def check_law_a8(root: Path, errors: list[str]) -> None:
 
 
 def check_law_a9(root: Path, errors: list[str]) -> None:
-    """Law A9: every source belongs to a target, and every header is included."""
+    """Law A9: every source belongs to a target, and every header is included, src/'s by the product."""
     cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
     cmake = re.sub(r"#[^\n]*", "", cmake)  # a comment builds nothing
     files = [
@@ -893,9 +893,11 @@ def check_law_a9(root: Path, errors: list[str]) -> None:
     code = [f for f in files if f.suffix in SOURCE_EXTS or f.suffix in CPP_EXTS]
     included = set()
     for f in code + iter_cpp_files(root / "drivers"):
+        by_a_test = rel_posix(f, root).startswith("tests/")
         for _, _, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
             tried = {f"{base}/{hdr}" for base in (rel_posix(f.parent, root), *INCLUDE_ROOTS)}
-            included |= known & {posixpath.normpath(path) for path in tried}
+            found = known & {posixpath.normpath(path) for path in tried}
+            included |= {path for path in found if not (by_a_test and path.startswith("src/"))}
     unbuilt = set()
     for f in files:
         rel = rel_posix(f, root)
@@ -909,7 +911,8 @@ def check_law_a9(root: Path, errors: list[str]) -> None:
         elif f.suffix in {".h", ".hpp"} and rel not in included:
             unbuilt.add(rel)
     for rel in sorted(unbuilt - UNBUILT_FILES.keys()):
-        errors.append(f"[A9] {rel}: no target builds it. Give it one, or delete it")
+        what = "no target builds it" if Path(rel).suffix in SOURCE_EXTS else "nothing uses it"
+        errors.append(f"[A9] {rel}: {what}. Put it to use, or delete it")
     for rel in sorted(UNBUILT_FILES.keys() - unbuilt):
         errors.append(f"[A9] {rel}: is built, or gone; take it off UNBUILT_FILES")
 
@@ -1131,14 +1134,17 @@ def run_self_test() -> int:
         write("tests/hermetic_desktop.cpp", 'take("PostMessageW");\n')
         assert broken(check_law_a8) == []
         assert broken(check_law_a9) == [
-            "[A9] tests/hermetic_desktop.cpp: no target builds it. Give it one, or delete it"
+            "[A9] tests/hermetic_desktop.cpp: no target builds it. Put it to use, or delete it"
         ]
         write("CMakeLists.txt", "add(src/a.cpp tests/hermetic_desktop.cpp)\nforeach(test_a)\n")
         assert broken(check_law_a9) == []
         write("src/old.cpp", "")
+        write("src/tested.h", "")
+        write("tests/test_a.cpp", '#include "tested.h"\n')
         write("tools/unused.h", "")
         assert [e.split(":")[0] for e in broken(check_law_a9)] == [
             "[A9] src/old.cpp",
+            "[A9] src/tested.h",
             "[A9] tools/unused.h",
         ]
 

@@ -56,8 +56,6 @@ class GameStreamPairing {
     bool isPinWindowOpen() const;
     bool isOtpWindowOpen() const;
 
-    // Checks remaining lockout seconds for a client IP (0 if not locked out).
-    uint32_t retryAfterSeconds(std::string_view clientIp) const;
     size_t trackedBackoffIpCount() const;
 
     // Phase 1 (HTTP): phrase=getservercert&salt=<16B hex>&clientcert=<hex PEM>
@@ -88,9 +86,6 @@ class GameStreamPairing {
                                   std::string_view clientName, std::string_view saltHex,
                                   std::string_view clientCertHex, std::string_view otpProofHex,
                                   std::string_view clientSigHex);
-
-    // True when `fingerprintHex` completed Phase 4 and is awaiting Phase 5 mTLS.
-    bool isPendingMtlsFingerprint(std::string_view fingerprintHex) const;
 
     // Derives the standard Moonlight/Sunshine AES-128-ECB pairing key:
     // SHA-256(salt || pin)[0..16].

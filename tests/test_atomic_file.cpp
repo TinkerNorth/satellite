@@ -89,6 +89,8 @@ void standInForTheDisk() {
 
 void standInForTheDisk() {} // the program's own write(), fsync() and fchmod(), below, come first
 
+std::atomic<mode_t> modeAtTheLastWrite{0};
+
 mode_t modeOf(const fs::path& path) {
     struct stat st{};
     return lstat(path.c_str(), &st) == 0 ? st.st_mode & 0777U : 0U;
@@ -215,10 +217,11 @@ void testWhoMayRead() {
     EXPECT(atomicWriteFilePath(file, "secret"));
     EXPECT_EQ(modeOf(file), mode_t{0600});
 
-    TEST("and when a wide file from a run that was cut off lies beside it");
+    TEST("and from its first byte, when a wide file from a run that was cut off lies beside it");
     put(beside(file), "stale");
     EXPECT_EQ(chmod(beside(file).c_str(), 0666), 0);
     EXPECT(atomicWriteFilePath(file, "secret"));
+    EXPECT_EQ(modeAtTheLastWrite.load(), mode_t{0600});
     EXPECT_EQ(modeOf(file), mode_t{0600});
 
     TEST("what is no secret can be read by everybody, whatever the account's mask is");
@@ -285,6 +288,8 @@ void testWriteAll() {
 extern "C" ssize_t write(int fd, const void* buf, size_t n) {
     static auto* const real = satellite::test::systems(&::write, "write");
     const int asked = ++writes;
+    struct stat st{};
+    if (fstat(fd, &st) == 0) modeAtTheLastWrite = st.st_mode & 0777U;
     switch (disk) {
     case Disk::TakesALittle:
         return real(fd, buf, std::min(n, size_t{3}));

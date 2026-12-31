@@ -491,27 +491,6 @@ bool ScreenService::startCastAdmin(const std::string& targetId, bool sound,
     return ok;
 }
 
-bool ScreenService::sendCastNotice(const std::string& kind, const std::string& text,
-                                   uint32_t durationMs, std::optional<uint32_t> viewerCount) {
-    bool queued = false;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (const StreamEntry* castStream = domain_.findAnyCastStream()) {
-            Job job;
-            job.kind = Job::Kind::SendCastNotice;
-            job.cast = castStream->castRef;
-            job.noticeKind = kind;
-            job.noticeText = text;
-            job.noticeDurationMs = durationMs;
-            job.viewerCount = viewerCount;
-            jobs_.push_back(std::move(job));
-            queued = true;
-        }
-    }
-    if (queued) { wake_->notify(); }
-    return queued;
-}
-
 void ScreenService::stopShowing() {
     bool hasExt = false;
     change([this, &hasExt] {
@@ -980,16 +959,6 @@ DomainMultiStreamView ScreenService::streamsRoster(const std::string& callerDevi
     DomainMultiStreamView out = projectStreamsRoster(domain_, callerRef, role);
     enrichMultiStreamView(out, catalog_, castKnown_);
     return out;
-}
-
-StreamRegistrySnapshot ScreenService::registrySnapshot(const std::string& callerDeviceId,
-                                                       DeviceRole role) {
-    return streamsRoster(callerDeviceId, role).snapshot;
-}
-
-StreamRegistrySnapshot ScreenService::adminRegistrySnapshot() {
-    const std::lock_guard<TrackedMutex> lock(mutex_);
-    return projectAdminOverview(domain_).snapshot;
 }
 
 void ScreenService::setSessionModeFromClient(SessionModeKind mode) {

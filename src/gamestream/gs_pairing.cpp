@@ -121,11 +121,6 @@ uint32_t GameStreamPairing::checkBackoffLocked(std::string_view clientIp,
     return static_cast<uint32_t>(backoff_.retryAfterSec(clientIp, t));
 }
 
-uint32_t GameStreamPairing::retryAfterSeconds(std::string_view clientIp) const {
-    std::lock_guard<TrackedMutex> lock(mutex_);
-    return checkBackoffLocked(clientIp, now());
-}
-
 size_t GameStreamPairing::trackedBackoffIpCount() const {
     std::lock_guard<TrackedMutex> lock(mutex_);
     return backoff_.trackedIpCount();
@@ -537,12 +532,6 @@ GameStreamPairing::handleApolloOtpPair(std::string_view clientIp, std::string_vi
     reply.clientUuid = stored->uuid;
     reply.permissions = stored->permissions;
     return reply;
-}
-
-bool GameStreamPairing::isPendingMtlsFingerprint(std::string_view fingerprintHex) const {
-    std::lock_guard<TrackedMutex> lock(mutex_);
-    const auto it = phase4ReadyByFingerprint_.find(std::string(fingerprintHex));
-    return it != phase4ReadyByFingerprint_.end() && now() < it->second.expiresAt;
 }
 
 } // namespace satellite::gamestream

@@ -149,9 +149,6 @@ class ScreenService final : public IScreenSessionsPort,
     bool setCastOverlay(cast::StreamOverlayMode overlay) override;
     bool startCastAdmin(const std::string& targetId, bool sound,
                         cast::StreamOverlayMode overlay = cast::StreamOverlayMode::Off) override;
-    bool sendCastNotice(const std::string& kind, const std::string& text,
-                        uint32_t durationMs = 4000U,
-                        std::optional<uint32_t> viewerCount = std::nullopt) override;
     CastSearch castTargets(uint32_t askerIpv4) override;
 
     ScreenOverview overview() override;
@@ -197,8 +194,6 @@ class ScreenService final : public IScreenSessionsPort,
     DomainError setPanicMuteGuests(DeviceRole role, bool muted) override;
     DomainMultiStreamView streamsRoster(const std::string& callerDeviceId,
                                         DeviceRole role) override;
-    StreamRegistrySnapshot registrySnapshot(const std::string& callerDeviceId, DeviceRole role);
-    StreamRegistrySnapshot adminRegistrySnapshot() override;
     void setSessionModeFromClient(SessionModeKind mode);
 
     void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
