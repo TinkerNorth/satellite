@@ -2,6 +2,7 @@
 #include "test_watch.h"
 
 #include "../src/core/checked_io.h"
+#include "hermetic.h"
 #include "test_env.h"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ constexpr size_t NAME_MAX_BYTES = 256;
 // The last byte stays 0.
 std::array<std::atomic<char>, NAME_MAX_BYTES> caseName{};
 std::atomic<int64_t> caseSinceMs{0};
+void (*tidyUp)() = nullptr;
 
 int64_t nowMs() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
@@ -92,6 +94,15 @@ template <typename... Args> void writeStderrLine(const char* format, Args... arg
     if (n <= 0) return;
     const size_t bytes = std::min(static_cast<size_t>(n), line.size() - 1);
     writeStderr(line.data(), bytes);
+}
+
+std::array<char, NAME_MAX_BYTES> currentCase() noexcept {
+    std::array<char, NAME_MAX_BYTES> name{};
+    for (size_t i = 0; i + 1 < name.size(); ++i) {
+        name[i] = caseName[i].load(std::memory_order_relaxed);
+        if (name[i] == '\0') break;
+    }
+    return name;
 }
 
 struct Frames {
@@ -173,12 +184,7 @@ void reportCrash(const char* stage, EXCEPTION_POINTERS* info) noexcept {
     inHandler = true;
     lastRecord = rec;
 
-    std::array<char, NAME_MAX_BYTES> name{};
-    for (size_t i = 0; i + 1 < name.size(); ++i) {
-        const char ch = caseName[i].load(std::memory_order_relaxed);
-        name[i] = ch;
-        if (ch == '\0') break;
-    }
+    const std::array<char, NAME_MAX_BYTES> name = currentCase();
     const char* const test = watchedTestName.load(std::memory_order_acquire);
     const auto code = rec != nullptr ? static_cast<unsigned long>(rec->ExceptionCode) : 0UL;
     const auto addr =
@@ -390,7 +396,9 @@ void nameWithAddr2line(const std::string& program, const std::vector<std::string
     if (posix_spawn_file_actions_init(&files) != 0) return;
     pid_t child = 0;
     const bool ours = posix_spawn_file_actions_adddup2(&files, STDERR_FILENO, STDOUT_FILENO) == 0;
-    if (ours && posix_spawnp(&child, argv[0], &files, nullptr, argv.data(), environ) == 0) {
+    // The system's: a test program may start none (hermetic_desktop.cpp).
+    auto* const start = systems(&::posix_spawnp, "posix_spawnp");
+    if (ours && start(&child, argv[0], &files, nullptr, argv.data(), environ) == 0) {
         int status = 0;
         waitpid(child, &status, 0);
     }
@@ -479,6 +487,14 @@ void caseStarted(const std::string& name) noexcept {
     caseSinceMs.store(nowMs(), std::memory_order_release);
 }
 
+void beforeRunEnds(void (*tidy)()) noexcept { tidyUp = tidy; }
+
+void endRun(const char* why) noexcept {
+    writeStderrLine("  FAIL [%s] %s\n", currentCase().data(), why);
+    if (tidyUp != nullptr) tidyUp();
+    endAsFailure();
+}
+
 Watch::Watch(const char* testName) : testName_(testName) {
 #ifdef _WIN32
     watchedTestName.store(testName, std::memory_order_release);
@@ -512,15 +528,9 @@ void Watch::run(std::chrono::milliseconds limit) {
         if (isOver_) return;
     }
     armHardKill(HARD_KILL_AFTER);
-    std::string name;
-    for (const std::atomic<char>& letter : caseName) {
-        const char is = letter.load(std::memory_order_relaxed);
-        if (is == '\0') break;
-        name += is;
-    }
     const int64_t ago = nowMs() - caseSinceMs.load(std::memory_order_acquire);
     writeStderrLine("%s: STUCK after %lld ms in [%s], which began %lld ms ago\n", testName_,
-                    static_cast<long long>(limit.count()), name.c_str(),
+                    static_cast<long long>(limit.count()), currentCase().data(),
                     static_cast<long long>(ago));
     for (int i = 0; i < STACKS; i++) {
         if (i != 0) std::this_thread::sleep_for(BETWEEN_STACKS);

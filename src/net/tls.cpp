@@ -4,18 +4,18 @@
 // generate a self-signed pair on first run and persist it beside the config
 // file for a stable identity.
 #include "tls.h"
-#include "config.h" // configPath()
+#include "core/config_io.h"
+#include "core/file_util.h"
 #include "core/hex.h"
 #include "net/atomic_file.h"
 #include "net/x509_self_signed.h"
 
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
-#include <string_view>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -24,16 +24,23 @@
 
 namespace {
 
-// The cert/key live in the same directory as the config file.
-std::string certDir() {
-    std::string p = configPath();
-    auto pos = p.find_last_of("/\\");
-    return (pos != std::string::npos) ? p.substr(0, pos) : ".";
-}
-
-bool fileExists(const std::string& path) {
-    std::ifstream f(path);
-    return f.good();
+// Whether OpenSSL can serve with the two: both are whole, and they belong together.
+bool isUsablePair(const std::filesystem::path& certPath, const std::filesystem::path& keyPath) {
+    using namespace satellite::net;
+    std::string certPem;
+    std::string keyPem;
+    if (!satellite::readFileBytes(certPath, certPem) ||
+        !satellite::readFileBytes(keyPath, keyPem)) {
+        return false;
+    }
+    const BioHandle certBio(BIO_new_mem_buf(certPem.data(), static_cast<int>(certPem.size())));
+    const BioHandle keyBio(BIO_new_mem_buf(keyPem.data(), static_cast<int>(keyPem.size())));
+    const X509Handle cert(PEM_read_bio_X509(certBio.get(), nullptr, nullptr, nullptr));
+    const KeyHandle key(PEM_read_bio_PrivateKey(keyBio.get(), nullptr, nullptr, nullptr));
+    OPENSSL_cleanse(keyPem.data(), keyPem.size());
+    const bool isUsable = cert && key && X509_check_private_key(cert.get(), key.get()) == 1;
+    ERR_clear_error(); // what the two were not is no news to the next caller
+    return isUsable;
 }
 
 std::string bioToString(BIO* bio) {
@@ -45,7 +52,8 @@ std::string bioToString(BIO* bio) {
 
 // Generate a 2048-bit RSA self-signed certificate valid for 10 years and
 // write the cert + private key atomically as PEM files.
-bool generateSelfSigned(const std::string& certPath, const std::string& keyPath) {
+bool generateSelfSigned(const std::filesystem::path& certPath,
+                        const std::filesystem::path& keyPath) {
     auto generated = satellite::net::generateSelfSignedX509(
         satellite::net::SelfSignedKeyKind::Rsa2048, "satellite", 3650L);
     if (!generated) return false;
@@ -60,10 +68,9 @@ bool generateSelfSigned(const std::string& certPath, const std::string& keyPath)
 
     const std::string certPem = bioToString(certBio.get());
     std::string keyPem = bioToString(keyBio.get());
-    const bool ok =
-        !certPem.empty() && !keyPem.empty() &&
-        satellite::atomicWriteFilePath(std::filesystem::path(certPath), certPem, false) &&
-        satellite::atomicWriteFilePath(std::filesystem::path(keyPath), keyPem, true);
+    const bool ok = !certPem.empty() && !keyPem.empty() &&
+                    satellite::atomicWriteFilePath(certPath, certPem, false) &&
+                    satellite::atomicWriteFilePath(keyPath, keyPem, true);
     if (!keyPem.empty()) OPENSSL_cleanse(keyPem.data(), keyPem.size());
     return ok;
 }
@@ -71,18 +78,18 @@ bool generateSelfSigned(const std::string& certPath, const std::string& keyPath)
 } // namespace
 
 bool ensureServerCert(std::string& certPath, std::string& keyPath) {
-    const std::string dir = certDir();
-    certPath = dir + "/server-cert.pem";
-    keyPath = dir + "/server-key.pem";
+    const std::filesystem::path dir = configFolder();
+    const std::filesystem::path cert = dir / "server-cert.pem";
+    const std::filesystem::path key = dir / "server-key.pem";
+    certPath = satellite::utf8FromPath(cert);
+    keyPath = satellite::utf8FromPath(key);
 
-    if (fileExists(certPath) && fileExists(keyPath)) return true;
-    return generateSelfSigned(certPath, keyPath);
+    return isUsablePair(cert, key) || generateSelfSigned(cert, key);
 }
 
 bool isSafeNormalizedDir(const std::filesystem::path& dir) {
     if (dir.empty()) return false;
-    const std::string raw = dir.string();
-    if (raw.find('\0') != std::string::npos) return false;
+    if (dir.native().find(std::filesystem::path::value_type{}) != std::string::npos) return false;
     const std::filesystem::path norm = dir.lexically_normal();
     for (const auto& part : norm) {
         if (part == "..") return false;
@@ -91,19 +98,14 @@ bool isSafeNormalizedDir(const std::filesystem::path& dir) {
     return std::filesystem::is_directory(norm, ec);
 }
 
-FILE* openServerCertReadOnly(const std::string& dirStr) {
-    const std::filesystem::path dir(dirStr);
+FILE* openServerCertReadOnly(const std::filesystem::path& dir) {
     if (!isSafeNormalizedDir(dir)) return nullptr;
     const std::filesystem::path normDir = dir.lexically_normal();
 #ifdef _WIN32
     const std::filesystem::path full = normDir / "server-cert.pem";
     if (full.parent_path() != normDir || full.filename() != "server-cert.pem") return nullptr;
-#ifdef _MSC_VER
     FILE* f = nullptr;
     return (_wfopen_s(&f, full.c_str(), L"rb") == 0) ? f : nullptr;
-#else
-    return std::fopen(full.string().c_str(), "rb");
-#endif
 #else
     const int dirFd = ::open(normDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirFd < 0) return nullptr;
@@ -117,7 +119,7 @@ FILE* openServerCertReadOnly(const std::string& dirStr) {
 }
 
 std::string serverCertSha256Hex() {
-    FILE* f = openServerCertReadOnly(certDir());
+    FILE* f = openServerCertReadOnly(configFolder());
     if (f == nullptr) return {};
     X509* cert = PEM_read_X509(f, nullptr, nullptr, nullptr);
     (void)std::fclose(f);

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """
-Satellite Architecture Laws Gate (Laws A1-A6).
+Satellite Architecture Laws Gate (Laws A1-A11).
 
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
-ratchets, and web ES-module / CSP hygiene.
+ratchets, web ES-module / CSP hygiene, one home for what is easy to get wrong, a
+test guard that covers what src/ can do to the PC, no source that nothing builds,
+no code of the product that a test's build leaves out, and every suite on the list
+that says what is tested.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -17,8 +20,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import posixpath
 import re
 import sys
+import tempfile
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -249,9 +255,129 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/core/session_service.cpp": 696,
     "src/core/types.h": 1063,
     "src/app/picture_pipeline_supervisor.cpp": 872,
-    "src/app/screen_service.cpp": 1027,
+    "src/app/screen_service.cpp": 998,
     "src/app/screen_service_host.cpp": 1046,
     "src/net/screen_sender.cpp": 763,
+}
+
+# ── Law A7 constants ─────────────────────────────────────────────────────────
+class OneHome(NamedTuple):
+    """Something that was written by hand in several places, and wrong in some of them."""
+
+    pattern: re.Pattern[str]
+    instead: str
+    homes: dict[str, str]  # each file that has it all the same, and what for
+    in_strings: bool = False  # whether it is looked for in the code's texts as well
+
+
+ONE_HOME = (
+    OneHome(
+        re.compile(r"\bReg(?:Get|Query)Value\w*"),
+        "registryString and registryDword read the registry",
+        {"src/platform/windows/win_registry.h": "is where they are"},
+    ),
+    OneHome(
+        # A call: with :: in front, or behind what no declaration has there.
+        re.compile(r"(?:(?<!\w)::|[=(;{},!]\s*|\breturn\s+)write\s*\("),
+        "writeAll (net/write_all.h) writes a file to its end",
+        {
+            "src/net/write_all.h": "is where it is",
+            "src/gamestream/gs_control_server.cpp": "wakes a thread through a pipe",
+            "src/net/datagram_receiver.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/linux_session_watcher.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/main.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/screen/x11_capture.cpp": "wakes a thread through a pipe",
+            "src/platform/linux/gamepad_adapter.cpp": "hands events to a device, and wakes a thread",
+            "src/platform/linux/linux_clipboard_bridge.cpp": "gives up on a full pipe in time",
+        },
+    ),
+    OneHome(
+        re.compile(r"\bconfigPath\s*\("),
+        "core/config_io.h has the settings, whether there are any, and their folder; "
+        "of the text itself Windows makes another path",
+        {
+            "src/core/config_io.h": "declares it",
+            "src/core/config_io.cpp": "is where a path is made of it",
+            "src/platform/windows/config.cpp": "knows where Windows wants the settings",
+            "src/platform/linux/config.cpp": "knows where Linux wants the settings",
+            "src/platform/macos/config.mm": "knows where macOS wants the settings",
+        },
+    ),
+    OneHome(
+        re.compile(r"\bGetModuleFileName\w*"),
+        "ownExePath (net/own_exe_path.h) is this program's path, however long",
+        {"src/net/own_exe_path.h": "is where it is"},
+    ),
+    OneHome(
+        re.compile(r"CurrentVersion\\\\Run\b"),
+        "setAutoStart, getAutoStart and reconcileAutoStart have the entry that starts Satellite",
+        {"src/platform/windows/run_entry.cpp": "is where they are"},
+        in_strings=True,
+    ),
+)
+
+# ── Law A8 constants ─────────────────────────────────────────────────────────
+# What acts on the PC beyond the program that calls it. tests/hermetic_*.cpp refuses each of these
+# that src/ has to a test, or answers it without the PC, and test_hermetic_refusals tries it.
+# Not here: what ends with the program (a power request, a timer's resolution), and what
+# hermetic_account.cpp takes away whole (the registry, the folders, a Linux desktop's session).
+PC_CALLS = tuple(
+    """
+    SetDisplayConfig ChangeDisplaySettingsA ChangeDisplaySettingsW ChangeDisplaySettingsExA
+    ChangeDisplaySettingsExW CM_Enable_DevNode CM_Disable_DevNode CM_Request_Device_EjectW
+    CM_Get_Device_Interface_List_SizeW SwDeviceCreate DiInstallDriverW UI_DEV_CREATE
+    SendInput keybd_event mouse_event SetCursorPos ClipCursor BlockInput InjectTouchInput
+    CreateSyntheticPointerDevice RegisterHotKey CreateMutexA CreateMutexW
+    OpenClipboard MessageBoxA MessageBoxW TrackPopupMenu Shell_NotifyIconA Shell_NotifyIconW
+    ShellExecuteA ShellExecuteW ShellExecuteExA ShellExecuteExW
+    CreateProcessA CreateProcessW CreateProcessAsUserW WinExec TerminateProcess
+    OpenSCManagerA OpenSCManagerW WinHttpOpen InternetOpenA InternetOpenW URLDownloadToFileW
+    SetSuspendState SetSystemPowerState ExitWindowsEx InitiateSystemShutdownExW LockWorkStation
+    SystemParametersInfoA SystemParametersInfoW SetSystemTime SetLocalTime
+    PostMessageA PostMessageW SendMessageA SendMessageW SendMessageTimeoutA SendMessageTimeoutW
+    SendNotifyMessageA SendNotifyMessageW SetForegroundWindow ShowWindow ShowWindowAsync
+    CGEventPost CGWarpMouseCursorPosition CGDisplaySetDisplayMode CGConfigureDisplayWithDisplayMode
+    AudioHardwareCreateProcessTap IOPMSleepSystem
+    """.split()
+)
+# Words that mean other things as well, so these count as calls only, and not as a member's name.
+PC_CALLS_OF_ONE_WORD = tuple(
+    """
+    posix_spawn posix_spawnp execv execvp execvpe execve execl execlp execle system popen
+    kill killpg
+    """.split()
+)
+PC_CALL_RE = re.compile(
+    rf"\b(?:{'|'.join(PC_CALLS)})\b|(?<![\w.>])(?:{'|'.join(PC_CALLS_OF_ONE_WORD)})(?=\s*\()"
+)
+# A class or a service the system has, whose name may be a part of a longer one.
+PC_CLASSES = tuple(
+    """
+    MMDeviceEnumerator PolicyConfigClient DestinationList ToastNotificationManager
+    GraphicsCaptureItem
+    CGVirtualDisplay NSPasteboard NSStatusBar NSWorkspace SMAppService UNUserNotificationCenter
+    """.split()
+)
+
+# ── Law A9 constants ─────────────────────────────────────────────────────────
+SOURCE_EXTS = {".cpp", ".cc", ".c", ".mm", ".m"}
+SOURCE_ROOTS = ("src", "tests", "tools")
+# Where the build has the compiler look, besides the folder of the file that includes.
+INCLUDE_ROOTS = (".", "src", "tests") + tuple(
+    f"src/platform/{own}" for own in ("windows", "linux", "macos", "posix")
+)
+# A source that no target builds, or a header that nothing includes but a test, and why it stays.
+UNBUILT_FILES: dict[str, str] = {}
+
+# ── Law A10 constants ────────────────────────────────────────────────────────
+TEST_BUILD = "SATELLITE_BUILD_TESTS"
+# Where a test's build has other code than the product all the same, and what for.
+OTHER_CODE_IN_TESTS = {
+    "src/core/session_service_topology.cpp": "draws the same tokens in every run",
+    "src/platform/macos/mac_hid_gamepad_adapter.cpp": "has pads without a device, which macOS "
+    "makes for a signed Satellite only",
+    "src/platform/windows/hidmaestro_helper_client.cpp": "counts the reads of a pipe, and starts a "
+    "helper of the test's own",
 }
 
 # ── Tokenizers (comment/string/raw-string/digit-separator aware) ─────────────
@@ -732,6 +858,137 @@ def check_law_a5(root: Path, errors: list[str]) -> None:
             errors.append(f"[A5] stale FILE_LOC_RATCHET entry (file missing or outside scope): {rel}")
 
 
+def check_law_a7(root: Path, errors: list[str], rules: tuple[OneHome, ...] = ONE_HOME) -> None:
+    """Law A7: what is easy to get wrong has one home, where it is right and tested."""
+    in_use: set[tuple[str, str]] = set()
+    for f in iter_cpp_files(root / "src"):
+        rel = rel_posix(f, root)
+        text = f.read_text(encoding="utf-8", errors="replace")
+        code = {kept: strip_cpp(text, strip_strings=not kept) for kept in (False, True)}
+        for rule in rules:
+            cleaned = code[rule.in_strings]
+            for m in rule.pattern.finditer(cleaned):
+                if rel in rule.homes:
+                    in_use.add((rule.instead, rel))
+                    continue
+                lineno = cleaned.count("\n", 0, m.end()) + 1
+                errors.append(f"[A7] {rel}:{lineno}: '{m.group(0)}' by hand: {rule.instead}")
+    for rule in rules:
+        for rel in sorted(rule.homes):
+            if (rule.instead, rel) not in in_use:
+                errors.append(f"[A7] {rel}: has none any more: {rule.instead}; take it off ONE_HOME")
+
+
+def pc_acts_in(text: str) -> set[str]:
+    """The PC_CALLS and PC_CLASSES that code has. Its strings count: some are looked up by name."""
+    cleaned = strip_cpp(text, strip_strings=False)
+    return set(PC_CALL_RE.findall(cleaned)) | {name for name in PC_CLASSES if name in cleaned}
+
+
+def check_law_a8(root: Path, errors: list[str]) -> None:
+    """Law A8: a test program is kept from every call of src/ that acts on the whole PC."""
+    guards = sorted((root / "tests").glob("hermetic_*.cpp"))
+    guarded = pc_acts_in("\n".join(g.read_text(encoding="utf-8", errors="replace") for g in guards))
+    for f in iter_cpp_files(root / "src"):
+        for name in sorted(pc_acts_in(f.read_text(encoding="utf-8", errors="replace")) - guarded):
+            errors.append(
+                f"[A8] {rel_posix(f, root)}: {name} acts on the whole PC, and tests/hermetic_desktop.cpp "
+                f"does not keep a test from it"
+            )
+
+
+def check_law_a9(root: Path, errors: list[str]) -> None:
+    """Law A9: every source belongs to a target, and every header is included, src/'s by the product."""
+    cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    cmake = re.sub(r"#[^\n]*", "", cmake)  # a comment builds nothing
+    files = [
+        f for base in SOURCE_ROOTS for f in sorted((root / base).rglob("*")) if f.is_file()
+    ]
+    known = {rel_posix(f, root) for f in files}
+    code = [f for f in files if f.suffix in SOURCE_EXTS or f.suffix in CPP_EXTS]
+    included = set()
+    for f in code + iter_cpp_files(root / "drivers"):
+        by_a_test = rel_posix(f, root).startswith("tests/")
+        for _, _, hdr in extract_includes(f.read_text(encoding="utf-8", errors="replace")):
+            tried = {f"{base}/{hdr}" for base in (rel_posix(f.parent, root), *INCLUDE_ROOTS)}
+            found = known & {posixpath.normpath(path) for path in tried}
+            included |= {path for path in found if not (by_a_test and path.startswith("src/"))}
+    unbuilt = set()
+    for f in files:
+        rel = rel_posix(f, root)
+        if f.suffix in SOURCE_EXTS:
+            # Some tests are named in a loop, and their path has a variable: tests/${lane_test}.cpp.
+            in_loop = rel.startswith("tests/") and re.search(
+                rf"(?<![\w./-]){re.escape(f.stem)}(?![\w./-])", cmake
+            )
+            if rel not in cmake and not in_loop:
+                unbuilt.add(rel)
+        elif f.suffix in {".h", ".hpp"} and rel not in included:
+            unbuilt.add(rel)
+    for rel in sorted(unbuilt - UNBUILT_FILES.keys()):
+        what = "no target builds it" if Path(rel).suffix in SOURCE_EXTS else "nothing uses it"
+        errors.append(f"[A9] {rel}: {what}. Put it to use, or delete it")
+    for rel in sorted(UNBUILT_FILES.keys() - unbuilt):
+        errors.append(f"[A9] {rel}: is built, or gone; take it off UNBUILT_FILES")
+
+
+def left_out_of_tests(text: str) -> list[int]:
+    """The lines where code begins that the product has and a test's build does not."""
+    lines: list[int] = []
+    of_tests: list[bool] = []  # for each condition that is open
+    for lineno, line in enumerate(strip_cpp(text, strip_strings=True).splitlines(), 1):
+        m = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        if m is None:
+            continue
+        word, condition = m.groups()
+        if word in ("if", "ifdef", "ifndef"):
+            of_tests.append(TEST_BUILD in condition)
+            is_not = word == "ifndef" or re.search(rf"!\s*defined\W+{TEST_BUILD}\b", condition)
+            if of_tests[-1] and is_not:
+                lines.append(lineno)
+        elif word == "endif":
+            of_tests.pop()
+        elif of_tests[-1]:
+            lines.append(lineno)
+    return lines
+
+
+def check_law_a10(root: Path, errors: list[str]) -> None:
+    """Law A10: a test's build has the code of the product, and more; never other code."""
+    others = set()
+    for f in iter_cpp_files(root / "src"):
+        rel = rel_posix(f, root)
+        for lineno in left_out_of_tests(f.read_text(encoding="utf-8", errors="replace")):
+            if rel in OTHER_CODE_IN_TESTS:
+                others.add(rel)
+                continue
+            errors.append(
+                f"[A10] {rel}:{lineno}: no test sees this code. Stand in for what it calls "
+                f"(tests/hermetic.h), or take it as a parameter"
+            )
+    for rel in sorted(OTHER_CODE_IN_TESTS.keys() - others):
+        errors.append(f"[A10] {rel}: has no such code any more; take it off OTHER_CODE_IN_TESTS")
+
+
+def check_law_a11(root: Path, errors: list[str]) -> None:
+    """Law A11: docs/ARCHITECTURE.md has every suite in its list by area."""
+    doc = (root / "docs/ARCHITECTURE.md").read_text(encoding="utf-8", errors="replace")
+    section = doc.partition("### Suites by area")[2].partition("\n#")[0]
+    rows = [line for line in section.splitlines() if line.startswith("|")]
+    listed = re.findall(r"`(\w+)`", "\n".join(rows))
+    there = {
+        f.stem.removeprefix("test_")
+        for f in (root / "tests").glob("test_*")
+        if f.suffix in SOURCE_EXTS
+    }
+    for name in sorted(there - set(listed)):
+        errors.append(f"[A11] docs/ARCHITECTURE.md: '{name}' is not in \"Suites by area\"")
+    for name in sorted(set(listed) - there):
+        errors.append(f"[A11] docs/ARCHITECTURE.md: there is no suite '{name}' any more")
+    for name in sorted({name for name in listed if listed.count(name) > 1}):
+        errors.append(f"[A11] docs/ARCHITECTURE.md: '{name}' has two places in the list")
+
+
 JS_IMPORT_RE = re.compile(
     r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]""",
     re.MULTILINE,
@@ -854,12 +1111,91 @@ def run_self_test() -> int:
     cycles = find_js_import_cycles({"a.js": ["b.js"], "b.js": ["a.js"]})
     assert len(cycles) == 1 and cycles[0] == ["a.js", "b.js", "a.js"]
 
-    print("check_architecture_laws.py --self-test: OK (6/6 assertions passed)")
+    # 7. What acts on the PC is seen as a call, as an address and by its name in quotes; a comment,
+    # a member of that name and a longer name are not it.
+    acts = pc_acts_in(
+        'notify = Shell_NotifyIconW; find(module, "SetSuspendState"); ::kill(pid, 9); // MessageBoxW(0)\n'
+        'child.kill(); overkill(1); kill = "system"; CoCreateInstance(kPolicyConfigClientClsid, 0);\n'
+    )
+    assert acts == {"Shell_NotifyIconW", "SetSuspendState", "kill", "PolicyConfigClient"}, acts
+
+    # 8. Law A10: what a test's build adds is no concern, what it leaves out is.
+    assert left_out_of_tests(
+        "#ifdef SATELLITE_BUILD_TESTS\nvoid probe();\n#endif\n#ifdef _WIN32\n#else\n#endif\n"
+    ) == []
+    assert left_out_of_tests(
+        "#ifdef SATELLITE_BUILD_TESTS\n#ifdef _WIN32\n#else\n#endif\n#else\nsuspend();\n#endif\n"
+        "#ifndef SATELLITE_BUILD_TESTS\n#endif\n#if !defined(SATELLITE_BUILD_TESTS)\n#endif\n"
+    ) == [5, 8, 10]
+
+    # 9. A repository in small: laws A7 to A9 and A11 name what is done by hand, what is unguarded,
+    # what nothing builds and what nobody can find.
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+
+        def write(rel: str, text: str) -> None:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+
+        def broken(law) -> list[str]:
+            errors: list[str] = []
+            law(root, errors)
+            return errors
+
+        write("CMakeLists.txt", "add(src/a.cpp) # src/old.cpp\nforeach(t IN ITEMS test_a)\n")
+        write("src/a.cpp", '#include "a.h"\nvoid f() { PostMessageW(0, 0, 0, 0); }\n')
+        write("src/a.h", "// no Hand made here\n\nvoid g() { HandMade(); }\n")
+        by_hand = re.compile(r"\bHand\w+")
+        for homes, wanted in (
+            ({"src/a.h": ""}, []),
+            ({}, ["[A7] src/a.h:3: 'HandMade' by hand: use the helper"]),
+            (
+                {"src/a.h": "", "src/a.cpp": ""},
+                ["[A7] src/a.cpp: has none any more: use the helper; take it off ONE_HOME"],
+            ),
+        ):
+            errors: list[str] = []
+            check_law_a7(root, errors, (OneHome(by_hand, "use the helper", homes),))
+            assert errors == wanted, errors
+        # Of these, the first five are calls of the system's write(); the rest only have its name.
+        calls = "::write(fd, b, n); n = write(fd, b, n); if (write(fd, b, n) < 0) return write(1, b, n);"
+        calls += " { write(fd, b, n); }"
+        others = "bool write(View batch) override; Log::write(line); out.write(b, n); Write write(a, b);"
+        assert len(ONE_HOME[1].pattern.findall(calls)) == 5 and not ONE_HOME[1].pattern.search(others)
+        write("tests/test_a.cpp", "")
+        write("tests/hermetic_desktop.cpp", "")
+        assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"
+        write("tests/hermetic_desktop.cpp", 'take("PostMessageW");\n')
+        assert broken(check_law_a8) == []
+        assert broken(check_law_a9) == [
+            "[A9] tests/hermetic_desktop.cpp: no target builds it. Put it to use, or delete it"
+        ]
+        write("CMakeLists.txt", "add(src/a.cpp tests/hermetic_desktop.cpp)\nforeach(test_a)\n")
+        assert broken(check_law_a9) == []
+        write("src/old.cpp", "")
+        write("src/tested.h", "")
+        write("tests/test_a.cpp", '#include "tested.h"\n')
+        write("tools/unused.h", "")
+        assert [e.split(":")[0] for e in broken(check_law_a9)] == [
+            "[A9] src/old.cpp",
+            "[A9] src/tested.h",
+            "[A9] tools/unused.h",
+        ]
+        write("docs/ARCHITECTURE.md", "### Suites by area\n| Area | `gone`, `gone` |\n### Next\n| `a` |\n")
+        assert [e.partition(": ")[2] for e in broken(check_law_a11)] == [
+            "'a' is not in \"Suites by area\"",
+            "there is no suite 'gone' any more",
+            "'gone' has two places in the list",
+        ]
+        write("docs/ARCHITECTURE.md", "### Suites by area\n| Area | `a` |\n")
+        assert broken(check_law_a11) == []
+
+    print("check_architecture_laws.py --self-test: OK (9/9 assertions passed)")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A6).")
+    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A11).")
     parser.add_argument("--self-test", action="store_true", help="Run tokenizer & detector self-tests.")
     args = parser.parse_args()
 
@@ -873,6 +1209,11 @@ def main() -> int:
     check_law_a4(REPO_ROOT, errors)
     check_law_a5(REPO_ROOT, errors)
     check_law_a6(REPO_ROOT, errors)
+    check_law_a7(REPO_ROOT, errors)
+    check_law_a8(REPO_ROOT, errors)
+    check_law_a9(REPO_ROOT, errors)
+    check_law_a10(REPO_ROOT, errors)
+    check_law_a11(REPO_ROOT, errors)
 
     if errors:
         print(f"architecture laws: FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -883,7 +1224,11 @@ def main() -> int:
     print(
         f"architecture laws: OK (A1 DAG, A2 OS #ifdef, A3 0-friend/0-zombie/single-Win-owner, "
         f"A4 0 hot-path locks [{len(HOT_PATH_FILES)} files], A5 shrink-only LOC ratchet "
-        f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene)"
+        f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene, "
+        f"A7 one home for {len(ONE_HOME)} things, A8 0 acts on the PC open to a test, "
+        f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt], "
+        f"A10 0 lines left out of tests [{len(OTHER_CODE_IN_TESTS)} files exempt], "
+        f"A11 every suite listed)"
     )
     return 0
 

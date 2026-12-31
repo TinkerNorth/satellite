@@ -27,6 +27,7 @@
 
 #include <sodium.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -173,6 +174,21 @@ static std::string wrongPinFor(const PinSnapshot& s) {
     return w;
 }
 
+// What the PC answers when it is told to sleep, and how often it was.
+static std::atomic<bool> pcWillSleep{true};
+static std::atomic<int> sleepsAsked{0};
+static bool sleepOfTheTest() {
+    ++sleepsAsked;
+    return pcWillSleep;
+}
+
+static void allowRemoteSleep(bool allow) {
+    g_configStore->update([allow](Config& cfg) {
+        cfg.allowRemoteSleep = allow;
+        return true;
+    });
+}
+
 int main() {
     return satellite::test::runMain("test_routes_client", []() -> int {
         std::cout << "Running client API route tests...\n\n";
@@ -195,7 +211,9 @@ int main() {
         // No controller database: the mirror block below wires its own.
         PinRotation pins;
         satellite::test::LoopbackServer bare;
-        registerClientRoutes(bare.server, RouteServices{svc, pins});
+        RouteServices services{svc, pins};
+        services.sleep = &sleepOfTheTest;
+        registerClientRoutes(bare.server, services);
         if (!bare.start()) {
             std::cerr << "failed to bind loopback port\n";
             return 1;
@@ -993,6 +1011,25 @@ int main() {
                 Json j = parseJson(res->body);
                 EXPECT_EQ(jsonStr(j, "code"), std::string("REMOTE_SLEEP_DISABLED"));
             }
+            EXPECT_EQ(sleepsAsked.load(), 0);
+
+            allowRemoteSleep(true);
+            TEST("POST /api/host/sleep: only a paired device is heard");
+            auto stranger = cli.Post("/api/host/sleep", "{}", "application/json");
+            EXPECT(stranger && stranger->status == 401);
+            EXPECT_EQ(sleepsAsked.load(), 0);
+
+            TEST("POST /api/host/sleep: 200 when the PC goes to sleep");
+            auto slept = cli.Post("/api/host/sleep", auth, "{}", "application/json");
+            EXPECT(slept && slept->status == 200);
+            EXPECT_EQ(sleepsAsked.load(), 1);
+
+            TEST("POST /api/host/sleep: 500 when the PC will not");
+            pcWillSleep = false;
+            auto awake = cli.Post("/api/host/sleep", auth, "{}", "application/json");
+            EXPECT(awake && awake->status == 500);
+            EXPECT_EQ(sleepsAsked.load(), 2);
+            allowRemoteSleep(false);
         }
         {
             TEST("POST /api/pair beyond the range: 409 before any PIN check");

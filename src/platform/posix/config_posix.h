@@ -32,14 +32,11 @@ struct PrivateFileReport {
 
 // Narrows every secret-bearing file Satellite keeps in `configDir` (config.json
 // and a leftover config.json.tmp, which hold the pairing keys; the TLS private
-// key; the keystore's keyfile) to owner-only when a group or other bit is set.
+// key; GameStream's own) to owner-only when a group or other bit is set.
 // Each file is opened without following a link and changed through that
 // descriptor. Releases before 2.4.0 wrote config.json 0644 less the umask, and
 // a save is the only other thing that narrows it, so this runs at every start.
 std::vector<PrivateFileReport> narrowPrivateFiles(const std::string& configDir);
-
-// The directory configPath() names a file in.
-std::string configDir();
 
 // The log line for a report, empty for Absent and Private.
 std::string privateFileLogLine(const PrivateFileReport& report);

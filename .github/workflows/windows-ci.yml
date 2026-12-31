@@ -112,12 +112,40 @@ jobs:
         run: (Get-CimInstance Win32_Processor).Name
 
       - name: Run tests
+        id: tests
         # Without SATELLITE_TEST_CPU_HAS_AES, which the other lanes set: this one links
         # lib/libsodium/libsodium-win64, whose build never asks the system for AVX and so
         # says on every processor that it has no AES-256-GCM. The MSVC lane, which builds
         # what people install, runs those vectors on Windows.
         shell: msys2 {0}
         run: ctest --preset windows-mingw -j "$(nproc)"
+
+      # CTest shows what a test said only when it fails. All of it is in this file, the lock laws'
+      # pairs, nestings and blocking regions too.
+      - name: Upload what the tests said
+        if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-windows-x64
+          path: build/Testing/Temporary/LastTest.log
+          retention-days: 14
+          if-no-files-found: error
+
+      # The tests above switch no device of the PC. This one makes two of its own, to see what Windows
+      # says when they go and come back. This runner is nobody's.
+      - name: Probe Plug and Play with real devices
+        env:
+          SATELLITE_TEST_REAL_DEVICES: "1"
+        shell: msys2 {0}
+        run: build/test_windows_devnode_probe.exe
+
+      # tests/hermetic.h keeps every test out of the account it runs in. In the tests' own shell,
+      # and before anything below starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        shell: msys2 {0}
+        run: |
+          scripts/check-tests-left-nothing.sh --self-test
+          scripts/check-tests-left-nothing.sh
 
       - name: Verify satellite.exe was produced
         run: |

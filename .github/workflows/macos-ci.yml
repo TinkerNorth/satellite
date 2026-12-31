@@ -89,10 +89,36 @@ jobs:
       # probe-fallback contract and then exits 77, which SKIP_RETURN_CODE
       # maps to "Skipped" (never a failure, never a silent pass).
       - name: Run tests
+        id: tests
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release -j "$(sysctl -n hw.ncpu)"
+
+      # CTest shows what a test said only when it fails. All of it is in this file, the lock laws'
+      # pairs, nestings and blocking regions too.
+      - name: Upload what the tests said
+        if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-macos
+          path: build/Testing/Temporary/LastTest.log
+          retention-days: 14
+          if-no-files-found: error
+
+      # The tests above have stand-ins for it (tests/fake_mac_displays.h), and one that adds a real
+      # monitor is ended (tests/hermetic_desktop.cpp). This desktop is nobody's.
+      - name: Add a real monitor
+        env:
+          SATELLITE_TEST_REAL_DEVICES: "1"
+        run: build/test_mac_vdisplay
+
+      # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
+      # starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        run: |
+          scripts/check-tests-left-nothing.sh --self-test
+          scripts/check-tests-left-nothing.sh
 
       - name: Verify .app bundle layout
         run: |

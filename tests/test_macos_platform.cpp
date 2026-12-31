@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // macOS platform suite: config persistence under ~/Library/Application
-// Support, LaunchAgent autostart, the keyfile-backed dpapi* keystore, and PIN
-// rotation semantics. Mirrors test_linux_platform.cpp / the non-crypto parts
-// of test_windows_platform.cpp.
+// Support, LaunchAgent autostart, and PIN rotation semantics. Mirrors
+// test_linux_platform.cpp and test_windows_platform.cpp.
 //
 // Hermeticity: homeDir() reads $HOME first, so every test runs with HOME
-// redirected into a per-test tmpdir (config, LaunchAgents plist, and keyfile
-// all land there). launchctl registration is compiled out under
-// SATELLITE_BUILD_TESTS (see config.cpp) — `launchctl load -w` would mutate
-// the real user's launchd override database, which no file snapshot restores.
+// redirected into a per-test tmpdir (config and LaunchAgents plist land
+// there). What launchctl would be told is written down instead
+// (StartedPrograms): `launchctl load -w` would mutate the real user's launchd
+// override database, which no file snapshot restores.
 // PIN rotation uses the backdateClockForTest seam, never sleeps.
 #include "../src/core/log_rotation.h"
 #include "../src/platform/macos/config.h"
 #include "../src/platform/macos/crypto.h"
+#include "../src/platform/macos/login_item.h"
 #include "../src/platform/posix/file_log.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -31,6 +31,7 @@
 #include <system_error>
 #include <vector>
 
+#include "hermetic.h"
 #include "private_files_cases.h"
 #include "test_util.h"
 
@@ -112,7 +113,7 @@ struct LaunchAgentPlist {
         CFTypeRef v = value(CFSTR("ProgramArguments"));
         if (v == nullptr || CFGetTypeID(v) != CFArrayGetTypeID()) return false;
         const auto* args = static_cast<CFArrayRef>(v);
-        if (CFArrayGetCount(args) < 1) return false;
+        if (CFArrayGetCount(args) != 1) return false;
         CFTypeRef program = CFArrayGetValueAtIndex(args, 0);
         return program != nullptr && CFGetTypeID(program) == CFStringGetTypeID() &&
                CFStringHasSuffix(static_cast<CFStringRef>(program), suffix) != 0;
@@ -166,62 +167,6 @@ static void testConfigDirOverride() {
     unsetenv("SATELLITE_CONFIG_DIR");
     TEST("configPath: back under HOME/Library/Application Support once the variable is gone");
     EXPECT(configPath().find(tmp.path + "/Library/Application Support/satellite/") == 0);
-}
-
-static unsigned modeOf(const std::string& p) {
-    struct stat st{};
-    return stat(p.c_str(), &st) == 0 ? static_cast<unsigned>(st.st_mode & 0777U) : 0U;
-}
-
-static void testAtomicWriteFile() {
-    TempHome tmp;
-    std::string path = tmp.path + "/atomic_test.json";
-    std::string tmpPath = path + ".tmp";
-
-    TEST("atomicWriteFile: writes the exact bytes");
-    EXPECT(atomicWriteFile(path, "hello world"));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(slurp(path), std::string("hello world"));
-
-    TEST("atomicWriteFile: leaves no .tmp behind");
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: replaces existing content");
-    EXPECT(atomicWriteFile(path, "second payload, a different length"));
-    EXPECT_EQ(slurp(path), std::string("second payload, a different length"));
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: preserves embedded NULs and newlines");
-    std::string payload("a\0b\nc", 5);
-    EXPECT(atomicWriteFile(path, payload));
-    EXPECT_EQ(slurp(path), payload);
-
-    TEST("atomicWriteFile: handles empty content");
-    EXPECT(atomicWriteFile(path, ""));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(slurp(path), std::string(""));
-
-    TEST("atomicWriteFile: the file is owner-only, even replacing a wider one");
-    EXPECT(chmod(path.c_str(), 0644) == 0);
-    EXPECT(atomicWriteFile(path, "owner only"));
-    EXPECT_EQ(modeOf(path), 0600U);
-
-    TEST("atomicWriteFile: a leftover .tmp with wider bits does not widen the file");
-    {
-        std::ofstream leftover(tmpPath);
-        leftover << "stale";
-    }
-    EXPECT(chmod(tmpPath.c_str(), 0666) == 0);
-    EXPECT(atomicWriteFile(path, "still owner only"));
-    EXPECT_EQ(modeOf(path), 0600U);
-
-    TEST("H3: atomicWriteFile refuses a symlink .tmp (O_NOFOLLOW)");
-    const std::string victim = tmp.path + "/victim.txt";
-    EXPECT(atomicWriteFile(victim, "untouched"));
-    EXPECT(symlink(victim.c_str(), tmpPath.c_str()) == 0);
-    EXPECT(!atomicWriteFile(path, "overwrite-via-link"));
-    EXPECT_EQ(slurp(victim), std::string("untouched"));
-    EXPECT(unlink(tmpPath.c_str()) == 0);
 }
 
 static void testConfigRoundTrip() {
@@ -323,8 +268,35 @@ static void testLoadConfigMissingFile() {
     EXPECT_EQ(c.discoveryBroadcastEnabled, true);
 }
 
+// The login item of a signed Satellite.app, in the place of the system's (login_item.mm), which a
+// test's program has none of.
+static struct {
+    bool isThere = false;
+    bool isOn = false;
+    int timesSet = 0;
+} loginItem;
+
+bool satellite::macos::setMainAppLoginItem(bool enable) {
+    if (!loginItem.isThere) return false;
+    loginItem.isOn = enable;
+    loginItem.timesSet++;
+    return true;
+}
+
+bool satellite::macos::getMainAppLoginItem(bool& outEnabled) {
+    if (loginItem.isThere) outEnabled = loginItem.isOn;
+    return loginItem.isThere;
+}
+
+static std::string linesOf(const satellite::test::StartedPrograms& started) {
+    std::string lines;
+    for (const std::string& line : started.lines) lines += line + "\n";
+    return lines;
+}
+
 static void testAutoStartEnable() {
     TempHome tmp;
+    const satellite::test::StartedPrograms started;
     std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
 
     TEST("getAutoStart: false on a clean profile");
@@ -332,8 +304,9 @@ static void testAutoStartEnable() {
 
     setAutoStart(true);
 
-    TEST("setAutoStart(true): creates the LaunchAgent plist");
+    TEST("setAutoStart(true): creates the LaunchAgent plist, and launchd is told of it");
     EXPECT(fileExists(plist));
+    EXPECT_EQ(linesOf(started), "/bin/launchctl load -w " + plist + "\n");
 
     TEST("getAutoStart: true after enable");
     EXPECT_EQ(getAutoStart(), true);
@@ -348,7 +321,7 @@ static void testAutoStartEnable() {
     TEST("setAutoStart(true): Label is the bundle identifier");
     EXPECT(agent.stringIs(CFSTR("Label"), CFSTR("com.tinkernorth.satellite")));
 
-    TEST("setAutoStart(true): ProgramArguments points at the satellite binary");
+    TEST("setAutoStart(true): ProgramArguments is the satellite binary and nothing after it");
     EXPECT(agent.programEndsWith(CFSTR("/satellite")));
 
     TEST("setAutoStart(true): runs at load, no keep-alive");
@@ -359,14 +332,18 @@ static void testAutoStartEnable() {
 static void testAutoStartDisable() {
     TempHome tmp;
     std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
-
-    setAutoStart(true);
+    {
+        const satellite::test::StartedPrograms started;
+        setAutoStart(true);
+    }
     EXPECT(fileExists(plist));
 
+    const satellite::test::StartedPrograms started;
     setAutoStart(false);
 
-    TEST("setAutoStart(false): removes the plist");
+    TEST("setAutoStart(false): removes the plist, and launchd is told");
     EXPECT(!fileExists(plist));
+    EXPECT_EQ(linesOf(started), "/bin/launchctl unload -w " + plist + "\n");
 
     TEST("getAutoStart: false after disable");
     EXPECT_EQ(getAutoStart(), false);
@@ -374,6 +351,7 @@ static void testAutoStartDisable() {
 
 static void testAutoStartIdempotent() {
     TempHome tmp;
+    const satellite::test::StartedPrograms started;
     TEST("setAutoStart(false): no-op when not previously enabled");
     setAutoStart(false);
     EXPECT_EQ(getAutoStart(), false);
@@ -503,51 +481,6 @@ static void testHexCodec() {
     TEST("hexDecode: non-hex rejected");
     uint8_t two2[2] = {0};
     EXPECT(!hexDecode("zz00", two2, sizeof(two2)));
-
-    TEST("sha256hex: empty-string vector");
-    EXPECT_EQ(sha256hex(""),
-              std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
-}
-
-// Keystore parity: on macOS the dpapi* names are backed by a 0600 keyfile next
-// to the config plus libsodium secretbox (see platform/posix/crypto_posix.cpp).
-static void testDpapiKeystore() {
-    TempHome tmp;
-    const std::string secret = "0123456789abcdef0123456789abcdef";
-
-    TEST("dpapiEncrypt: produces a non-empty blob that isn't the plaintext");
-    std::string blob = dpapiEncrypt(secret);
-    EXPECT(!blob.empty());
-    EXPECT(blob != secret);
-    EXPECT(blob.find(secret) == std::string::npos);
-
-    TEST("dpapiEncrypt: creates the keyfile with 0600 permissions");
-    std::string keyfile = tmp.path + "/Library/Application Support/satellite/keyfile";
-    EXPECT(fileExists(keyfile));
-    struct stat st{};
-    if (stat(keyfile.c_str(), &st) == 0) EXPECT_EQ((int)(st.st_mode & 0777U), 0600);
-
-    TEST("dpapiDecrypt: round-trips the plaintext");
-    EXPECT_EQ(dpapiDecrypt(blob), secret);
-
-    TEST("dpapiEncrypt: fresh nonce per call (same plaintext, distinct blobs)");
-    std::string blob2 = dpapiEncrypt(secret);
-    EXPECT(blob2 != blob);
-    EXPECT_EQ(dpapiDecrypt(blob2), secret);
-
-    TEST("dpapiDecrypt: tampered blob fails closed (empty result)");
-    std::string tampered = blob;
-    size_t mid = tampered.size() / 2;
-    tampered[mid] = (tampered[mid] == 'A') ? 'B' : 'A';
-    EXPECT_EQ(dpapiDecrypt(tampered), std::string(""));
-
-    TEST("dpapiDecrypt: garbage and empty inputs fail closed");
-    EXPECT_EQ(dpapiDecrypt(""), std::string(""));
-    EXPECT_EQ(dpapiDecrypt("not base64 at all"), std::string(""));
-
-    TEST("dpapiDecrypt: fails closed when the keyfile is missing");
-    unlink(keyfile.c_str());
-    EXPECT_EQ(dpapiDecrypt(blob), std::string(""));
 }
 
 static void testRandomHelpers() {
@@ -670,67 +603,35 @@ static void testNarrowPrivateFiles() {
 
 static void testAutoStartLegacyPlistUpgradeWithManagedLoginItem() {
     TempHome tmp;
+    const satellite::test::StartedPrograms started;
     const std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
-
-    struct FakeSmState {
-        bool enabled = false;
-        int setCalls = 0;
-    };
-    static FakeSmState fake{};
-    fake = FakeSmState{};
-
-    struct HookGuard {
-        HookGuard() {
-            setMainAppLoginItemHooksForTest(
-                [](bool enable) {
-                    fake.enabled = enable;
-                    fake.setCalls++;
-                    return true;
-                },
-                [](bool& outEnabled) {
-                    outEnabled = fake.enabled;
-                    return true;
-                });
-        }
-        ~HookGuard() { setMainAppLoginItemHooksForTest(nullptr, nullptr); }
-    };
 
     // Simulate a v2.4 -> v2.5 upgrade: legacy LaunchAgent plist already exists
     // on disk while SMAppService has not yet been registered (managed == false).
     setAutoStart(true);
     EXPECT(fileExists(plist));
 
-    {
-        HookGuard guard;
-        TEST("getAutoStart: reports true when SMAppService is off but legacy LaunchAgent plist "
-             "still exists");
-        EXPECT_EQ(getAutoStart(), true);
+    loginItem = {.isThere = true, .isOn = false, .timesSet = 0};
+    TEST("getAutoStart: reports true when SMAppService is off but legacy LaunchAgent plist "
+         "still exists");
+    EXPECT_EQ(getAutoStart(), true);
 
-        TEST("setAutoStart(false): unregisters SMAppService and removes legacy LaunchAgent plist");
-        setAutoStart(false);
-        EXPECT(!fileExists(plist));
-        EXPECT_EQ(getAutoStart(), false);
-        EXPECT_EQ(fake.setCalls, 1);
+    TEST("setAutoStart(false): unregisters SMAppService and removes legacy LaunchAgent plist");
+    setAutoStart(false);
+    EXPECT(!fileExists(plist));
+    EXPECT_EQ(getAutoStart(), false);
+    EXPECT_EQ(loginItem.timesSet, 1);
 
-        TEST("setAutoStart(true): migrates to SMAppService and cleans up any legacy plist");
-        // Put back a legacy plist to verify enabling removes it (no double-launch).
-        setMainAppLoginItemHooksForTest(nullptr, nullptr);
-        setAutoStart(true);
-        EXPECT(fileExists(plist));
-        setMainAppLoginItemHooksForTest(
-            [](bool enable) {
-                fake.enabled = enable;
-                fake.setCalls++;
-                return true;
-            },
-            [](bool& outEnabled) {
-                outEnabled = fake.enabled;
-                return true;
-            });
-        setAutoStart(true);
-        EXPECT(!fileExists(plist));
-        EXPECT_EQ(getAutoStart(), true);
-    }
+    TEST("setAutoStart(true): migrates to SMAppService and cleans up any legacy plist");
+    // Put back a legacy plist to verify enabling removes it (no double-launch).
+    loginItem.isThere = false;
+    setAutoStart(true);
+    EXPECT(fileExists(plist));
+    loginItem.isThere = true;
+    setAutoStart(true);
+    EXPECT(!fileExists(plist));
+    EXPECT_EQ(getAutoStart(), true);
+    loginItem = {};
 }
 
 static void testBundleInfoPlistTemplate() {
@@ -756,7 +657,6 @@ int main() {
         testConfigEscapingRoundTrip();
         testConfigPath();
         testConfigDirOverride();
-        testAtomicWriteFile();
         testNarrowPrivateFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();
@@ -770,7 +670,6 @@ int main() {
         testGetCurrentDate();
         testFileLoggerFlush();
         testHexCodec();
-        testDpapiKeystore();
         testRandomHelpers();
         testPinSnapshotInitial();
         testPinRotationKeepsPrevious();

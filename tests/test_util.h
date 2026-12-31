@@ -83,6 +83,9 @@ struct SplitMix64 {
     }
 };
 
+// With letters that no code page of Windows has all of, as a person's profile folder can have.
+inline std::filesystem::path foreignName() { return u8"Jos\u00e9-\u65e5\u672c"; }
+
 // Removes a test's temporary directory; one that cannot be removed is a failed test. It never
 // throws, so a destructor can call it: the path is built before, never here.
 inline void removeTestDir(const std::filesystem::path& dir) noexcept {

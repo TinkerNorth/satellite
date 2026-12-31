@@ -15,10 +15,16 @@
 
 #include <sodium.h>
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <new>
 #include <string>
+#include <string_view>
 
+#include "given_back_memory.h"
 #include "test_util.h"
 
 // Returns a 4-digit PIN guaranteed != both snapshot PINs (flips the first
@@ -311,6 +317,81 @@ static void testEachRotationOwnsItsState() {
     EXPECT(second.snapshot().state == PinState::PinActive);
 }
 
+static void testDestructionWipesAnOpenWindow() {
+    TEST("~PinRotation: the PIN of a window still open is wiped from the memory it leaves");
+    alignas(PinRotation) std::array<unsigned char, sizeof(PinRotation)> memory{};
+    auto* const pins = new (memory.data()) PinRotation;
+    // Without its first digit, which the string's own destructor may clear.
+    const std::string pin = pins->openWindow(6).currentPin.substr(1);
+    const auto holdsPin = [&memory, &pin] {
+        return std::search(memory.begin(), memory.end(), pin.begin(), pin.end()) != memory.end();
+    };
+    EXPECT(holdsPin());
+    // Called where the compiler cannot look inside, or it may take the memory for dead.
+    void (*volatile const destroy)(PinRotation*) = [](PinRotation* gone) { gone->~PinRotation(); };
+    destroy(pins);
+    EXPECT(!holdsPin());
+}
+
+using satellite::test::GivenBackMemory;
+
+static void testWatchOverMemory() {
+    TEST("the watch over memory that is given back sees a secret in it");
+    const std::string secret(40, 's');
+    const GivenBackMemory watched(secret);
+    void* const block = ::operator new(100);
+    std::memcpy(static_cast<char*>(block) + 50, secret.data(), secret.size());
+    ::operator delete(block);
+    EXPECT_EQ(watched.blocksWithTheSecret(), GivenBackMemory::isWatched() ? 1 : 0);
+}
+
+// The first half of a handshake. The key it ends in is returned: the client has it by then, and
+// Satellite hands it to nobody yet.
+static std::string beginAPake(PinRotation& pins, Spake2PlusServerResult& answer) {
+    const std::string channel(64, 'c');
+    const std::string pin = pins.openWindow(6).currentPin;
+    std::string state;
+    std::string message;
+    std::string key;
+    EXPECT(pakeSpake2PlusClientInit(pin, channel, state, message));
+    EXPECT(pins.beginPake("spake2plus-x25519", message, "dev", "TV", channel, "192.168.1.8", answer)
+               .status == PinVerifyStatus::Ok);
+    EXPECT(pakeSpake2PlusClientFinish(pin, channel, state, answer.msg2Hex, answer.confirmHex, key));
+    return key;
+}
+
+static void testAnswerOfAPakeHasNoKey() {
+    TEST("beginPake: the key is not in the answer, nor in the memory that the answer gives back");
+    PinRotation pins;
+    auto answer = std::make_unique<Spake2PlusServerResult>();
+    const std::string key = beginAPake(pins, *answer);
+    EXPECT_EQ(key.size(), size_t{64});
+    EXPECT(answer->sharedKeyHex.empty());
+    // Without its first digit, which clearing a string overwrites.
+    const GivenBackMemory watched(std::string_view(key).substr(1));
+    answer.reset();
+    EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+}
+
+static void testDestructionWipesWhatItHasElsewhere() {
+    const auto blocksLeft = [](std::string (*secretOf)(PinRotation&)) {
+        auto pins = std::make_unique<PinRotation>();
+        const std::string secret = secretOf(*pins);
+        const GivenBackMemory watched(secret);
+        pins.reset();
+        return watched.blocksWithTheSecret();
+    };
+    TEST("~PinRotation: the QR secret of an open window is wiped");
+    EXPECT_EQ(blocksLeft([](PinRotation& pins) { return pins.openWindow(4).qrSecret; }), 0);
+
+    TEST("~PinRotation: the key of a handshake that is halfway is wiped");
+    EXPECT_EQ(blocksLeft([](PinRotation& pins) {
+                  Spake2PlusServerResult answer;
+                  return beginAPake(pins, answer);
+              }),
+              0);
+}
+
 int main() {
     return satellite::test::runMain("test_pin_rotation", []() -> int {
         std::cout << "Running PIN rotation / shared-crypto-helper tests...\n\n";
@@ -332,6 +413,10 @@ int main() {
         testVerifyPinConsumesAndFlashes();
         testPinRejectsWrongGuesses();
         testPinBurnsAfterMaxFails();
+        testDestructionWipesAnOpenWindow();
+        testWatchOverMemory();
+        testAnswerOfAPakeHasNoKey();
+        testDestructionWipesWhatItHasElsewhere();
         return 0;
     });
 }

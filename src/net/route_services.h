@@ -39,4 +39,7 @@ struct RouteServices {
     std::string (*certFingerprint)() = nullptr;
     // Optional crash-reporting control hooks wired by the composition root.
     satellite::crash::CrashControl crash{};
+    // Puts the PC to sleep, or answers false where the system refuses.
+    // Null where nothing can; the route then answers 500.
+    bool (*sleep)() = nullptr;
 };

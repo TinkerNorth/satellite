@@ -30,7 +30,8 @@ are built from), and, where the toolchain differs, `windows-mingw`,
 `windows-mingw-debug` and `windows-msvc` (the hardened MSVC + vcpkg build the
 release ships; `scripts/setup-vcpkg.ps1` checks vcpkg out at the commit
 `vcpkg.json`'s `builtin-baseline` names). Every preset sets warnings as
-errors. The test presets stop a test that runs for two minutes and name it.
+errors, the linker's too (on Windows and macOS that takes CMake 4.0). The test
+presets stop a test that runs for two minutes and name it.
 After 90 seconds the test itself says which case it is in and where its main
 thread is, and fails (`tests/test_watch.h`); under a tool that slows it down,
 set `SATELLITE_TEST_STUCK_AFTER_MS` to more, or to 0 for no limit. Add `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` on top of a preset if you
@@ -266,6 +267,32 @@ work at all.
 - **Tests follow the same shape rules.** A fixture is a named type, not a
   lambda that builds one; a helper with a body gets a name; a test that is
   longer than the thing it tests is usually two tests.
+- **A test keeps to itself.** Whoever runs the suite may have a Satellite
+  installed, a TV in the next room and music on. `tests/hermetic.h` gives every
+  test program a registry and folders of its own and a short list of the
+  environment, takes the input it injects, and ends a run that would change a
+  monitor, touch a sound device or the clipboard, start a program, end
+  another's, or talk to anything but its own ports on loopback, with the test's
+  name. It is there before the first static object is made. The end of
+  `CMakeLists.txt` links it into every program, wherever one is added, and says
+  which few go without and why. `test_hermetic_refusals` tries every single
+  thing that is refused, and law A8 (below) adds what `src/` learns to do to the
+  PC. What the code under test needs from the system it gets from a stand-in
+  (`tests/fake_sound_devices.h`, `fake_win_capture.h`, `fake_mac_displays.h`);
+  the programs it would start are written down (`StartedPrograms`). Three tests
+  can make a real monitor (macOS), real controllers and a mouse (Linux) or two
+  real Plug and Play devices (Windows). They do only when
+  `SATELLITE_TEST_REAL_DEVICES` is set: CI sets it for a step of each one's own,
+  and `scripts/hardware-selftest.ps1` for the last. CI checks after the tests
+  that they left nothing (`scripts/check-tests-left-nothing.sh`).
+- **A unit has one test file, named for it**, and what a unit does on several
+  systems is tested on all of them there, not in a copy per system. "Suites by
+  area" in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) lists them all.
+- **A mistake that was made in several places gets a law.**
+  `scripts/check_architecture_laws.py` names its laws, A1 to A11, with why each
+  is there, and `--self-test` shows each of them failing. A7 is the table of
+  what has one home (reading the registry, writing a file to its end, making a
+  path of the settings' name): a new row costs three lines.
 
 ## Branching & PRs
 
@@ -284,7 +311,7 @@ Every pull request runs these; a failure blocks the merge.
 
 | Workflow | Job (required-check name) | What it does |
 |---|---|---|
-| `linux-ci.yml` | `Build, test, lint, format (linux)` | `scripts/check-format.sh`, the core purity gate, preset `release` build and ctest, the uinput smoke as root, the AppIndicator link check |
+| `linux-ci.yml` | `Build, test, lint, format (linux)` | `scripts/check-format.sh`, the core purity gate, preset `release` build and ctest, that the tests left nothing in the runner's account (macOS and Windows too), the uinput smoke as root, the AppIndicator link check |
 | | `Verify headless fallback build` | The build and tests without the tray libraries |
 | | `Fuzz smoke (decrypt->dispatch robustness, bounded)` | clang and libFuzzer: the committed corpus, then a 10 s run |
 | | `Build reproducibility` | Two preset `package` builds from differently named directories must be bit-identical |
@@ -295,13 +322,13 @@ Every pull request runs these; a failure blocks the merge.
 | | `Package (pacman, Arch) and launch it` | In an Arch container: `scripts/build-arch-package.sh` around the AppImage above, then `scripts/check-arch-package.sh` installs it from a repository signed with a throwaway key, holds the installed AppImage to the packaged bytes and starts it |
 | | `Install from the APT repository (Debian 13)`, `Install from the DNF repository (Fedora 44)` | `scripts/check-repo-install.sh`: the publishing script builds the repository around this pull request's package with a throwaway key, it is added the way `packaging/repo/index.html` says, and `satellite` is installed with every signature check on (`gpgcheck=1` for dnf) and started |
 | | `Release hardening, dry run (linux)` | The shared `_release_harden.yml` over the deb, rpm and AppImage: Grype, the SBOMs, `SHA256SUMS`, a Sigstore bundle per file signed with a throwaway key |
-| `macos-ci.yml` | `Build, test, lint, format (macos)` | On macos-15 with Xcode 16.4: the format check, preset `release` build and ctest, the `.app` layout, a 45 s alive smoke, uploads `satellite-macos-stub.app` |
+| `macos-ci.yml` | `Build, test, lint, format (macos)` | On macos-15 with Xcode 16.4: the format check, preset `release` build and ctest, a real monitor added and taken away, the `.app` layout, a 45 s alive smoke, uploads `satellite-macos-stub.app` |
 | | `macOS bundle (as the release builds it, unsigned)` | `scripts/package-macos.sh build`, `stage` and `check`: the release's `.dmg` and `.zip`, the `.dmg` mounted and its app run |
 | | `Release hardening, dry run (macos)` | The same over the .dmg and .zip |
 | `windows-ci.yml` | `Build, test, lint, format (windows)` | Passes when the two jobs below did; the name main's protection asks for |
 | | `Lint and format (windows)` | The format check, and clang-tidy over what preset `windows-mingw` configures (it needs no build) |
-| | `Build and test (windows)` | MSYS2 MINGW64: preset `windows-mingw` build and ctest, the redist and measurements script tests, the HIDMaestro helper's tests and publish held to `driver_pins.h` |
-| `windows-msvc-ci.yml` | `Build, test (MSVC + vcpkg, hardened)` | The shipping build: vcpkg at the manifest's baseline (`scripts/setup-vcpkg.ps1`), preset `windows-msvc`, ctest, the app smoke, the CFG and CET bits read back with dumpbin, then `scripts/build-installer.ps1` (unsigned) and the installer's silent install, launch, repair and uninstall round-trip, then a `-DSATELLITE_UIACCESS=ON` rebuild and its installer compiled to inspect (an unsigned UIAccess build cannot start) |
+| | `Build and test (windows)` | MSYS2 MINGW64: preset `windows-mingw` build and ctest, the Plug and Play probe with real devices, the redist and measurements script tests, the HIDMaestro helper's tests and publish held to `driver_pins.h` |
+| `windows-msvc-ci.yml` | `Build, test (MSVC + vcpkg, hardened)` | The shipping build: vcpkg at the manifest's baseline (`scripts/setup-vcpkg.ps1`), preset `windows-msvc`, ctest, the Plug and Play probe, the app smoke, the CFG and CET bits read back with dumpbin and the code looked through for loops that MSVC made slow for Intel processors (`scripts/check_sse_avx_mixing.py`), then `scripts/build-installer.ps1` (unsigned) and the installer's silent install, launch, repair and uninstall round-trip, then a `-DSATELLITE_UIACCESS=ON` rebuild and its installer compiled to inspect (an unsigned UIAccess build cannot start) |
 | | `Release hardening, dry run (windows)` | The same over the installer |
 | `version-consistency.yml` | `Version, pins and documented facts agree` | `scripts/check-version-consistency.sh`: the version and its mirrors, the CHANGELOG heading, the driver pins, every repeated tool and dependency pin, the protocol number and C++ standard the documents name; and the media lane's vectors against `tools/screen-reference/` |
 | `security.yml` | `shared / ...` (action-pin lint, allowlist expiry, OSV-Scanner, dependency review, gitleaks) | The shared `_security.yml` gates; OSV-Scanner reads the upstream commit each `lib/VENDORED.md` pin names (`scripts/vendored-osv-lockfile.sh`) |

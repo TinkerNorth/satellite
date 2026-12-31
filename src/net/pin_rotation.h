@@ -67,6 +67,9 @@ class PinRotation {
     static constexpr size_t MAX_PENDING_PAKE = 8;
     static constexpr int PENDING_PAKE_TTL_SEC = 30;
 
+    // Wipes what a window still open holds. No lock: an object being destroyed has no other user.
+    ~PinRotation();
+
     // Explicitly opens (or refreshes) a 120 s pairing window with a fresh 4- or
     // 6-digit PIN and a single-use 128-bit QR secret.
     PinSnapshot openWindow(int digits = 4);

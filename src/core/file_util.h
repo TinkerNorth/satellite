@@ -5,8 +5,21 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 namespace satellite {
+
+// configPath() and every path made from it as text are UTF-8 on every system. A path made of such a
+// text as it is has other letters on Windows, which reads it in the code page of the process.
+inline std::filesystem::path pathFromUtf8(std::string_view utf8) {
+    return std::u8string(utf8.begin(), utf8.end());
+}
+
+// For what takes a file by its UTF-8 name on every system, as OpenSSL does.
+inline std::string utf8FromPath(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return {text.begin(), text.end()};
+}
 
 inline bool readFileBytes(const std::filesystem::path& path, std::string& out,
                           size_t maxBytes = 0U) {

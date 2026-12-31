@@ -38,12 +38,20 @@ template <typename T> T need(const std::optional<T>& value) {
     return value.value_or(T{});
 }
 
-// The vectors' data: byte(i) = (i*131 + (i>>8)*17 + seed) & 0xFF.
-inline Bytes pattern(size_t length, uint32_t seed) {
-    Bytes out(length);
+// The vectors' data: byte(i) = (i*131 + (i>>8)*17 + seed) & 0xFF. Each from the one before: of the
+// products MSVC makes what scripts/check_sse_avx_mixing.py is about.
+inline void fillPattern(Bytes& out, size_t length, uint32_t seed) {
+    out.resize(length);
+    auto value = static_cast<uint8_t>(seed);
     for (size_t i = 0; i < length; i++) {
-        out[i] = static_cast<uint8_t>((i * 131 + (i >> 8U) * 17 + seed) & 0xFFU);
+        out[i] = value;
+        value = static_cast<uint8_t>(value + (i % 256 == 255 ? 131 + 17 : 131));
     }
+}
+
+inline Bytes pattern(size_t length, uint32_t seed) {
+    Bytes out;
+    fillPattern(out, length, seed);
     return out;
 }
 

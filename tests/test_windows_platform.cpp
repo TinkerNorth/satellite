@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// configPath() resolves under %APPDATA%\satellite and can't be redirected via
-// env var on Windows (SHGetFolderPath reads the shell-folders registry); the
-// autostart tests touch HKCU\...\Run\satellite. Both side effects are made
-// hermetic via snapshot/restore so the tests are safe to run locally and in CI.
+// The registry and the profile folders these tests write to are this program's own (hermetic.h).
 #include "../src/platform/windows/config.h"
 #include "../src/platform/windows/ui_access.h"
-#include "../src/platform/windows/install_defaults_registry.h"
 #include "../src/platform/windows/crypto.h"
-#include "../src/net/sha256_util.h"
 #include "../src/net/pairing_keys.h"
-#include "../src/platform/windows/autostart_rule.h"
 #include "../src/platform/windows/tray_menu.h"
 #include "../src/platform/windows/pair_uri.h"
 #include "../src/platform/windows/installer_launch_error.h"
@@ -27,77 +21,11 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "test_util.h"
-
-// Captures any existing HKCU Run-key value for APP_NAME so the registry tests
-// can flip it freely and put it back afterwards.
-struct AutoStartSnapshot {
-    bool existed = false;
-    std::string value;
-    AutoStartSnapshot() {
-        HKEY key = nullptr;
-        const char* run = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-        if (RegOpenKeyExA(HKEY_CURRENT_USER, run, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-            return;
-        }
-        DWORD type = 0, size = 0;
-        if (RegQueryValueExA(key, APP_NAME, nullptr, &type, nullptr, &size) == ERROR_SUCCESS &&
-            type == REG_SZ && size > 0) {
-            std::string buf(size, '\0');
-            if (RegQueryValueExA(key, APP_NAME, nullptr, &type, reinterpret_cast<BYTE*>(&buf[0]),
-                                 &size) == ERROR_SUCCESS) {
-                if (!buf.empty() && buf.back() == '\0') buf.pop_back();
-                existed = true;
-                value = buf;
-            }
-        }
-        RegCloseKey(key);
-    }
-    ~AutoStartSnapshot() {
-        HKEY key = nullptr;
-        const char* run = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-        if (RegOpenKeyExA(HKEY_CURRENT_USER, run, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-            return;
-        }
-        if (existed) {
-            RegSetValueExA(key, APP_NAME, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
-                           static_cast<DWORD>(value.size()) + 1);
-        } else {
-            RegDeleteValueA(key, APP_NAME);
-        }
-        RegCloseKey(key);
-    }
-};
-
-// configPath() can't be redirected on Windows, so save/restore whatever's
-// already on disk to keep the round-trip test hermetic.
-struct ConfigFileSnapshot {
-    std::string path;
-    bool existed = false;
-    std::string content;
-    ConfigFileSnapshot() : path(configPath()) {
-        std::ifstream f(path, std::ios::binary);
-        if (f.is_open()) {
-            std::stringstream ss;
-            ss << f.rdbuf();
-            content = ss.str();
-            existed = true;
-        }
-    }
-    ~ConfigFileSnapshot() {
-        if (existed) {
-            std::ofstream f(path, std::ios::binary);
-            f.write(content.data(), static_cast<std::streamsize>(content.size()));
-        } else {
-            DeleteFileA(path.c_str());
-        }
-    }
-};
 
 static bool fileExists(const std::string& p) {
     DWORD attrs = GetFileAttributesA(p.c_str());
@@ -109,8 +37,6 @@ static bool fileExists(const std::string& p) {
 // that special characters in persisted strings survive a save/load round-trip
 // through the public config API.
 static void testConfigEscapingRoundTrip() {
-    ConfigFileSnapshot snap;
-
     Config out;
     out.networkInterface = "Eth \"quoted\" \\ backslash";
     PairedDevice d;
@@ -180,8 +106,6 @@ static void testLogRotationPreservesPreviousFiles() {
 }
 
 static void testConfigRoundTrip() {
-    ConfigFileSnapshot snap;
-
     Config out;
     out.udpPort = 12345;
     out.webPort = 23456;
@@ -232,8 +156,6 @@ static void testConfigRoundTrip() {
 // An absent discoveryBroadcastEnabled key must default to true so a pre-1.6
 // config doesn't silently disable the legacy beacon.
 static void testDiscoveryBroadcastConfig() {
-    ConfigFileSnapshot snap;
-
     {
         Config out;
         out.discoveryBroadcastEnabled = true;
@@ -263,44 +185,6 @@ static void testDiscoveryBroadcastConfig() {
         EXPECT_EQ(in.networkInterface, std::string(""));
         EXPECT_EQ(in.allowPublicNetwork, false);
     }
-}
-
-static void testAutoStartEnable() {
-    AutoStartSnapshot snap;
-    setAutoStart(false);
-
-    TEST("getAutoStart: false on a clean profile");
-    EXPECT_EQ(getAutoStart(), false);
-
-    setAutoStart(true);
-
-    TEST("getAutoStart: true after enable");
-    EXPECT_EQ(getAutoStart(), true);
-}
-
-static void testAutoStartDisable() {
-    AutoStartSnapshot snap;
-    setAutoStart(true);
-    EXPECT_EQ(getAutoStart(), true);
-
-    setAutoStart(false);
-
-    TEST("getAutoStart: false after disable");
-    EXPECT_EQ(getAutoStart(), false);
-}
-
-static void testAutoStartIdempotent() {
-    AutoStartSnapshot snap;
-    setAutoStart(false);
-
-    TEST("setAutoStart(false): no-op when not previously enabled");
-    setAutoStart(false);
-    EXPECT_EQ(getAutoStart(), false);
-
-    TEST("setAutoStart(true) twice: still enabled");
-    setAutoStart(true);
-    setAutoStart(true);
-    EXPECT_EQ(getAutoStart(), true);
 }
 
 static void testGetExeDir() {
@@ -369,71 +253,11 @@ static void testHexCodec() {
     TEST("hexDecode: non-hex rejected");
     uint8_t two2[2] = {0};
     EXPECT(!hexDecode("zz00", two2, sizeof(two2)));
-
-    TEST("sha256hex: empty-string vector");
-    EXPECT_EQ(sha256hex(""),
-              std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
 }
 
 // The session-crypto interop vectors (HKDF, HMAC proof, AEAD bindings) live in
 // tests/test_session_crypto.cpp, which runs on every CI lane. This suite keeps
 // only the Windows-specific surfaces.
-
-static std::string readFileBytes(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-
-static void testAtomicWriteFile() {
-    char tmpDir[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, tmpDir);
-    std::string base = (n > 0 && n < MAX_PATH) ? std::string(tmpDir, n) : std::string();
-    std::string path = base + "satellite_atomic_test.json";
-    std::string tmpPath = path + ".tmp";
-    DeleteFileA(path.c_str());
-    DeleteFileA(tmpPath.c_str());
-
-    TEST("atomicWriteFile: writes the exact bytes");
-    EXPECT(atomicWriteFile(path, "hello world"));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(readFileBytes(path), std::string("hello world"));
-
-    TEST("atomicWriteFile: leaves no .tmp behind");
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: replaces existing content");
-    EXPECT(atomicWriteFile(path, "second write, shorter-then-longer payload"));
-    EXPECT_EQ(readFileBytes(path), std::string("second write, shorter-then-longer payload"));
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: preserves embedded NULs and newlines");
-    std::string payload("a\0b\r\nc", 6);
-    EXPECT(atomicWriteFile(path, payload));
-    EXPECT_EQ(readFileBytes(path), payload);
-
-    TEST("atomicWriteFile: handles empty content");
-    EXPECT(atomicWriteFile(path, ""));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(readFileBytes(path), std::string(""));
-
-    DeleteFileA(path.c_str());
-    DeleteFileA(tmpPath.c_str());
-
-    TEST("H2: sha256OfFile hashes non-ASCII UTF-16 Windows paths cleanly");
-    const std::filesystem::path unicodeFile =
-        std::filesystem::temp_directory_path() / L"satellite_sha256_Jos\u00e9_\u65e5\u672c.bin";
-    {
-        std::ofstream out(unicodeFile, std::ios::binary | std::ios::trunc);
-        out.write("ota-payload", 11);
-    }
-    std::string fileHex, fileErr;
-    EXPECT(satellite::net::sha256OfFile(unicodeFile, fileHex, fileErr));
-    EXPECT_EQ(fileHex, satellite::net::sha256Hex("ota-payload"));
-    std::error_code ec;
-    std::filesystem::remove(unicodeFile, ec);
-}
 
 static void testResolvePairingSharedKey() {
     uint8_t serverPk[32], serverSk[32];
@@ -484,30 +308,6 @@ static void testResolvePairingSharedKey() {
     PairingKeyOutcome o5 = resolvePairingSharedKey(allZero, serverPk, serverSk, k5);
     EXPECT(o5 == PairingKeyOutcome::InvalidClientKey);
     EXPECT(k5.empty());
-}
-
-static void testRunEntryRule() {
-    TEST("runEntryNeedsWrite: an absent entry is written");
-    EXPECT(lifecycle::runEntryNeedsWrite("", "C:\\a\\satellite.exe", false));
-
-    TEST("runEntryNeedsWrite: an entry already pointing at this exe is rewritten, whatever "
-         "its quoting or case");
-    EXPECT(lifecycle::runEntryNeedsWrite("\"C:\\A\\SATELLITE.EXE\"", "C:\\a\\satellite.exe", true));
-    EXPECT(lifecycle::runEntryNeedsWrite("C:\\a\\satellite.exe", "C:\\a\\satellite.exe", true));
-
-    TEST("runEntryNeedsWrite: another exe that still exists is left alone");
-    EXPECT(!lifecycle::runEntryNeedsWrite("\"C:\\other\\satellite.exe\"", "C:\\a\\satellite.exe",
-                                          true));
-
-    TEST("runEntryNeedsWrite: another exe that is gone is replaced");
-    EXPECT(lifecycle::runEntryNeedsWrite("\"C:\\gone\\satellite.exe\"", "C:\\a\\satellite.exe",
-                                         false));
-
-    TEST("stripQuotes: only a matched pair comes off");
-    EXPECT(lifecycle::stripQuotes("\"x\"") == "x");
-    EXPECT(lifecycle::stripQuotes("\"x") == "\"x");
-    EXPECT(lifecycle::stripQuotes("x") == "x");
-    EXPECT(lifecycle::stripQuotes("\"") == "\"");
 }
 
 // Named outside EXPECT: MinGW builds MF_GRAYED by
@@ -844,39 +644,6 @@ static void testUiAccess() {
     EXPECT(integrityLevelName(rid).rfind("0x", 0) != 0);
 }
 
-static void testInstallDefaultsRegistry() {
-    const wchar_t* subkey = L"Software\\TinkerNorth\\Satellite\\TestInstallDefaults";
-    RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
-
-    TEST("readInstallDefaults: a missing key reads as no stamp, updates on, crash reports off");
-    const auto missing = installdefaults::readInstallDefaults(HKEY_CURRENT_USER, subkey);
-    EXPECT(missing.stamp.empty());
-    EXPECT(missing.autoCheck);
-    EXPECT(!missing.crashReporting);
-
-    TEST("readInstallDefaults: the installer's values come back as written");
-    HKEY key = nullptr;
-    // Windows' status macros are named outside EXPECT: MinGW builds them by
-    // token pasting, which clang-tidy reads as a literal in no file.
-    const bool created = RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_SET_VALUE,
-                                         nullptr, &key, nullptr) == ERROR_SUCCESS;
-    EXPECT(created);
-    const wchar_t stamp[] = L"20261018123456-42";
-    RegSetValueExW(key, L"Stamp", 0, REG_SZ, reinterpret_cast<const BYTE*>(stamp), sizeof(stamp));
-    DWORD off = 0;
-    DWORD on = 1;
-    RegSetValueExW(key, L"AutoCheckUpdates", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&off),
-                   sizeof(off));
-    RegSetValueExW(key, L"CrashReports", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&on),
-                   sizeof(on));
-    RegCloseKey(key);
-    const auto written = installdefaults::readInstallDefaults(HKEY_CURRENT_USER, subkey);
-    EXPECT_EQ(written.stamp, std::string("20261018123456-42"));
-    EXPECT(!written.autoCheck);
-    EXPECT(written.crashReporting);
-    RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
-}
-
 struct TempLogDir {
     std::wstring path;
     TempLogDir() {
@@ -1018,17 +785,12 @@ int main() {
         testConfigDirOverride();
         testLogRotationPreservesPreviousFiles();
         testConfigRoundTrip();
-        testAtomicWriteFile();
         testDiscoveryBroadcastConfig();
-        testAutoStartEnable();
-        testAutoStartDisable();
-        testAutoStartIdempotent();
         testGetExeDir();
         testGetCurrentDate();
         testHexCodec();
         testPointerRefusalMessage();
         testResolvePairingSharedKey();
-        testRunEntryRule();
         testUpdateMenuItem();
         testScreenItems();
         testSystemLanguages();
@@ -1037,7 +799,6 @@ int main() {
         testUpdateToast();
         testUpdateToastWithTheRealService();
         testUiAccess();
-        testInstallDefaultsRegistry();
         testFileLoggerFlush();
         return 0;
     });

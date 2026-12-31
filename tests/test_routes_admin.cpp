@@ -41,6 +41,7 @@
 #include <system_error>
 #include <thread>
 
+#include "hermetic.h"
 #include "loopback_server.h"
 #include "test_util.h"
 
@@ -84,6 +85,12 @@ static SOCKET holdUdpPort(int& port) {
     EXPECT(getsockname(held, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     port = ntohs(address.sin_port);
     return held;
+}
+
+static long freeUdpPort() {
+    int port = 0;
+    closesocket(holdUdpPort(port));
+    return port;
 }
 
 struct StubGamepad : IGamepadPort {
@@ -207,6 +214,9 @@ int main() {
         }
 
         TempHome home;
+        // The first change of any setting switches autostart as well (core/config_effects.h), which
+        // would tell the PC's systemd or launchd.
+        const satellite::test::StartedPrograms started;
         g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
         g_appRunning = true;
         logWriter().start(std::make_unique<DiscardingLogSink>());
@@ -486,20 +496,23 @@ int main() {
         }
 
         // ---- config mutation --------------------------------------------------------
+        const long udpPort = freeUdpPort();
+        const long screenPort = freeUdpPort();
         {
             TEST("POST /api/config: in-range udpPort applied and echoed");
             auto res =
-                cli.Post("/api/config", R"({"udpPort":4242,"discoveryBroadcastEnabled":false})",
+                cli.Post("/api/config",
+                         Json({{"udpPort", udpPort}, {"discoveryBroadcastEnabled", false}}).dump(),
                          "application/json");
             EXPECT(res && res->status == 200);
             if (res) {
                 Json j = parseJson(res->body);
                 EXPECT_EQ(jsonBool(j, "ok"), true);
-                EXPECT_EQ(jsonInt(j, "udpPort"), 4242L);
+                EXPECT_EQ(jsonInt(j, "udpPort"), udpPort);
                 EXPECT_EQ(jsonBool(j, "udpPortRejected"), false);
             }
             const std::shared_ptr<const Config> cfg = g_configStore->current();
-            EXPECT_EQ(cfg->udpPort, 4242);
+            EXPECT_EQ(cfg->udpPort, udpPort);
             EXPECT_EQ(cfg->discoveryBroadcastEnabled, false);
         }
         {
@@ -510,17 +523,18 @@ int main() {
                 Json j = parseJson(res->body);
                 EXPECT_EQ(jsonBool(j, "udpPortRejected"), true);
                 EXPECT_EQ(jsonStr(j, "udpPortReason"), std::string("outOfRange"));
-                EXPECT_EQ(jsonInt(j, "udpPort"), 4242L); // echoes the effective port
+                EXPECT_EQ(jsonInt(j, "udpPort"), udpPort); // echoes the effective port
             }
         }
         {
             TEST("POST /api/config: the screen settings apply, echo and show up in /api/status");
-            auto res = cli.Post("/api/config", R"({"allowScreen":true,"screenPort":4300})",
+            auto res = cli.Post("/api/config",
+                                Json({{"allowScreen", true}, {"screenPort", screenPort}}).dump(),
                                 "application/json");
             EXPECT(res && res->status == 200);
             if (res) {
                 Json j = parseJson(res->body);
-                EXPECT_EQ(jsonInt(j, "screenPort"), 4300L);
+                EXPECT_EQ(jsonInt(j, "screenPort"), screenPort);
                 EXPECT_EQ(jsonBool(j, "screenPortRejected", true), false);
             }
             auto status = cli.Get("/api/status");
@@ -528,7 +542,7 @@ int main() {
             if (status) {
                 Json j = parseJson(status->body);
                 EXPECT_EQ(jsonBool(j, "allowScreen"), true);
-                EXPECT_EQ(jsonInt(j, "screenPort"), 4300L);
+                EXPECT_EQ(jsonInt(j, "screenPort"), screenPort);
                 EXPECT_EQ(jsonBool(j, "screenSupported", true), false);
             }
             auto caps = cli.Get("/api/server/capabilities");
@@ -546,7 +560,8 @@ int main() {
             }
 
             TEST("POST /api/config: a screenPort another listener uses is refused and named");
-            auto taken = cli.Post("/api/config", R"({"allowScreen":false,"screenPort":4242})",
+            auto taken = cli.Post("/api/config",
+                                  Json({{"allowScreen", false}, {"screenPort", udpPort}}).dump(),
                                   "application/json");
             EXPECT(taken && taken->status == 200);
             if (taken) {
@@ -554,7 +569,7 @@ int main() {
                 EXPECT_EQ(jsonBool(j, "screenPortRejected"), true);
                 EXPECT_EQ(jsonStr(j, "screenPortReason"), std::string("ownPort"));
                 EXPECT(!j.contains("udpPortReason"));
-                EXPECT_EQ(jsonInt(j, "screenPort"), 4300L);
+                EXPECT_EQ(jsonInt(j, "screenPort"), screenPort);
             }
             EXPECT(!g_configStore->current()->allowScreen);
         }
@@ -573,7 +588,7 @@ int main() {
                 Json j = parseJson(held->body);
                 EXPECT_EQ(jsonBool(j, (field + "Rejected").c_str()), true);
                 EXPECT_EQ(jsonStr(j, (field + "Reason").c_str()), std::string("otherProgram"));
-                EXPECT_EQ(jsonInt(j, field.c_str()), field == "udpPort" ? 4242L : 4300L);
+                EXPECT_EQ(jsonInt(j, field.c_str()), field == "udpPort" ? udpPort : screenPort);
             }
 
             TEST("POST /api/config: the port the input lane still listens on is Satellite's own");
@@ -582,15 +597,16 @@ int main() {
             EXPECT(own && !jsonBool(parseJson(own->body), "udpPortRejected", true));
             g_listeningPort = 0;
             closesocket(other);
-            auto back = cli.Post("/api/config", R"({"udpPort":4242})", "application/json");
-            EXPECT(back && jsonInt(parseJson(back->body), "udpPort") == 4242L);
+            auto back =
+                cli.Post("/api/config", Json({{"udpPort", udpPort}}).dump(), "application/json");
+            EXPECT(back && jsonInt(parseJson(back->body), "udpPort") == udpPort);
         }
         {
             TEST("POST /api/config: absent keys leave stored values untouched");
             auto res = cli.Post("/api/config", R"({"networkInterface":"lo0"})", "application/json");
             EXPECT(res && res->status == 200);
             const std::shared_ptr<const Config> cfg = g_configStore->current();
-            EXPECT_EQ(cfg->udpPort, 4242);
+            EXPECT_EQ(cfg->udpPort, udpPort);
             EXPECT_EQ(cfg->discoveryBroadcastEnabled, false);
             EXPECT_EQ(cfg->networkInterface, std::string("lo0"));
         }
@@ -614,7 +630,8 @@ int main() {
             TEST("POST /api/config: controllerAudio goes back on, and absent leaves it alone");
             auto on = cli.Post("/api/config", R"({"controllerAudio":true})", "application/json");
             EXPECT(on && on->status == 200);
-            auto other = cli.Post("/api/config", R"({"udpPort":4242})", "application/json");
+            auto other =
+                cli.Post("/api/config", Json({{"udpPort", udpPort}}).dump(), "application/json");
             EXPECT(other && other->status == 200);
             const std::shared_ptr<const Config> cfg = g_configStore->current();
             EXPECT_EQ(cfg->controllerAudio, true);
@@ -682,7 +699,8 @@ int main() {
             }
 
             TEST("POST /api/config: an absent direction key leaves that direction alone");
-            auto other = cli.Post("/api/config", R"({"udpPort":4242})", "application/json");
+            auto other =
+                cli.Post("/api/config", Json({{"udpPort", udpPort}}).dump(), "application/json");
             EXPECT(other && other->status == 200);
             {
                 const std::shared_ptr<const Config> cfg = g_configStore->current();

@@ -244,30 +244,37 @@ thin wrapper around it. Each pure unit gets its own portable suite under
 `tests/` using the in-repo `TEST`/`EXPECT` macros (no external framework).
 Domain logic is tested against mock ports (e.g. `MockViGem : IGamepadPort`,
 `MockUpdater : IUpdaterPort`), so the core is exercised with zero platform code.
-Socket/`httplib` loops and OpenSSL cert generation are intentionally not
-unit-tested; their pure cores (above) are the tested seams.
+The `httplib` servers' own loops are not unit-tested; their pure cores (above)
+are the tested seams, and the routes run on a loopback server.
 
 ### Suites by area
 
-Each name is a `tests/test_<name>.cpp` registered in `CMakeLists.txt`;
-`ctest -N` with the host's preset lists the ones it builds (Windows-only and
-Linux-only suites build only there).
+Each name is a `tests/test_<name>.cpp` (or `.mm`) registered in `CMakeLists.txt`;
+`ctest -N` with the host's preset lists the ones it builds (a suite of one system
+builds only there). The list is whole: `scripts/check_architecture_laws.py` (A11)
+fails for a suite that is not in it.
 
 | Area | Suites |
 |---|---|
-| Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `hot_table`, `lock_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats` |
-| Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard` |
-| The PC's screen | `media_wire`, `media_crypto`, `frame_parity`, `send_controller`, `frame_pace`, `stream_life`, `screen_director`, `picture_link`, `screen_lanes`, `screen_sender`, `screen_hot_threads`, `screen_service`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words`, `web_screen_ui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_apps_decision`, `udp_send_batch`, `win_udp_socket`, `win_screen_ports`, `linux_picture_policy`, `linux_apps_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
-| Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `network_info`, `ipv4_util`, `single_instance` |
-| Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
-| Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_ui_perf`, `httplib_idle` |
-| Configuration and logging | `config_json`, `config_store`, `config_patch`, `config_effects`, `json`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
+| Sessions and the hot path | `session_service`, `session_hot_path`, `session_topology`, `session_collaborators`, `hot_table`, `lock_laws`, `allocation_laws`, `tracked_mutex`, `gamepad_mux`, `receiver`, `udp_receive`, `idle_wakeups`, `input_report`, `pointer_frame`, `unknown_token_log`, `wire_stats`, `bits` |
+| Wire and crypto | `session_crypto`, `pairing`, `pin_rotation`, `sha256_util`, `byte_order`, `byte_boundaries`, `hex`, `codecs`, `sony_buttons`, `descriptor_json`, `origin_guard`, `protocol7_golden_vectors` |
+| The PC's screen | `screen_domain`, `screen_subdomains`, `screen_service`, `screen_collaborators`, `screen_self_check_runner`, `picture_pipeline_supervisor`, `audio_pipeline_supervisor`, `screen_pure_helpers`, `media_reasons`, `routes_screen`, `screen_sign`, `screen_words` |
+| Picture and sound on their way | `media_wire`, `media_crypto`, `frame_parity`, `proven_address`, `path_wait`, `send_controller`, `frame_pace`, `stream_life`, `stream_headers`, `picture_link`, `screen_lanes`, `screen_sender`, `screen_hot_threads`, `multistream_fanout`, `udp_send_batch`, `udp_media_socket`, `sound_route` |
+| Capture and encoding | `bitstream_vui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_d3d11_warp`, `win_capture_encode_unit`, `win_screen_ports`, `linux_picture_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
+| Monitors | `display_strategy_policy`, `display_topology_journal`, `display_rect_mailbox`, `vdisplay_mode_policy`, `vdisplay_recovery`, `vdisplay_wire`, `satdisplay_protocol`, `satdisplay_ring`, `linux_vdisplay_policy`, `linux_vdisplay`, `mac_vdisplay_policy`, `mac_vdisplay` |
+| Apps and games | `app_table`, `library_index`, `steam_vdf`, `screen_app_close_reliability`, `win_apps_decision`, `linux_apps_policy`, `protocol7_steamos` |
+| GameStream | `gamestream_pairing`, `gamestream_http`, `gamestream_rtsp`, `gamestream_media`, `gamestream_control`, `gamestream_adapter` |
+| Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `cast_session_supervisor`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `sctp_codec`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
+| Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `tls`, `network_info`, `ipv4_util`, `net_compat`, `single_instance` |
+| Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_tokens_contract`, `httplib_idle` |
+| Configuration and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
 | Updater | `update_service`, `github_release`, `semver`, `linux_upgrade_commands`, `package_format` |
-| Audio | `audio_resampler`, `audio_jitter`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
-| Backends | `backend_registry`, `backend_probe_cache`, `vigem_adapter`, `hidmaestro_adapter`, `hidmaestro_helper_client`, `hidmaestro_report`, `hidmaestro_version`, `hidmaestro_wire`, `hidmaestro_audio_wire`, `hidmaestro_device_watch`, `driver_inf`, `windows_devnode_probe`, `macos_ds4_report`, `mac_hid_lockfree`, `mac_hid_smoke`, `uinput_smoke` |
-| Platforms | `windows_platform`, `linux_platform`, `macos_platform`, `tray_indicator` |
-| Tools | `pause_detector` (the XInput monitor's bookkeeping) |
+| Controller audio | `audio_resampler`, `audio_jitter`, `audio_mix_matrix`, `pcm_convert`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
+| Backends | `backend_registry`, `backend_probe_cache`, `vigem_adapter`, `hidmaestro_adapter`, `hidmaestro_helper_client`, `hidmaestro_report`, `hidmaestro_version`, `hidmaestro_wire`, `hidmaestro_audio_wire`, `hidmaestro_device_watch`, `driver_inf`, `driver_install`, `windows_devnode_probe`, `macos_ds4_report`, `mac_hid_lockfree`, `mac_hid_smoke`, `uinput_smoke` |
+| Platforms | `windows_platform`, `win_registry`, `run_entry`, `linux_platform`, `macos_platform`, `tray_indicator`, `tray_status` |
+| Tools | `pause_detector` |
+| The tests themselves | `hermetic`, `hermetic_refusals`, `watch`, `stuck_on_purpose` |
 
 The PowerShell suites `tests/test_fetch_redist.ps1` and
 `tests/test_measurements_report.ps1`, and the helper's xunit suite under
@@ -1102,12 +1109,11 @@ last attempt without backoff and joins.
 
 Where the file lives: `%APPDATA%\satellite\config.json` on Windows,
 `$XDG_CONFIG_HOME/satellite/config.json` (else `~/.config/satellite/`) on
-Linux and `~/Library/Application Support/satellite/config.json` on macOS, with
-the pairing keyfile (mode `0600`) beside it on Linux and macOS
-(`src/platform/posix/crypto_posix.cpp`). "Start with login" is the HKCU Run
-key on Windows, an XDG autostart entry (`$XDG_CONFIG_HOME/autostart/satellite.desktop`)
-on Linux and a LaunchAgent (`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`)
-on macOS.
+Linux and `~/Library/Application Support/satellite/config.json` on macOS. It
+holds the pairing keys, so it is the owner's alone (mode `0600`) on Linux and
+macOS. "Start with login" is the HKCU Run key on Windows, an XDG autostart
+entry (`$XDG_CONFIG_HOME/autostart/satellite.desktop`) on Linux and a
+LaunchAgent (`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`) on macOS.
 ### Backend locking
 
 The service gives every adapter behind the port four guarantees, and the
@@ -1416,8 +1422,13 @@ connects to an in-process helper on a real pipe from its background thread, as
 it does at startup, and adopts that connection at its first plug, behind
 `GamepadMux`; the helper speaks protocol 2, and one dish's watch block goes
 quiet, so the adapter gives that pad up and the maintenance tick unplugs it
-through the helper. The config lives in a temporary directory named by
-`SATELLITE_CONFIG_DIR`. On Windows a last run puts the real tray unit
+through the helper. The pointer's moves end at a stand-in for `SendInput`,
+`WasapiSoundPort` captures from stand-in sound devices, whose virtual speakers
+it makes the default meanwhile, and the display hub from a stand-in screen,
+whose pictures are scaled and encoded for real (`tests/hermetic.h`,
+`tests/fake_sound_devices.h`, `tests/fake_win_capture.h`). The config lives in a
+profile of the test's own.
+On Windows a last run puts the real tray unit
 on a thread with the Gui role, over a stand-in for the shell call that counts
 its callers by role, while a Background thread asks for tooltip refreshes and an
 Update thread raises balloons. A
@@ -2096,11 +2107,11 @@ touchpad, and motion with no per-game integration.
 
 ### Files
 
-The macOS build keeps its configuration and its pairing keyfile in
-`~/Library/Application Support/satellite/` (no Keychain yet: the keyfile is
-mode `0600`, `src/platform/posix/crypto_posix.cpp`), and "Start with login" is
-the LaunchAgent `~/Library/LaunchAgents/com.tinkernorth.satellite.plist`
-(`src/platform/macos/config.cpp`).
+The macOS build keeps its configuration, the pairing keys in it, in
+`~/Library/Application Support/satellite/config.json` (mode `0600`, no Keychain
+yet), and "Start with login" is the LaunchAgent
+`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`
+(`src/platform/macos/config.mm`).
 
 ### Entitlement story and fallback
 

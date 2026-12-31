@@ -149,9 +149,6 @@ class ScreenService final : public IScreenSessionsPort,
     bool setCastOverlay(cast::StreamOverlayMode overlay) override;
     bool startCastAdmin(const std::string& targetId, bool sound,
                         cast::StreamOverlayMode overlay = cast::StreamOverlayMode::Off) override;
-    bool sendCastNotice(const std::string& kind, const std::string& text,
-                        uint32_t durationMs = 4000U,
-                        std::optional<uint32_t> viewerCount = std::nullopt) override;
     CastSearch castTargets(uint32_t askerIpv4) override;
 
     ScreenOverview overview() override;
@@ -197,8 +194,6 @@ class ScreenService final : public IScreenSessionsPort,
     DomainError setPanicMuteGuests(DeviceRole role, bool muted) override;
     DomainMultiStreamView streamsRoster(const std::string& callerDeviceId,
                                         DeviceRole role) override;
-    StreamRegistrySnapshot registrySnapshot(const std::string& callerDeviceId, DeviceRole role);
-    StreamRegistrySnapshot adminRegistrySnapshot() override;
     void setSessionModeFromClient(SessionModeKind mode);
 
     void onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) override;
@@ -433,8 +428,15 @@ class ScreenService final : public IScreenSessionsPort,
     void convergeLanes();
     void collectClosed();
     void watch();
-    void answerConsent();
-    void answerCheck();
+    // What somebody waits for. A round answers what was asked before it looked at anything else, so
+    // that all that was asked for earlier has begun by then.
+    struct Questions {
+        std::shared_ptr<std::promise<void>> consent;
+        std::shared_ptr<std::promise<ScreenCheck>> check;
+    };
+    Questions askedSoFar();
+    void answerConsent(const std::shared_ptr<std::promise<void>>& asked);
+    void answerCheck(const std::shared_ptr<std::promise<ScreenCheck>>& asked);
     void failPicture(PictureReason reason, const std::string& detail);
     void pictureWorks();
     void failSound(SoundReason reason, int64_t code, const std::string& detail);
@@ -523,9 +525,8 @@ class ScreenService final : public IScreenSessionsPort,
     SoundStrategyDecision soundDecision_{};
 
     DeviceRef nextDevice_ = 1U;
-    std::shared_ptr<std::promise<ScreenCheck>> check_;
+    Questions asked_;
     std::shared_future<ScreenCheck> checkAnswer_;
-    std::shared_ptr<std::promise<void>> consent_;
     std::shared_future<void> consentAnswer_;
     std::function<void()> changeCallback_;
 

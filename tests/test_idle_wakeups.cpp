@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "cast_loopback.h"
+#include "hermetic.h"
 #include "test_util.h"
 
 using namespace std::chrono_literals;
@@ -227,12 +228,16 @@ void testMaintenanceIdleSleepAndImmediateWake() {
 void testDiscoveryIdleAndToggleWake() {
     TEST("legacy discovery blocks at 0 Hz when disabled, wakes on toggle, and stops promptly");
     clearLogs();
+    uint16_t dishPort = 0;
+    const SOCKET dish = bindLoopbackUdp(dishPort);
+    netSetRecvTimeoutMs(dish, 5000);
     Config initial;
     initial.discoveryBroadcastEnabled = false;
+    initial.discPort = dishPort;
     g_configStore = std::make_unique<ConfigStore>(initial, nullptr);
 
     g_appRunning.store(true, std::memory_order_seq_cst);
-    std::thread disc([] { discoveryThread(); });
+    std::thread disc(discoveryThread, htonl(INADDR_LOOPBACK));
 
     std::this_thread::sleep_for(200ms);
     EXPECT(!logsContain("Legacy UDP broadcast beacon enabled"));
@@ -243,6 +248,10 @@ void testDiscoveryIdleAndToggleWake() {
     });
     wakeDiscovery();
     EXPECT(waitFor([] { return logsContain("Legacy UDP broadcast beacon enabled"); }, 1000ms));
+    std::string beacon(512, '\0');
+    const auto heard = recv(dish, beacon.data(), static_cast<int>(beacon.size()), 0);
+    EXPECT(heard > 0 && beacon.find(R"("service":"satellite")") != std::string::npos);
+    closesocket(dish);
 
     g_configStore->update([](Config& c) {
         c.discoveryBroadcastEnabled = false;
@@ -344,10 +353,11 @@ void testControllerPortAlone() {
     g_appRunning.store(true, std::memory_order_seq_cst);
     std::thread receiver([&] { receiverThread(svc, client); });
     EXPECT(waitFor([] { return g_listening.load(); }, 30s));
-    const auto takes = [ours](uint32_t address, bool reuse) {
+#ifdef _WIN32
+    EXPECT(satellite::test::askedAlone(ours)); // or a socket that asks for reuse takes it
+#endif
+    const auto takes = [ours](uint32_t address) {
         const SOCKET other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        const int on = reuse ? 1 : 0;
-        setsockopt(other, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
         sockaddr_in to{};
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = htonl(address);
@@ -356,13 +366,8 @@ void testControllerPortAlone() {
         closesocket(other);
         return bound;
     };
-    EXPECT_TELLING(!takes(INADDR_LOOPBACK, false), "port " << ours);
-    EXPECT_TELLING(!takes(INADDR_ANY, false), "port " << ours);
-#ifdef _WIN32
-    // Where a socket that asks for reuse needs nobody's leave.
-    EXPECT_TELLING(!takes(INADDR_LOOPBACK, true), "port " << ours);
-    EXPECT_TELLING(!takes(INADDR_ANY, true), "port " << ours);
-#endif
+    EXPECT_TELLING(!takes(INADDR_LOOPBACK), "port " << ours);
+    EXPECT_TELLING(!takes(INADDR_ANY), "port " << ours);
 
     const auto stop = [&receiver] {
         g_appRunning.store(false, std::memory_order_seq_cst);

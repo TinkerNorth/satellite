@@ -4,6 +4,7 @@
 #include "config_posix.h"
 #include "core/xdg_base_dir.h"
 #include "desktop_exec.h"
+#include "net/write_all.h"
 
 #include <fcntl.h>
 #include <spawn.h>
@@ -12,7 +13,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <filesystem>
@@ -60,10 +60,6 @@ static std::string systemdUserDir() {
 }
 
 static bool runSystemctlUser(const std::vector<const char*>& args) {
-#ifdef SATELLITE_BUILD_TESTS
-    (void)args;
-    return false;
-#else
     if (::access("/usr/bin/systemctl", X_OK) != 0 && ::access("/bin/systemctl", X_OK) != 0) {
         return false;
     }
@@ -79,7 +75,6 @@ static bool runSystemctlUser(const std::vector<const char*>& args) {
     if (::posix_spawn(&pid, bin, nullptr, nullptr, argv.data(), environ) != 0) return false;
     int status = 0;
     return ::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#endif
 }
 
 static bool validateUserConfigDir(const std::string& rawDir, std::filesystem::path& outNorm) {
@@ -107,21 +102,8 @@ static bool writeFixedFileInDir(const std::string& rawDir, const char* fileName,
         ::openat(dirFd, fileName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     ::close(dirFd);
     if (fd < 0) return false;
-    size_t written = 0U;
-    while (written < content.size()) {
-        const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
-        }
-        if (n == 0) {
-            ::close(fd);
-            return false;
-        }
-        written += static_cast<size_t>(n);
-    }
-    return ::close(fd) == 0;
+    const bool written = satellite::writeAll(fd, content);
+    return ::close(fd) == 0 && written;
 }
 
 static void unlinkFixedFileInDir(const std::string& rawDir, const char* fileName) {

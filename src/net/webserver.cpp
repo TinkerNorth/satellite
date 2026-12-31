@@ -36,7 +36,7 @@ void stopHttpServers(HttpServers& servers) {
 }
 
 // Admin server: web UI + admin API. Plain HTTP, 127.0.0.1, no auth.
-void adminHttpThread(httplib::Server& server, RouteServices services,
+void adminHttpThread(httplib::Server& server, const RouteServices& services,
                      const httplib::Server* clientApi) {
     ScopedThreadRole role(ThreadRole::HttpAdmin);
     registerAdminRoutes(server, services, clientApi);
@@ -47,7 +47,7 @@ void adminHttpThread(httplib::Server& server, RouteServices services,
 }
 
 // Client API server: pairing + sessions + catalog. HTTPS (self-signed), 0.0.0.0.
-void clientApiThread(httplib::SSLServer& server, RouteServices services) {
+void clientApiThread(httplib::SSLServer& server, const RouteServices& services) {
     ScopedThreadRole role(ThreadRole::HttpClient);
     registerClientRoutes(server, services);
     logMsg(LogLevel::INFO, "client",

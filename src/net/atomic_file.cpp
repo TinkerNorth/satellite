@@ -7,7 +7,8 @@
 #endif
 #include <windows.h>
 #else
-#include <cerrno>
+#include "net/write_all.h"
+
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -94,18 +95,7 @@ bool atomicWriteFilePath(const std::filesystem::path& path, std::string_view byt
         return false;
     }
 
-    bool ok = true;
-    size_t off = 0;
-    while (off < bytes.size()) {
-        const ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
-        }
-        off += static_cast<size_t>(n);
-    }
-    if (ok) ok = ::fsync(fd) == 0;
+    bool ok = writeAll(fd, bytes) && ::fsync(fd) == 0;
     if (::close(fd) != 0) ok = false;
     if (!ok || ::renameat(dirFd, tmpName.c_str(), dirFd, baseName.c_str()) != 0) {
         (void)::unlinkat(dirFd, tmpName.c_str(), 0);

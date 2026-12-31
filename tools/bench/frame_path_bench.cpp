@@ -2131,43 +2131,6 @@ bool writeJson(const std::string& path, const Options& options, int rxCpu,
     return static_cast<bool>(out);
 }
 
-class ConfigSandbox {
-  public:
-    ConfigSandbox() {
-        if (GetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr, 0) > 1) {
-            ready_ = true;
-            return;
-        }
-        wchar_t temp[MAX_PATH];
-        const DWORD length = GetTempPathW(MAX_PATH, temp);
-        if (length == 0 || length >= MAX_PATH) return;
-        dir_ = std::filesystem::path(std::wstring(temp, length)) /
-               ("satellite-bench-" + std::to_string(GetCurrentProcessId()));
-        std::error_code ec;
-        std::filesystem::create_directories(dir_, ec);
-        if (ec) return;
-        owned_ = SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", dir_.wstring().c_str()) != 0;
-        ready_ = owned_;
-    }
-
-    ~ConfigSandbox() {
-        if (!owned_) return;
-        std::error_code ec;
-        std::filesystem::remove_all(dir_, ec);
-        SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr);
-    }
-
-    ConfigSandbox(const ConfigSandbox&) = delete;
-    ConfigSandbox& operator=(const ConfigSandbox&) = delete;
-
-    bool ready() const { return ready_; }
-
-  private:
-    std::filesystem::path dir_;
-    bool owned_ = false;
-    bool ready_ = false;
-};
-
 class BenchFileLog {
   public:
     BenchFileLog() {
@@ -2360,12 +2323,6 @@ int runBench(int argc, char** argv) {
     const NetGuard netGuard;
     if (!netGuard.ok) {
         satellite::io::stderrWritten(std::fprintf(stderr, "netInit failed\n"));
-        return 1;
-    }
-    const ConfigSandbox sandbox;
-    if (!sandbox.ready()) {
-        satellite::io::stderrWritten(std::fprintf(
-            stderr, "could not point SATELLITE_CONFIG_DIR at a temporary directory\n"));
         return 1;
     }
     const BenchFileLog fileLog;

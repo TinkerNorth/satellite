@@ -101,13 +101,12 @@ Invoke-Step 'selftest' $Helper @('selftest', '--log', (Join-Path $LogDir 'selfte
 if (-not $SkipComposite) {
     Invoke-Step 'selftest --composite' $Helper @('selftest', '--composite', '--log', (Join-Path $LogDir 'selftest-composite.helper.log')) (Join-Path $LogDir 'selftest-composite.log')
 }
+$env:SATELLITE_TEST_REAL_DEVICES = '1' # without it the probe makes none, and skips
 Invoke-Step 'devnode probe' $Probe @() (Join-Path $LogDir 'devnode-probe.log')
 
 Write-Host ''
 Write-Host '=== Results ===' -ForegroundColor Cyan
 $results | Format-Table Step, Exit, Passed, Failed, Log -AutoSize | Out-String -Width 200 | Write-Host
-$skipped = @($results | Where-Object { $_.Step -eq 'devnode probe' -and $_.Exit -eq 77 })
-if ($skipped) { Write-Warning 'The devnode probe skipped: it ran without elevation or without the Plug and Play manager.' }
 $broken = @($results | Where-Object { $_.Exit -ne 0 })
 if ($broken) {
     Write-Host "FAILED: $(($broken | Select-Object -ExpandProperty Step) -join ', '). Send the files under $LogDir." -ForegroundColor Red

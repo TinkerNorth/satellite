@@ -139,6 +139,18 @@ settled at protocol 1 to 5 are unchanged.
   the UDP port (9876 by default) on one of the PC's addresses kept it beside Satellite
   and could receive the controllers' packets. Satellite now treats the port as taken,
   shows that it is not listening, and binds it once it is free.
+- Windows: registry texts are read to where they end. An autostart entry with a stray byte
+  behind it showed **Start with Windows** as off, a game folder that names an
+  environment variable came back with leftovers of the text it was expanded from, and
+  leftovers behind the folder of Intel's driver hid its video encoder.
+- Windows before version 1903: Satellite did not find its own settings in a profile folder
+  whose name has letters that the PC's code page lacks, so the settings and the paired
+  devices were gone at every start. The same holds for its certificate, its id, GameStream's
+  pairings and the newest controller list.
+- Windows: in a folder whose path is longer than 260 letters, Satellite finds its helper,
+  and its pairing link and the entries of its jump list start it.
+- A server certificate that is damaged, or that has lost its key, is replaced at the next
+  start. Before, no device could connect until somebody deleted the files.
 
 ### Clarified
 

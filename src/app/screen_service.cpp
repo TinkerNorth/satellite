@@ -36,9 +36,7 @@ ScreenService::ScreenService(const ScreenPorts& ports, ScreenSettings settings,
                   wake_.get()},
                  crypto_, waits.silence, waits.udpPortFrees, log),
       poolWakePort_(orderWakeHub_),
-      encodePool_(std::in_place, ports_.encodePoolFactories, &orderWakeHub_),
-      audioSupervisor_(std::in_place), castSupervisor_(std::in_place),
-      pictureSupervisor_(std::in_place), selfCheckRunner_(std::in_place) {
+      encodePool_(std::in_place, ports_.encodePoolFactories, &orderWakeHub_) {
     if (castMediaBridge_) { castMediaBridge_->attachWake(wake_); }
 }
 
@@ -493,27 +491,6 @@ bool ScreenService::startCastAdmin(const std::string& targetId, bool sound,
     return ok;
 }
 
-bool ScreenService::sendCastNotice(const std::string& kind, const std::string& text,
-                                   uint32_t durationMs, std::optional<uint32_t> viewerCount) {
-    bool queued = false;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (const StreamEntry* castStream = domain_.findAnyCastStream()) {
-            Job job;
-            job.kind = Job::Kind::SendCastNotice;
-            job.cast = castStream->castRef;
-            job.noticeKind = kind;
-            job.noticeText = text;
-            job.noticeDurationMs = durationMs;
-            job.viewerCount = viewerCount;
-            jobs_.push_back(std::move(job));
-            queued = true;
-        }
-    }
-    if (queued) { wake_->notify(); }
-    return queued;
-}
-
 void ScreenService::stopShowing() {
     bool hasExt = false;
     change([this, &hasExt] {
@@ -667,9 +644,9 @@ ScreenOverview ScreenService::chooseScreen() {
     std::shared_future<void> answer;
     if (worker_.joinable()) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (!consent_) {
-            consent_ = std::make_shared<std::promise<void>>();
-            consentAnswer_ = consent_->get_future().share();
+        if (!asked_.consent) {
+            asked_.consent = std::make_shared<std::promise<void>>();
+            consentAnswer_ = asked_.consent->get_future().share();
         }
         answer = consentAnswer_;
     }
@@ -683,9 +660,9 @@ ScreenCheck ScreenService::check() {
     std::shared_future<ScreenCheck> answer;
     if (worker_.joinable()) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (!check_) {
-            check_ = std::make_shared<std::promise<ScreenCheck>>();
-            checkAnswer_ = check_->get_future().share();
+        if (!asked_.check) {
+            asked_.check = std::make_shared<std::promise<ScreenCheck>>();
+            checkAnswer_ = asked_.check->get_future().share();
         }
         answer = checkAnswer_;
     }
@@ -984,16 +961,6 @@ DomainMultiStreamView ScreenService::streamsRoster(const std::string& callerDevi
     return out;
 }
 
-StreamRegistrySnapshot ScreenService::registrySnapshot(const std::string& callerDeviceId,
-                                                       DeviceRole role) {
-    return streamsRoster(callerDeviceId, role).snapshot;
-}
-
-StreamRegistrySnapshot ScreenService::adminRegistrySnapshot() {
-    const std::lock_guard<TrackedMutex> lock(mutex_);
-    return projectAdminOverview(domain_).snapshot;
-}
-
 void ScreenService::setSessionModeFromClient(SessionModeKind mode) {
     uint8_t code = 1U;
     if (mode == SessionModeKind::Game) {
@@ -1028,6 +995,7 @@ void ScreenService::endCast(const CastEnding& ending) {
 void ScreenService::run() {
     while (true) {
         const bool stopping = stopping_.load(std::memory_order_seq_cst);
+        const Questions asked = askedSoFar();
         const bool needSupport = supportChanged_.exchange(false, std::memory_order_seq_cst);
         const bool needConfig = configChanged_.exchange(false, std::memory_order_seq_cst);
         if (needSupport || needConfig) { refreshSupport(); }
@@ -1081,8 +1049,8 @@ void ScreenService::run() {
         laneCoord_.tellDestinations(mutex_,
                                     [this](const std::function<void()>& fn) { onPort(fn); });
         convergeLanes();
-        answerConsent();
-        answerCheck();
+        answerConsent(asked.consent);
+        answerCheck(asked.check);
         if (stopping && !laneCoord_.lanes().running()) {
             pictureSupervisor_.get().detachMultiPictures(*this);
             encodePool_.get().shutdownAll();

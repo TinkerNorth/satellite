@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "../src/core/log_rotation.h"
+#include "../src/net/local_iface.h"
 #include "../src/platform/linux/config.h"
 #include "../src/platform/linux/desktop_exec.h"
 #include "../src/platform/linux/gamepad_adapter.h"
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -26,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "hermetic.h"
 #include "private_files_cases.h"
 #include "test_util.h"
 
@@ -42,7 +45,8 @@ int runBash(const std::string& script) {
     std::string path = script;
     char* argv[] = {bash.data(), path.data(), nullptr};
     pid_t pid = 0;
-    if (posix_spawn(&pid, argv[0], nullptr, nullptr, argv, environ) != 0) return -1;
+    auto* const start = satellite::test::systems(&::posix_spawn, "posix_spawn");
+    if (start(&pid, argv[0], nullptr, nullptr, argv, environ) != 0) return -1;
     int status = 0;
     pid_t waited = 0;
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
@@ -175,57 +179,6 @@ static void testConfigDirOverride() {
     EXPECT(configPath().find(tmp.path + "/satellite/") == 0);
 }
 
-static void testAtomicWriteFile() {
-    TempXdg tmp;
-    std::string path = tmp.path + "/atomic_test.json";
-    std::string tmpPath = path + ".tmp";
-
-    TEST("atomicWriteFile: writes the exact bytes");
-    EXPECT(atomicWriteFile(path, "hello world"));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(slurp(path), std::string("hello world"));
-
-    TEST("atomicWriteFile: leaves no .tmp behind");
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: replaces existing content");
-    EXPECT(atomicWriteFile(path, "second payload, a different length"));
-    EXPECT_EQ(slurp(path), std::string("second payload, a different length"));
-    EXPECT(!fileExists(tmpPath));
-
-    TEST("atomicWriteFile: preserves embedded NULs and newlines");
-    std::string payload("a\0b\nc", 5);
-    EXPECT(atomicWriteFile(path, payload));
-    EXPECT_EQ(slurp(path), payload);
-
-    TEST("atomicWriteFile: handles empty content");
-    EXPECT(atomicWriteFile(path, ""));
-    EXPECT(fileExists(path));
-    EXPECT_EQ(slurp(path), std::string(""));
-
-    TEST("atomicWriteFile: the file is owner-only, even replacing a wider one");
-    EXPECT(chmod(path.c_str(), 0644) == 0);
-    EXPECT(atomicWriteFile(path, "owner only"));
-    EXPECT_EQ(modeOf(path), 0600U);
-
-    TEST("atomicWriteFile: a leftover .tmp with wider bits does not widen the file");
-    {
-        std::ofstream leftover(tmpPath);
-        leftover << "stale";
-    }
-    EXPECT(chmod(tmpPath.c_str(), 0666) == 0);
-    EXPECT(atomicWriteFile(path, "still owner only"));
-    EXPECT_EQ(modeOf(path), 0600U);
-
-    TEST("H3: atomicWriteFile refuses a symlink .tmp (O_NOFOLLOW)");
-    const std::string victim = tmp.path + "/victim.txt";
-    EXPECT(atomicWriteFile(victim, "untouched"));
-    EXPECT(symlink(victim.c_str(), tmpPath.c_str()) == 0);
-    EXPECT(!atomicWriteFile(path, "overwrite-via-link"));
-    EXPECT_EQ(slurp(victim), std::string("untouched"));
-    EXPECT(unlink(tmpPath.c_str()) == 0);
-}
-
 static void testConfigRoundTrip() {
     TempXdg tmp;
 
@@ -325,8 +278,25 @@ static void testLoadConfigMissingFile() {
     EXPECT_EQ(c.discoveryBroadcastEnabled, true);
 }
 
+// What systemctl is to be told, a line each. Nothing on a PC that has none.
+static std::string toSystemctl(std::initializer_list<const char*> orders) {
+    const std::string program =
+        access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
+    std::string lines;
+    if (access(program.c_str(), X_OK) != 0) return lines;
+    for (const char* const order : orders) lines += program + " --user " + order + "\n";
+    return lines;
+}
+
+static std::string linesOf(const satellite::test::StartedPrograms& started) {
+    std::string lines;
+    for (const std::string& line : started.lines) lines += line + "\n";
+    return lines;
+}
+
 static void testAutoStartEnable() {
     TempXdg tmp;
+    const satellite::test::StartedPrograms started;
     std::string desktop = tmp.path + "/autostart/satellite.desktop";
 
     TEST("getAutoStart: false on a clean profile");
@@ -354,10 +324,17 @@ static void testAutoStartEnable() {
 
     TEST("setAutoStart(true): opts into GNOME autostart");
     EXPECT(body.find("X-GNOME-Autostart-enabled=true") != std::string::npos);
+
+    TEST("setAutoStart(true): a session without a desktop gets a unit, and systemd is told of it");
+    const std::string unit = slurp(tmp.path + "/systemd/user/satellite.service");
+    EXPECT(unit.find("\nExecStart=\"" + getExeDir() + "/satellite\"\n") != std::string::npos);
+    EXPECT(unit.find("\nWantedBy=default.target\n") != std::string::npos);
+    EXPECT_EQ(linesOf(started), toSystemctl({"daemon-reload", "enable satellite.service"}));
 }
 
 static void testAutoStartAppImageAndQuoting() {
     TempXdg tmp;
+    const satellite::test::StartedPrograms started;
     const std::string desktop = tmp.path + "/autostart/satellite.desktop";
     const char* prior = getenv("APPIMAGE");
     const std::optional<std::string> saved =
@@ -388,14 +365,19 @@ static void testAutoStartAppImageAndQuoting() {
 static void testAutoStartDisable() {
     TempXdg tmp;
     std::string desktop = tmp.path + "/autostart/satellite.desktop";
-
-    setAutoStart(true);
+    {
+        const satellite::test::StartedPrograms started;
+        setAutoStart(true);
+    }
     EXPECT(fileExists(desktop));
 
+    const satellite::test::StartedPrograms started;
     setAutoStart(false);
 
-    TEST("setAutoStart(false): removes the .desktop file");
+    TEST("setAutoStart(false): removes the .desktop file and the unit, and systemd is told");
     EXPECT(!fileExists(desktop));
+    EXPECT(!fileExists(tmp.path + "/systemd/user/satellite.service"));
+    EXPECT_EQ(linesOf(started), toSystemctl({"disable satellite.service", "daemon-reload"}));
 
     TEST("getAutoStart: false after disable");
     EXPECT_EQ(getAutoStart(), false);
@@ -403,6 +385,7 @@ static void testAutoStartDisable() {
 
 static void testAutoStartIdempotent() {
     TempXdg tmp;
+    const satellite::test::StartedPrograms started;
     TEST("setAutoStart(false): no-op when not previously enabled");
     setAutoStart(false);
     EXPECT_EQ(getAutoStart(), false);
@@ -411,6 +394,15 @@ static void testAutoStartIdempotent() {
     setAutoStart(true);
     setAutoStart(true);
     EXPECT_EQ(getAutoStart(), true);
+}
+
+static void testSleep() {
+    satellite::test::StartedPrograms started;
+    TEST("triggerSystemSleep: systemctl is told to suspend, and its answer is passed on");
+    EXPECT(triggerSystemSleep());
+    EXPECT_EQ(linesOf(started), std::string("systemctl suspend\n"));
+    started.instead = "false";
+    EXPECT(!triggerSystemSleep());
 }
 
 static void testGetExeDir() {
@@ -839,6 +831,7 @@ static void testSwapScriptInstallsAfterProcessExits() {
 
 static void testXdgRelativeValuesAreIgnored() {
     TempXdg tmp;
+    const satellite::test::StartedPrograms started;
     const std::string home = tmp.path + "/home";
     EXPECT(mkdir(home.c_str(), 0700) == 0);
     XdgEnv env(home);
@@ -867,6 +860,7 @@ static void testXdgRelativeValuesAreIgnored() {
 
 static void testXdgCreatedDirsAreOwnerOnly() {
     TempXdg tmp;
+    const satellite::test::StartedPrograms started;
     XdgEnv env(tmp.path);
     const std::string config = tmp.path + "/made/config";
     setenv("XDG_CONFIG_HOME", config.c_str(), 1);
@@ -926,7 +920,6 @@ int main() {
         testConfigEscapingRoundTrip();
         testConfigPath();
         testConfigDirOverride();
-        testAtomicWriteFile();
         testNarrowPrivateFiles();
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();
@@ -935,6 +928,7 @@ int main() {
         testAutoStartAppImageAndQuoting();
         testAutoStartDisable();
         testAutoStartIdempotent();
+        testSleep();
         testGetExeDir();
         testGetCurrentDate();
         testFileLoggerFlush();

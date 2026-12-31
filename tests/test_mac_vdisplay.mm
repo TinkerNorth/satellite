@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Real macOS D-95 virtual display, topology enumeration, 10-bit HDR10
-// VideoToolbox Main10 encoding, and CoreAudio CATapMutedWhenTapped tests.
+// The macOS virtual display port over stand-ins for CoreGraphics' classes, and on the real thing:
+// topology enumeration, 10-bit HDR10 VideoToolbox Main10 encoding, and CoreAudio
+// CATapMutedWhenTapped tests.
 #if !__has_feature(objc_arc)
 #error "compile the Objective-C++ sources with -fobjc-arc"
 #endif
@@ -13,6 +14,8 @@
 #include "platform/macos/screen/mac_picture_port.h"
 #include "platform/macos/screen/mac_sound_port.h"
 #include "platform/macos/screen/mac_vdisplay.h"
+#include "fake_mac_displays.h"
+#include "hermetic.h"
 #include "test_util.h"
 
 #include <atomic>
@@ -93,8 +96,22 @@ class SingleFrameSink final : public IPictureSink {
     std::optional<Frame> result_;
 };
 
-void testRuntimeVirtualDisplayProbeAndLifecycle() {
-    TEST("macOS runtime CGVirtualDisplay probe checks classes/selectors without private link deps");
+bool canAddMonitors() { return currentMacOsVersion().atLeast(15U, 0U); }
+
+VirtualDisplayStartSpec fullHd() {
+    VirtualDisplayStartSpec spec;
+    spec.strategy = DisplayStrategy::VirtualCapture;
+    spec.mode.width = 1920U;
+    spec.mode.height = 1080U;
+    spec.mode.streamFps = 60U;
+    spec.mode.virtualRefreshHz = 60U;
+    spec.clientIdentitySlot = 3U;
+    spec.clientSerial = vdisplayEdidSerial(3U);
+    return spec;
+}
+
+void testProbe() {
+    TEST("the probe reads what this macOS has for an added monitor, and adds none");
     const MacOsVersion ver = currentMacOsVersion();
     EXPECT(ver.major >= 11U);
 
@@ -109,41 +126,120 @@ void testRuntimeVirtualDisplayProbeAndLifecycle() {
 
     MacVirtualDisplayPort port;
     const VirtualDisplayDriverInfo info = port.probeDriver();
-    if (ver.atLeast(15U, 0U) && probe.allRequiredSelectorsPresent) {
-        EXPECT(info.id == VirtualDisplayDriverId::CgVirtualDisplay);
-        EXPECT(info.installed);
-        EXPECT(!info.inDriverEncode);
-        EXPECT(info.maxRefreshHz >= 60U);
+    EXPECT_EQ(info.installed, canAddMonitors() && probe.allRequiredSelectorsPresent);
+    if (!info.installed) return;
+    EXPECT(info.id == VirtualDisplayDriverId::CgVirtualDisplay);
+    EXPECT(!info.inDriverEncode);
+    EXPECT(info.maxRefreshHz >= 60U);
+}
 
-        VirtualDisplayStartSpec spec;
-        spec.strategy = DisplayStrategy::VirtualCapture;
-        spec.mode.width = 1920U;
-        spec.mode.height = 1080U;
-        spec.mode.streamFps = 60U;
-        spec.mode.virtualRefreshHz = 60U;
-        spec.mode.hdr10 = false;
-        spec.clientIdentitySlot = 3U;
-        spec.clientSerial = vdisplayEdidSerial(3U);
+void testOlderMacOs() {
+    TEST("an older macOS is asked for no monitor");
+    const satellite::test::FakeMacDisplays displays;
+    MacVirtualDisplayPort port;
+    std::string err;
+    EXPECT(!port.startVirtualDisplay(fullHd(), err).active);
+    EXPECT(displays.display == nil && !err.empty());
+}
 
-        std::string err;
-        const VirtualDisplayState started = port.startVirtualDisplay(spec, err);
-        std::cout << "  CGVirtualDisplay start: active=" << started.active
-                  << " id=" << started.displayId << " err='" << err << "'\n";
-        if (started.active) {
-            EXPECT(started.driverId == VirtualDisplayDriverId::CgVirtualDisplay);
-            EXPECT(started.displayId.starts_with("disp:"));
-            EXPECT_EQ(started.width, 1920U);
-            EXPECT_EQ(started.height, 1080U);
-            EXPECT(port.activeDisplayId() != 0U);
-            EXPECT(port.isOwnVirtualDisplay(port.activeDisplayId()));
-            EXPECT(port.currentState().active);
-        }
-        port.stopVirtualDisplay();
+void testMonitorIsAddedAndTakenAway() {
+    TEST("a monitor of the client's size is added, with the client's identity");
+    satellite::test::FakeMacDisplays displays;
+    MacVirtualDisplayPort port;
+    std::string err;
+    const VirtualDisplayState started = port.startVirtualDisplay(fullHd(), err);
+    EXPECT_TELLING(started.active, err);
+    EXPECT(started.driverId == VirtualDisplayDriverId::CgVirtualDisplay);
+    EXPECT_EQ(started.displayId, formatMacDisplayId(displays.displayId));
+    EXPECT_EQ(started.width, 1920U);
+    EXPECT_EQ(started.height, 1080U);
+    EXPECT_EQ(started.refreshHz, 60U);
+    EXPECT(port.isOwnVirtualDisplay(displays.displayId));
+    EXPECT(!port.isOwnVirtualDisplay(displays.displayId + 1U));
+    @autoreleasepool {
+        FakeDisplay* const display = displays.display;
+        EXPECT_EQ(display.descriptor.serialNum, vdisplayEdidSerial(3U));
+        EXPECT_EQ(display.descriptor.productID, uint32_t{vdisplayEdidProductId(3U)});
+        EXPECT(display.descriptor.redPrimary.x == 0.640); // BT.709
+        EXPECT_EQ(display.settings.modes.firstObject.width, 1920U);
+        EXPECT(display.settings.modes.firstObject.refreshRate == 60.0);
+
+        TEST("another size is taken in place, up to the largest the monitor was made for");
+        VirtualDisplayStartSpec spec = fullHd();
+        spec.mode.width = 1280U;
+        spec.mode.height = 720U;
+        EXPECT_TELLING(port.updateVirtualDisplayMode(spec, err), err);
+        EXPECT(displays.display == display);
+        EXPECT_EQ(display.settings.modes.firstObject.width, 1280U);
+        spec.mode.width = 7680U;
+        spec.mode.height = 4320U;
+        EXPECT(!port.updateVirtualDisplayMode(spec, err) && !err.empty());
+        EXPECT_EQ(port.currentState().width, 1280U);
+
+        TEST("it is gone for the port when the system takes it away");
+        display.descriptor.terminationHandler(nil, nil);
         EXPECT_EQ(port.activeDisplayId(), 0U);
         EXPECT(!port.currentState().active);
-    } else {
-        EXPECT(!info.installed);
+        EXPECT(!port.updateVirtualDisplayMode(fullHd(), err) && !err.empty());
     }
+
+    TEST("a stop lets go of it");
+    port.stopVirtualDisplay();
+    EXPECT(displays.display == nil);
+}
+
+void testHdrNeedsAnotherMonitor() {
+    TEST("the colours of a monitor are fixed: HDR needs another one, with BT.2020's");
+    satellite::test::FakeMacDisplays displays;
+    MacVirtualDisplayPort port;
+    std::string err;
+    EXPECT(port.startVirtualDisplay(fullHd(), err).active);
+    VirtualDisplayStartSpec hdr = fullHd();
+    hdr.mode.hdr10 = true;
+    EXPECT(!port.updateVirtualDisplayMode(hdr, err) && !err.empty());
+    EXPECT(port.startVirtualDisplay(hdr, err).hdr10);
+    @autoreleasepool {
+        EXPECT(displays.display.descriptor.redPrimary.x == 0.708);
+    }
+}
+
+void testWhatTheSystemRefuses() {
+    TEST("what the system refuses is said, and no monitor is left");
+    satellite::test::FakeMacDisplays displays;
+    MacVirtualDisplayPort port;
+    const auto expectRefusal = [&](const char* because) {
+        std::string err;
+        EXPECT(!port.startVirtualDisplay(fullHd(), err).active);
+        EXPECT_TELLING(err.find(because) != std::string::npos, err);
+        EXPECT_EQ(port.activeDisplayId(), 0U);
+        EXPECT(displays.display == nil);
+    };
+    displays.isMade = false;
+    expectRefusal("initWithDescriptor");
+    displays.isMade = true;
+    displays.takesSettings = false;
+    expectRefusal("applySettings");
+    displays.takesSettings = true;
+    displays.displayId = kCGNullDirectDisplay;
+    expectRefusal("CGDirectDisplayID");
+}
+
+void testRealMonitor() {
+    TEST("CI: this macOS adds a real monitor");
+    if (!satellite::test::mayMakeDevices()) {
+        std::cout << "  NOTE: only CI asks for a real monitor (SATELLITE_TEST_REAL_DEVICES)\n";
+        return;
+    }
+    MacVirtualDisplayPort port;
+    std::string err;
+    const VirtualDisplayState started = port.startVirtualDisplay(fullHd(), err);
+    std::cout << "  CGVirtualDisplay start: active=" << started.active
+              << " id=" << started.displayId << " err='" << err << "'\n";
+    EXPECT_TELLING(started.active, err);
+    EXPECT(started.displayId.starts_with("disp:"));
+    EXPECT(port.isOwnVirtualDisplay(port.activeDisplayId()));
+    port.stopVirtualDisplay();
+    EXPECT_EQ(port.activeDisplayId(), 0U);
 }
 
 void testDisplayTopologyEnumerationAndHonestBlanking() {
@@ -304,7 +400,15 @@ void testVideoToolboxHdr10Main10PatternEncode() {
 int main() {
     return satellite::test::runMain("test_mac_vdisplay", [] {
         @autoreleasepool {
-            testRuntimeVirtualDisplayProbeAndLifecycle();
+            testProbe();
+            if (canAddMonitors()) {
+                testMonitorIsAddedAndTakenAway();
+                if (isAppleSiliconMac()) testHdrNeedsAnotherMonitor();
+                testWhatTheSystemRefuses();
+            } else {
+                testOlderMacOs();
+            }
+            testRealMonitor();
             testDisplayTopologyEnumerationAndHonestBlanking();
             testMacSoundTapMuteBehaviorStrategy();
             testVideoToolboxHdr10Main10PatternEncode();

@@ -76,7 +76,7 @@ bool pipeTextToCommand(const char* argv0, const char* const* argv, const std::st
         pfd.fd = pipefd[1];
         pfd.events = POLLOUT;
         if (poll(&pfd, 1U, std::max(remMs, 1)) <= 0) break;
-        const ssize_t n = write(pipefd[1], utf8.data() + written, utf8.size() - written);
+        const ssize_t n = ::write(pipefd[1], utf8.data() + written, utf8.size() - written);
         if (n <= 0) break;
         written += static_cast<size_t>(n);
     }

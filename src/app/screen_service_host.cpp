@@ -591,12 +591,12 @@ void ScreenService::watch() {
     }
 }
 
-void ScreenService::answerConsent() {
-    std::shared_ptr<std::promise<void>> asked;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        asked = consent_;
-    }
+ScreenService::Questions ScreenService::askedSoFar() {
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    return asked_;
+}
+
+void ScreenService::answerConsent(const std::shared_ptr<std::promise<void>>& asked) {
     if (!asked) { return; }
     blockingRegion("screen.consent");
     waitingForConsent_.store(true, std::memory_order_seq_cst);
@@ -606,22 +606,17 @@ void ScreenService::answerConsent() {
     refreshSupport();
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        consent_.reset();
+        asked_.consent.reset();
     }
     asked->set_value();
 }
 
-void ScreenService::answerCheck() {
-    std::shared_ptr<std::promise<ScreenCheck>> asked;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        asked = check_;
-    }
+void ScreenService::answerCheck(const std::shared_ptr<std::promise<ScreenCheck>>& asked) {
     if (!asked) { return; }
     const ScreenCheck answer = selfCheckRunner_.get().runCheck(*this);
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        check_.reset();
+        asked_.check.reset();
     }
     asked->set_value(answer);
 }

@@ -2,22 +2,39 @@
 #include "core/config_io.h"
 
 #include "core/config_json.h"
+#include "core/file_util.h"
 #include "core/tracked_mutex.h"
 
-#include <fstream>
-#include <iterator>
 #include <string>
+#include <system_error>
+
+namespace {
+
+// By its folder and its name, as everything that lies there.
+std::filesystem::path configFile() { return configFolder() / "config.json"; }
+
+} // namespace
 
 Config loadConfig() {
     Config cfg;
-    std::ifstream f(configPath());
-    if (!f.is_open()) return cfg;
-    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    satellite::parseConfigInto(content, cfg);
+    std::string content;
+    if (satellite::readFileBytes(configFile(), content)) {
+        satellite::parseConfigInto(content, cfg);
+    }
     return cfg;
 }
 
 bool saveConfig(const Config& cfg) {
     blockingRegion("config.save");
-    return atomicWriteFile(configPath(), satellite::serializeConfig(cfg));
+    return atomicWriteFile(satellite::utf8FromPath(configFile()), satellite::serializeConfig(cfg));
+}
+
+bool configExists() {
+    std::error_code ec;
+    return std::filesystem::exists(configFile(), ec);
+}
+
+std::filesystem::path configFolder() {
+    const std::filesystem::path folder = satellite::pathFromUtf8(configPath()).parent_path();
+    return folder.empty() ? std::filesystem::path(".") : folder;
 }

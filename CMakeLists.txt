@@ -124,6 +124,19 @@ else()
     message(STATUS "satellite: Sentry SDK not available; crash reporting stubbed out")
 endif()
 
+# The presets' warnings-as-errors holds for the linker too. CMake knows the linker's flag from 4.0 on
+# and the compiler's from 3.24 on; the Linux that the packages are built on has older ones.
+# Behind the SDK above, which keeps its own policy.
+set(CMAKE_LINK_WARNING_AS_ERROR "${CMAKE_COMPILE_WARNING_AS_ERROR}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_COMPILE_WARNING_AS_ERROR)
+    if(CMAKE_VERSION VERSION_LESS 4.0)
+        add_link_options(LINKER:--fatal-warnings)
+    endif()
+    if(CMAKE_VERSION VERSION_LESS 3.24)
+        add_compile_options(-Werror)
+    endif()
+endif()
+
 # Vendored single-header libraries (nlohmann/json, cpp-httplib) under lib/.
 # SYSTEM keeps their internal warnings out of -Wall/-Wextra//W4, and every
 # target (including pure-core tests) can include them.
@@ -433,7 +446,6 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/globals.cpp
     src/platform/windows/config.cpp
     src/core/config_io.cpp
-    src/platform/windows/crypto.cpp
     src/platform/windows/tray.cpp
     src/platform/windows/tray_icon.cpp
     src/platform/windows/toast.cpp
@@ -446,6 +458,7 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/gamepad_backend.cpp
     src/platform/windows/updater_adapter.cpp
     src/platform/windows/app_lifecycle.cpp
+    src/platform/windows/run_entry.cpp
     src/platform/windows/single_instance.cpp
     src/platform/windows/file_log.cpp
     src/platform/windows/shell_integration.cpp
@@ -468,7 +481,6 @@ set(SATELLITE_MAC_SOURCES
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
     src/core/config_io.cpp
-    src/platform/posix/crypto_posix.cpp
     src/platform/macos/tray.mm
     src/platform/macos/gamepad_backend.cpp
     src/platform/macos/mac_hid_gamepad_adapter.cpp
@@ -523,7 +535,6 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
     src/core/config_io.cpp
-    src/platform/posix/crypto_posix.cpp
     src/platform/linux/gamepad_backend.cpp
     src/platform/linux/gamepad_adapter.cpp
     src/platform/linux/linux_session_watcher.cpp
@@ -576,7 +587,7 @@ function(satellite_link_opus name)
         pkg_check_modules(OPUS QUIET opus)
     endif()
     if(OPUS_FOUND)
-        target_include_directories(${name} SYSTEM PRIVATE ${OPUS_INCLUDE_DIRS})
+        target_include_directories(${name} SYSTEM ${scope} ${OPUS_INCLUDE_DIRS})
         target_link_directories(${name} ${scope} ${OPUS_LIBRARY_DIRS})
         target_link_libraries(${name} ${scope} ${OPUS_LIBRARIES})
         return()
@@ -599,7 +610,7 @@ function(satellite_link_opus name)
             "(Fedora/RHEL), opus (Arch / Homebrew / msys2), or build from source "
             "and set -DOPUS_ROOT=<prefix>.")
     endif()
-    target_include_directories(${name} SYSTEM PRIVATE ${OPUS_INCLUDE_DIR})
+    target_include_directories(${name} SYSTEM ${scope} ${OPUS_INCLUDE_DIR})
     target_link_libraries(${name} ${scope} ${OPUS_LIBRARY})
 endfunction()
 
@@ -804,6 +815,9 @@ elseif(APPLE)
         ${SATELLITE_ADAPTER_SOURCES}
         ${SATELLITE_MAC_SOURCES}
     )
+    # Ahead of what both use (sodium, opus, OpenSSL, satellite_platform_sys): behind them it
+    # would bring each a second time, and Apple's ld warns about a library it meets twice.
+    target_link_libraries(satellite PRIVATE satellite_gamestream)
     # The Objective-C++ sources are written for ARC (block captures, no manual
     # retain/release), and CMake compiles OBJCXX without it unless told. Without
     # ARC the updater's completion handler stored reply pointers that were
@@ -1387,6 +1401,19 @@ if(WIN32)
     target_link_libraries(satellite_test_watch PUBLIC dbghelp)
 endif()
 
+# What keeps a test program to itself (tests/hermetic.h). The end of this file links it into every
+# one.
+add_library(satellite_test_hermetic OBJECT tests/hermetic_account.cpp tests/hermetic_desktop.cpp)
+target_include_directories(satellite_test_hermetic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(WIN32)
+    target_link_libraries(satellite_test_hermetic PUBLIC ws2_32)
+endif()
+# A sanitizer stands in for the network's calls itself, to learn from them. What its lanes run, the
+# others run with this.
+if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    target_sources(satellite_test_hermetic PRIVATE tests/hermetic_network.cpp)
+endif()
+
 # Every first-party test compiles at the app's warning level on every lane:
 # -Wall -Wextra for GCC and clang (Linux and macOS included, not only MinGW),
 # /W4 for MSVC. Warnings-as-errors comes from the presets, as for the app. With MSVC it
@@ -1417,6 +1444,7 @@ function(satellite_measure_locks name)
     set_property(TARGET ${name} PROPERTY SATELLITE_MEASURES_LOCKS ON)
 endfunction()
 satellite_test_warnings(satellite_test_watch)
+satellite_test_warnings(satellite_test_hermetic)
 
 # The real Opus codec rides along (adapters/audio/opus_codec.cpp, from
 # satellite_test_shared): the audio suites decode actual encoder output through
@@ -1432,7 +1460,6 @@ target_include_directories(test_session_service PRIVATE
 target_compile_definitions(test_session_service PRIVATE SATELLITE_BUILD_TESTS)
 target_link_libraries(test_session_service PRIVATE satellite_test_session_seams)
 satellite_test_target(test_session_service)
-satellite_link_opus(test_session_service)
 
 add_test(NAME session_service COMMAND test_session_service)
 
@@ -1577,7 +1604,9 @@ endfunction()
 # three, and where there is a libsodium recipe the screen's lane in motion with its
 # synthetic ends. Transitive library dependencies are declared PUBLIC so GNU ld on
 # Linux and MinGW always places third-party/system libs after every static archive
-# that references them, while unreferenced libs stay discarded by the linker.
+# that references them, while unreferenced libs stay discarded by the linker. A target
+# that has it (satellite_test_target gives it to each) names none of them again: Apple's
+# ld warns about a library it meets twice.
 set(SATELLITE_TEST_SHARED_SOURCES
     ${SATELLITE_CORE_SOURCES}
     ${SATELLITE_SCREEN_CORE_SOURCES}
@@ -1740,13 +1769,11 @@ target_compile_definitions(test_screen_sign PRIVATE
 )
 satellite_add_pure_test(test_media_wire tests/test_media_wire.cpp)
 satellite_add_pure_test(test_audio_mix_matrix tests/test_audio_mix_matrix.cpp)
-satellite_link_opus(test_audio_mix_matrix)
 # The sender's decisions against a viewer that follows the contract, over a
 # simulated path (tests/screen_viewer_model.h). Uses the SIMD parity kernel from
 # satellite_test_shared so MSVC /Qspectre builds do not spend minutes on scalar
 # table lookups.
 satellite_add_pure_test(test_send_controller tests/test_send_controller.cpp)
-satellite_link_sodium(test_send_controller)
 satellite_add_pure_test(test_path_wait tests/test_path_wait.cpp)
 satellite_add_pure_test(test_stream_life tests/test_stream_life.cpp)
 satellite_add_pure_test(test_sound_route tests/test_sound_route.cpp)
@@ -1765,6 +1792,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 else()
     target_sources(test_linux_pixel_convert PRIVATE src/platform/linux/screen/linux_pixel_convert.cpp)
 endif()
+satellite_add_pure_test(test_atomic_file tests/test_atomic_file.cpp)
 satellite_add_pure_test(test_proven_address tests/test_proven_address.cpp)
 satellite_add_pure_test(test_frame_pace tests/test_frame_pace.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp)
@@ -1797,9 +1825,7 @@ satellite_add_pure_test(test_screen_pure_helpers tests/test_screen_pure_helpers.
 satellite_add_pure_test(test_screen_app_close_reliability tests/test_screen_app_close_reliability.cpp)
 satellite_add_pure_test(test_app_table tests/test_app_table.cpp)
 satellite_add_pure_test(test_steam_vdf tests/test_steam_vdf.cpp)
-satellite_link_sodium(test_steam_vdf)
 satellite_add_pure_test(test_library_index tests/test_library_index.cpp)
-satellite_link_sodium(test_library_index)
 target_link_libraries(test_library_index PRIVATE Threads::Threads)
 satellite_add_pure_test(test_library_index_lockstats tests/test_library_index.cpp
                         src/core/screen/library_index.cpp
@@ -1809,13 +1835,11 @@ satellite_link_sodium(test_library_index_lockstats)
 satellite_measure_locks(test_library_index_lockstats)
 target_link_libraries(test_library_index_lockstats PRIVATE Threads::Threads)
 satellite_add_pure_test(test_protocol7_steamos tests/test_protocol7_steamos.cpp)
-satellite_link_opus(test_protocol7_steamos)
 satellite_add_pure_test(test_ipv4_util tests/test_ipv4_util.cpp)
 satellite_add_pure_test(test_semver tests/test_semver.cpp)
 satellite_add_pure_test(test_mdns_rejoin tests/test_mdns_rejoin.cpp)
 satellite_add_pure_test(test_firewall_status tests/test_firewall_status.cpp)
 satellite_add_pure_test(test_codecs tests/test_codecs.cpp)
-satellite_add_pure_test(test_machine_id tests/test_machine_id.cpp)
 satellite_add_pure_test(test_discovery tests/test_discovery.cpp)
 satellite_add_pure_test(test_github_release tests/test_github_release.cpp)
 satellite_add_pure_test(test_update_service tests/test_update_service.cpp)
@@ -1910,8 +1934,8 @@ satellite_add_pure_test(test_haptic_envelope tests/test_haptic_envelope.cpp)
 satellite_add_pure_test(test_opus_codec tests/test_opus_codec.cpp)
 if(NOT (WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_sources(test_opus_codec PRIVATE src/adapters/audio/opus_codec.cpp)
+    satellite_link_opus(test_opus_codec)
 endif()
-satellite_link_opus(test_opus_codec)
 
 # HIDMaestro shared-memory codec + per-profile report packers: pure byte /
 # seqlock logic, verified on every platform even though the live backend is
@@ -1923,9 +1947,6 @@ satellite_add_pure_test(test_hidmaestro_report tests/test_hidmaestro_report.cpp)
 # HIDMaestro controller at all. check-sdk holds its constants, and the helper's
 # own reader's, to the pinned SDK's.
 satellite_add_pure_test(test_hidmaestro_version tests/test_hidmaestro_version.cpp)
-if(NOT WIN32)
-    satellite_add_pure_test(test_created_file tests/test_created_file.cpp)
-endif()
 
 # The helper's device watch block, and the policy that holds a pad Windows has
 # disabled and gives up one it has lost. The helper's own test holds its writer
@@ -1948,6 +1969,12 @@ else()
 endif()
 satellite_add_pure_test(test_win_apps_decision tests/test_win_apps_decision.cpp)
 satellite_add_pure_test(test_udp_send_batch tests/test_udp_send_batch.cpp)
+if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=") # which has the calls that these have refused
+    foreach(socket_test IN ITEMS test_net_compat test_udp_media_socket)
+        satellite_add_pure_test(${socket_test} tests/${socket_test}.cpp)
+        satellite_use_platform_headers(${socket_test})
+    endforeach()
+endif()
 
 # Portable session-crypto interop suite (net/session_crypto.cpp): the pinned
 # RFC 5869 HKDF vector, the HMAC-proof vector, and the AEAD direction/counter/
@@ -1959,28 +1986,27 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     satellite_add_pure_test(test_session_crypto
         tests/test_session_crypto.cpp
     )
-    satellite_link_sodium(test_session_crypto)
+
+    satellite_add_pure_test(test_sha256_util tests/test_sha256_util.cpp)
 
     # The media lane's bytes against the shared vectors: keys and seals, whole
     # flights, and every form of the parity kernel the lane's CPU runs.
     satellite_add_pure_test(test_media_crypto
         tests/test_media_crypto.cpp
     )
-    satellite_link_sodium(test_media_crypto)
     satellite_add_pure_test(test_frame_parity
         tests/test_frame_parity.cpp
     )
-    satellite_link_sodium(test_frame_parity)
 
     # Portable PIN-rotation + shared-crypto-helper suite (net/pin_rotation.cpp,
     # the D11 hoist): runs on every lane so no platform can drift its own copy
     # again. SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
     satellite_add_pure_test(test_pin_rotation
         tests/test_pin_rotation.cpp
+        tests/given_back_memory.cpp
     )
     target_compile_definitions(test_pin_rotation PRIVATE SATELLITE_BUILD_TESTS)
     target_link_libraries(test_pin_rotation PRIVATE satellite_test_session_seams)
-    satellite_link_sodium(test_pin_rotation)
 
     # The shipped controller database held to its manifest with the real
     # SHA-256, and the flat-file cache.
@@ -1989,7 +2015,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     target_compile_definitions(test_controller_db_adapter PRIVATE
         WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web")
-    satellite_link_sodium(test_controller_db_adapter)
 
     # The future-reader set through the production check, index, catalog and
     # mirror, with the real SHA-256 its manifest pins.
@@ -1999,7 +2024,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_controller_db_future PRIVATE
         WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
         FUTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/controller-db-future")
-    satellite_link_sodium(test_controller_db_future)
     find_package(Threads REQUIRED)
     target_link_libraries(test_controller_db_future PRIVATE Threads::Threads)
 
@@ -2007,7 +2031,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         tests/test_client_adapter.cpp
     )
     satellite_use_platform_headers(test_client_adapter)
-    satellite_link_sodium(test_client_adapter)
     find_package(Threads REQUIRED)
     target_link_libraries(test_client_adapter PRIVATE Threads::Threads)
     if(WIN32)
@@ -2023,9 +2046,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         target_link_libraries(${lane_test} PRIVATE satellite_test_session_plain)
         satellite_use_platform_headers(${lane_test})
-        satellite_link_opus(${lane_test})
-        satellite_link_sodium(${lane_test})
-        target_link_libraries(${lane_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
         if(WIN32)
             target_link_libraries(${lane_test} PRIVATE winmm)
         endif()
@@ -2048,9 +2068,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_libraries(${service_test} PRIVATE satellite_test_linux_screen ${CMAKE_DL_LIBS})
         endif()
         satellite_use_platform_headers(${service_test})
-        satellite_link_opus(${service_test})
-        satellite_link_sodium(${service_test})
-        target_link_libraries(${service_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     endforeach()
     target_sources(test_screen_service PRIVATE src/app/tray_screen.cpp ${SATELLITE_SCREEN_JSON_SOURCES})
 
@@ -2130,7 +2147,6 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
     endif()
     satellite_test_target(test_idle_wakeups)
-    satellite_link_sodium(test_idle_wakeups)
     find_package(Threads REQUIRED)
     target_link_libraries(test_idle_wakeups PRIVATE Threads::Threads)
     if(WIN32)
@@ -2289,6 +2305,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         if(APPLE)
             target_sources(test_lock_laws PRIVATE
+                src/platform/macos/login_item.mm
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
                 src/platform/macos/screen/mac_sound_port.mm
@@ -2296,6 +2313,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             )
             set_source_files_properties(
                 src/platform/macos/config.mm
+                src/platform/macos/login_item.mm
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
                 src/platform/macos/screen/mac_sound_port.mm
@@ -2303,6 +2321,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
             )
             target_link_libraries(test_lock_laws PRIVATE
+                "-framework ServiceManagement"
                 "-framework AppKit"
                 "-framework AudioToolbox"
                 "-framework CoreAudio"
@@ -2382,8 +2401,6 @@ if(WIN32)
             BENCH_BUILD_TYPE="$<CONFIG>"
         )
         satellite_test_target(${name})
-        satellite_link_sodium(${name})
-        satellite_link_opus(${name})
         target_link_libraries(${name} PRIVATE
             advapi32
             avrt
@@ -2416,6 +2433,14 @@ if(WIN32)
     if(MINGW)
         target_link_options(xinput_monitor PRIVATE -static)
     endif()
+
+    add_executable(dish_bench tools/bench/dish_bench.cpp)
+    target_include_directories(dish_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(dish_bench PRIVATE _WIN32_WINNT=0x0A00 CPPHTTPLIB_OPENSSL_SUPPORT)
+    satellite_link_sodium(dish_bench)
+    satellite_test_target(dish_bench)
+    target_link_libraries(dish_bench PRIVATE OpenSSL::SSL OpenSSL::Crypto crypt32 winmm ws2_32)
+    add_test(NAME dish_bench_selftest COMMAND dish_bench selftest)
 endif()
 
 # macOS DS4 v2 report codec (platform/macos/ds4_report.h): descriptor pins,
@@ -2435,6 +2460,9 @@ endif()
 # (the Windows list would drag tray/toast/COM surface into a test binary).
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(SATELLITE_ROUTE_TEST_COMMON_SOURCES
+        # Beside the platform's configPath(), which it asks for: a linker goes through this
+        # archive once, and through the shared one after it.
+        src/core/config_io.cpp
         src/net/routes_common.cpp
         src/net/event_stream.cpp
         src/net/admin_json.cpp
@@ -2447,13 +2475,13 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(APPLE)
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
             src/platform/macos/config.mm
+            src/platform/macos/login_item.mm
             src/platform/posix/config_posix.cpp
             src/platform/macos/globals.cpp
-            src/platform/posix/crypto_posix.cpp
             src/platform/macos/gamepad_backend.cpp
             src/platform/macos/mac_hid_gamepad_adapter.cpp
         )
-        set_source_files_properties(src/platform/macos/config.mm
+        set_source_files_properties(src/platform/macos/config.mm src/platform/macos/login_item.mm
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set(SATELLITE_ROUTE_TEST_PLATFORM_DIR
             ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos)
@@ -2462,7 +2490,6 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/platform/linux/config.cpp
             src/platform/posix/config_posix.cpp
             src/platform/linux/globals.cpp
-            src/platform/posix/crypto_posix.cpp
             src/platform/linux/gamepad_backend.cpp
             src/platform/linux/gamepad_adapter.cpp
         )
@@ -2497,6 +2524,10 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             OpenSSL::SSL
             OpenSSL::Crypto
             Threads::Threads
+            # login_item.mm: SMAppService, and the signature it asks for.
+            "-framework ServiceManagement"
+            "-framework Security"
+            # probeBackend -> MacHidGamepadAdapter (IOHIDUserDevice probe).
             "-framework IOKit"
             "-framework Foundation"
             "-framework CoreFoundation"
@@ -2529,8 +2560,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         # No CPPHTTPLIB_OPENSSL_SUPPORT: the tests exercise the route table on
         # a plain loopback server (TLS wrapping stays webserver.cpp's job).
-        # SATELLITE_BUILD_TESTS keeps setAutoStart hermetic (launchctl /
-        # desktop registration elided, same seam as the platform suites).
+        # SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
         target_compile_definitions(${name} PRIVATE
             CPPHTTPLIB_NO_EXCEPTIONS
             SATELLITE_BUILD_TESTS
@@ -2538,19 +2568,6 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         target_link_libraries(${name} PRIVATE satellite_test_route_common)
         satellite_test_target(${name})
-        satellite_link_sodium(${name})
-        satellite_link_opus(${name})
-        find_package(Threads REQUIRED)
-        target_link_libraries(${name} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
-        if(APPLE)
-            # probeBackend -> MacHidGamepadAdapter (IOHIDUserDevice probe).
-            target_link_libraries(${name} PRIVATE
-                "-framework IOKit"
-                "-framework CoreFoundation"
-                "-framework CoreGraphics"
-                "-framework ApplicationServices"
-            )
-        endif()
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
 
@@ -2560,6 +2577,33 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_admin.cpp)
     satellite_add_route_test(test_routes_screen
         "${SATELLITE_ROUTES_CLIENT_SOURCES};${SATELLITE_ROUTES_ADMIN_SOURCES}" tests/test_routes_screen.cpp)
+endif()
+
+# The settings, and what lies beside them, over the system's own configPath().
+function(satellite_add_settings_test name)
+    add_executable(${name} tests/${name}.cpp ${ARGN})
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(WIN32)
+        target_sources(${name} PRIVATE src/platform/windows/config.cpp)
+        target_include_directories(${name} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vigem/include)
+        target_link_libraries(${name} PRIVATE shell32 ole32 advapi32)
+        if(MINGW)
+            target_link_options(${name} PRIVATE -static)
+        endif()
+    else()
+        target_link_libraries(${name} PRIVATE satellite_test_route_common)
+    endif()
+    satellite_use_platform_headers(${name})
+    satellite_test_target(${name})
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+if(TARGET satellite)
+    satellite_add_settings_test(test_config_io)
+    satellite_add_settings_test(test_machine_id src/net/machine_id.cpp)
+    satellite_add_settings_test(test_tls src/net/tls.cpp)
+endif()
+if(WIN32)
+    satellite_add_settings_test(test_run_entry src/platform/windows/run_entry.cpp)
 endif()
 
 # Catalog builder + the locale completeness gate: WEB_LANG_DIR points the test
@@ -2723,10 +2767,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     # Real-kernel uinput smoke test: plugs virtual pads through the production
     # adapter and reads them back from /dev/input as a game would, including
-    # the FF_RUMBLE upload → rumble-callback round trip. Needs a writable
-    # /dev/uinput plus permission to open the created event nodes; exits 77
-    # when either is missing so ctest reports "skipped" (CI runs it via sudo
-    # after `modprobe uinput`, dev machines without the module skip cleanly).
+    # the FF_RUMBLE upload → rumble-callback round trip. A desktop takes them for
+    # the person's own, so it waits to be asked (SATELLITE_TEST_REAL_DEVICES) and
+    # exits 77 until then, which ctest reports as "skipped". CI asks, via sudo
+    # after `modprobe uinput`: it needs a writable /dev/uinput plus permission
+    # to open the created event nodes.
     add_executable(test_uinput_smoke
         tests/test_uinput_smoke.cpp
     )
@@ -2751,10 +2796,10 @@ endif()
 
 # Exercises the macOS-only adapters that don't need an entitled process or a
 # desktop session: config persistence under ~/Library/Application Support,
-# LaunchAgent autostart plist handling, the keyfile-backed dpapi* keystore,
-# path utilities, and PIN rotation semantics. HOME is redirected into a
-# per-test tmpdir by the harness, and launchctl registration is compiled out
-# under SATELLITE_BUILD_TESTS, so the suite never touches real user state.
+# LaunchAgent autostart plist handling, path utilities, and PIN rotation
+# semantics. HOME is redirected into a per-test tmpdir by the harness, and what
+# launchctl would be told is written down instead (StartedPrograms), so the
+# suite never touches real user state.
 if(APPLE)
     add_executable(test_macos_platform
         tests/test_macos_platform.cpp
@@ -2768,8 +2813,7 @@ if(APPLE)
     target_include_directories(test_macos_platform SYSTEM PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/lib
     )
-    # SATELLITE_BUILD_TESTS gates the backdateClockForTest seam and elides
-    # launchctl registration (see the linux platform suite for the pattern).
+    # SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
     target_compile_definitions(test_macos_platform PRIVATE
         CPPHTTPLIB_NO_EXCEPTIONS
         SATELLITE_BUILD_TESTS
@@ -2777,7 +2821,6 @@ if(APPLE)
     )
     target_link_libraries(test_macos_platform PRIVATE satellite_test_route_common)
     satellite_test_target(test_macos_platform)
-    satellite_link_sodium(test_macos_platform)
     find_package(Threads REQUIRED)
     target_link_libraries(test_macos_platform PRIVATE Threads::Threads)
     add_test(NAME macos_platform COMMAND test_macos_platform)
@@ -2802,12 +2845,6 @@ if(APPLE)
     target_compile_definitions(test_mac_hid_smoke PRIVATE SATELLITE_BUILD_TESTS)
     target_link_libraries(test_mac_hid_smoke PRIVATE satellite_test_route_common)
     satellite_test_target(test_mac_hid_smoke)
-    target_link_libraries(test_mac_hid_smoke PRIVATE
-        "-framework IOKit"
-        "-framework CoreFoundation"
-        "-framework CoreGraphics"
-        "-framework ApplicationServices"
-    )
     add_test(NAME mac_hid_smoke COMMAND test_mac_hid_smoke)
     set_tests_properties(mac_hid_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -2860,12 +2897,7 @@ if(APPLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos
     )
     satellite_test_target(test_mac_screen_ports)
-    satellite_link_opus(test_mac_screen_ports)
-    satellite_link_sodium(test_mac_screen_ports)
     target_link_libraries(test_mac_screen_ports PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        Threads::Threads
         "-framework AppKit"
         "-framework Foundation"
         "-framework IOKit"
@@ -2900,12 +2932,7 @@ if(APPLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos
     )
     satellite_test_target(test_mac_vdisplay)
-    satellite_link_opus(test_mac_vdisplay)
-    satellite_link_sodium(test_mac_vdisplay)
     target_link_libraries(test_mac_vdisplay PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        Threads::Threads
         "-framework AppKit"
         "-framework Foundation"
         "-framework CoreFoundation"
@@ -2922,15 +2949,14 @@ endif()
 
 # Exercises the Windows-only adapters that don't need a desktop session,
 # ViGEm bus driver, or paired client: JSON helpers, config persistence,
-# HKCU\...\Run autostart, and path utilities. Both APPDATA config and
-# the Run-key value are snapshotted/restored by the test harness so the
-# suite is safe to run on a developer machine as well as in CI.
+# HKCU\...\Run autostart, the TLS certificate pair, and path utilities. The
+# suite writes to a config directory and an HKCU of its own, so it is safe to
+# run on a developer machine with a Satellite installed as well as in CI.
 if(WIN32)
     add_executable(test_windows_platform
         tests/test_windows_platform.cpp
         src/platform/windows/config.cpp
         src/platform/windows/globals.cpp
-        src/platform/windows/crypto.cpp
         src/platform/windows/app_lifecycle.cpp
         src/platform/windows/single_instance.cpp
         src/platform/windows/file_log.cpp
@@ -2961,17 +2987,6 @@ if(WIN32)
         winmm
         dbghelp
     )
-    if(MINGW)
-        target_link_options(test_windows_platform PRIVATE -static)
-        target_include_directories(test_windows_platform SYSTEM PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/include)
-        target_link_directories(test_windows_platform PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/lib/libsodium/libsodium-win64/lib)
-        target_link_libraries(test_windows_platform PRIVATE sodium)
-    elseif(MSVC)
-        find_package(unofficial-sodium CONFIG REQUIRED)
-        target_link_libraries(test_windows_platform PRIVATE unofficial-sodium::sodium)
-    endif()
     add_test(NAME windows_platform COMMAND test_windows_platform)
 endif()
 
@@ -3102,9 +3117,11 @@ if(WIN32)
 endif()
 
 # The Plug and Play behaviour the helper's device watch reads, probed with two
-# software devices and no HIDMaestro driver. It needs elevation: elsewhere it
-# skips, and on GitHub Actions a skip fails.
+# software devices and no HIDMaestro driver. They are real, so it skips until it
+# is asked (SATELLITE_TEST_REAL_DEVICES), as CI and scripts/hardware-selftest.ps1
+# do, and then needs elevation.
 if(WIN32)
+    satellite_add_pure_test(test_win_registry tests/test_win_registry.cpp)
     satellite_add_pure_test(test_windows_devnode_probe tests/test_windows_devnode_probe.cpp)
     target_compile_definitions(test_windows_devnode_probe PRIVATE _WIN32_WINNT=0x0A00)
     target_link_libraries(test_windows_devnode_probe PRIVATE cfgmgr32 setupapi advapi32)
@@ -3134,9 +3151,6 @@ if(WIN32)
     add_test(NAME udp_receive COMMAND test_udp_receive)
     add_test(NAME udp_receive_legacy COMMAND test_udp_receive --legacy)
     set_tests_properties(udp_receive_legacy PROPERTIES SKIP_RETURN_CODE 77)
-
-    satellite_add_pure_test(test_win_udp_socket tests/test_win_udp_socket.cpp)
-    satellite_use_platform_headers(test_win_udp_socket)
 
     satellite_add_pure_test(test_win_screen_ports
         tests/test_win_screen_ports.cpp
@@ -3207,8 +3221,9 @@ if(SATELLITE_FUZZ)
             -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined)
         target_link_options(fuzz_receiver_dispatch PRIVATE
             -fsanitize=address,undefined)
-        target_link_libraries(fuzz_receiver_dispatch PRIVATE satellite_test_watch)
     endif()
+    # The standalone driver's main runs under the tests' watch, and what ends a run is there.
+    target_link_libraries(fuzz_receiver_dispatch PRIVATE satellite_test_watch)
 
     # Corpus regression rides ctest whenever the harness is configured:
     # libFuzzer's -runs=0 executes each seed exactly once; the standalone
@@ -3235,9 +3250,9 @@ if(SATELLITE_FUZZ)
             target_compile_definitions(${name} PRIVATE SATELLITE_FUZZ_STANDALONE)
             target_compile_options(${name} PRIVATE -fsanitize=address,undefined)
             target_link_options(${name} PRIVATE -fsanitize=address,undefined)
-            target_link_libraries(${name} PRIVATE satellite_test_watch)
             set(replay_once "")
         endif()
+        target_link_libraries(${name} PRIVATE satellite_test_watch)
         add_test(NAME ${name}_corpus COMMAND ${name} ${replay_once}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/media_corpus/${seeds})
     endfunction()
@@ -3385,7 +3400,6 @@ if(TARGET satellite)
     foreach(cast_test IN LISTS SATELLITE_CAST_TESTS)
         satellite_add_pure_test(${cast_test} tests/${cast_test}.cpp)
         satellite_use_platform_headers(${cast_test})
-        satellite_link_sodium(${cast_test})
     endforeach()
     target_sources(test_cast_host PRIVATE src/app/cast_host.cpp)
     # The screen's owner with this port, as test_screen_service has it with the others.
@@ -3393,19 +3407,11 @@ if(TARGET satellite)
         satellite_add_pure_test(${cast_svc_test} tests/${cast_svc_test}.cpp)
         target_link_libraries(${cast_svc_test} PRIVATE satellite_test_session_plain)
         satellite_use_platform_headers(${cast_svc_test})
-        satellite_link_opus(${cast_svc_test})
-        satellite_link_sodium(${cast_svc_test})
     endforeach()
     foreach(cast_test IN ITEMS test_cast_search test_cast_link test_cast_visit test_cast_control
             test_screen_cast test_cast_media test_lock_laws test_idle_wakeups
             test_screen_hot_threads)
         target_link_libraries(${cast_test} PRIVATE satellite_test_fake_cast)
-    endforeach()
-    foreach(cast_test IN LISTS SATELLITE_CAST_TESTS
-            ITEMS test_screen_cast test_cast_media test_lock_laws test_idle_wakeups
-            test_screen_hot_threads)
-        target_link_libraries(${cast_test} PRIVATE
-            OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     endforeach()
     foreach(cast_test IN ITEMS test_cast_certificates test_mdns_records test_cast_directory
             test_webrtc_sdp)
@@ -3438,8 +3444,7 @@ if(SATELLITE_FUZZ AND TARGET satellite)
         src/core/cast/sha1_hmac.cpp src/core/cast/sctp_codec.cpp)
     foreach(cast_fuzz IN ITEMS fuzz_cast_message fuzz_cast_auth fuzz_cast_records fuzz_cast_words
             fuzz_webrtc_sdp fuzz_stun_wire fuzz_rtcp_wire fuzz_srtp_unprotect fuzz_sctp_codec)
-        # The standalone driver's main runs under the tests' watch.
-        target_link_libraries(${cast_fuzz} PRIVATE satellite_test_watch OpenSSL::Crypto)
+        target_link_libraries(${cast_fuzz} PRIVATE OpenSSL::Crypto)
     endforeach()
     satellite_link_sodium(fuzz_cast_auth)
 endif()
@@ -3531,7 +3536,9 @@ if(TARGET satellite)
     endif()
 
     target_sources(satellite PRIVATE src/gamestream/gs_satellite_adapter.cpp)
-    target_link_libraries(satellite PRIVATE satellite_gamestream)
+    if(NOT APPLE)
+        target_link_libraries(satellite PRIVATE satellite_gamestream)
+    endif()
 
     if(TARGET test_lock_laws)
         # Compile GameStream sources directly into test_lock_laws so TrackedMutex
@@ -3561,14 +3568,15 @@ if(TARGET satellite)
             tests/${gs_test}.cpp
             src/net/mdns_protocol.cpp
         )
+        if(gs_test STREQUAL "test_gamestream_pairing")
+            target_sources(${gs_test} PRIVATE tests/given_back_memory.cpp)
+        endif()
         if(gs_test STREQUAL "test_gamestream_http")
             target_sources(${gs_test} PRIVATE src/net/mdns_records.cpp)
             target_compile_definitions(${gs_test} PRIVATE
                 CPPHTTPLIB_NO_EXCEPTIONS
                 CPPHTTPLIB_OPENSSL_SUPPORT
             )
-        elseif(gs_test STREQUAL "test_gamestream_media")
-            satellite_link_opus(${gs_test})
         endif()
         if(WIN32)
             target_compile_definitions(${gs_test} PRIVATE _WIN32_WINNT=0x0A00)
@@ -3599,8 +3607,6 @@ if(TARGET satellite)
     endif()
     target_include_directories(test_gamestream_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(test_gamestream_adapter)
-    satellite_link_opus(test_gamestream_adapter)
-    satellite_link_sodium(test_gamestream_adapter)
     target_link_libraries(test_gamestream_adapter PRIVATE
         satellite_gamestream
         satellite_test_session_plain
@@ -3623,8 +3629,6 @@ if(TARGET satellite)
     )
     target_include_directories(test_multistream_fanout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     satellite_use_platform_headers(test_multistream_fanout)
-    satellite_link_opus(test_multistream_fanout)
-    satellite_link_sodium(test_multistream_fanout)
     satellite_test_target(test_multistream_fanout)
     add_test(NAME test_multistream_fanout COMMAND test_multistream_fanout)
 
@@ -3653,12 +3657,8 @@ if(TARGET satellite)
             src/core/cast/sha1_hmac.cpp
             src/core/cast/webrtc_sdp.cpp
         )
-        target_link_libraries(${sup_test} PRIVATE satellite_test_shared)
         target_include_directories(${sup_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         satellite_use_platform_headers(${sup_test})
-        satellite_link_sodium(${sup_test})
-        satellite_link_opus(${sup_test})
-        target_link_libraries(${sup_test} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
         if(WIN32)
             target_compile_definitions(${sup_test} PRIVATE _WIN32_WINNT=0x0A00)
             if(MINGW)
@@ -3728,13 +3728,6 @@ if(TARGET satellite)
             satellite_test_session_seams
         )
         satellite_test_target(test_allocation_laws)
-        satellite_link_opus(test_allocation_laws)
-        satellite_link_sodium(test_allocation_laws)
-        target_link_libraries(test_allocation_laws PRIVATE
-            OpenSSL::SSL
-            OpenSSL::Crypto
-            Threads::Threads
-        )
         add_test(NAME test_allocation_laws COMMAND test_allocation_laws)
     endif()
 
@@ -3765,4 +3758,54 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME architecture_laws
         COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_architecture_laws.py)
+endif()
+
+# Every program made here keeps to itself (tests/hermetic.h), and a new one cannot forget to, but
+#   satellite                  is the product,
+#   screen_viewer              is a tool that plays what any Satellite sends,
+#   xinput_monitor             is a tool that reads the pads of the PC,
+#   dish_bench                 is a tool that plays a paired dish to the Satellite that runs here;
+#                              CTest has it check its own encryption only,
+#   bench_win_capture_latency  measures the PC's own screen, by hand,
+#   test_stuck_on_purpose      has none of the product in it, and is killed, which would leave its
+#                              folder behind.
+function(satellite_keep_programs_to_themselves)
+    get_property(programs DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    list(REMOVE_ITEM programs satellite screen_viewer xinput_monitor dish_bench
+        bench_win_capture_latency test_stuck_on_purpose)
+    foreach(program IN LISTS programs)
+        get_target_property(kind ${program} TYPE)
+        if(kind STREQUAL "EXECUTABLE" AND APPLE)
+            # There the link line alone says whose static objects are made first, and options come
+            # first on it.
+            target_link_options(${program} PRIVATE $<TARGET_OBJECTS:satellite_test_hermetic>)
+            set_property(TARGET ${program} APPEND PROPERTY
+                LINK_DEPENDS $<TARGET_OBJECTS:satellite_test_hermetic>)
+            add_dependencies(${program} satellite_test_hermetic)
+        elseif(kind STREQUAL "EXECUTABLE")
+            target_link_libraries(${program} PRIVATE satellite_test_hermetic)
+        endif()
+    endforeach()
+endfunction()
+# Once the whole file is read, so that it reaches a program wherever one is added.
+cmake_language(DEFER CALL satellite_keep_programs_to_themselves)
+
+# Behind that call, to fail if it ever misses what comes last.
+satellite_add_pure_test(test_hermetic tests/test_hermetic.cpp)
+# What a person's environment may hold, to be gone in the test.
+set_tests_properties(test_hermetic PROPERTIES ENVIRONMENT "DISPLAY=:0;WAYLAND_DISPLAY=wayland-0;\
+SWAYSOCK=/nowhere/sway-ipc.sock;HYPRLAND_INSTANCE_SIGNATURE=theirs;SATELLITE_CONFIG_DIR=theirs")
+satellite_add_pure_test(test_hermetic_refusals tests/test_hermetic_refusals.cpp)
+if(WIN32)
+    target_link_libraries(test_hermetic_refusals PRIVATE cfgmgr32 ole32 runtimeobject shell32 uuid winhttp)
+elseif(APPLE)
+    target_link_libraries(test_hermetic_refusals PRIVATE "-framework AppKit" "-framework CoreGraphics"
+        "-framework ServiceManagement" "-framework UserNotifications" objc)
+endif()
+add_test(NAME hermetic_refusals_each COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:test_hermetic_refusals>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/try_refusals.cmake)
+if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    target_compile_definitions(test_hermetic PRIVATE SATELLITE_TEST_SANITIZED)
+    target_compile_definitions(test_hermetic_refusals PRIVATE SATELLITE_TEST_SANITIZED)
 endif()

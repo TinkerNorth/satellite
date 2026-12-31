@@ -13,6 +13,8 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "net/own_exe_path.h"
+
 #include <iphlpapi.h>
 #include <ipifcons.h>
 #include <netfw.h>
@@ -324,10 +326,8 @@ bool selfInboundFirewallRules(uint32_t& ruleMask, bool& haveRule) {
     ruleMask = 0U;
     haveRule = false;
 
-    wchar_t exe[MAX_PATH] = {};
-    const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return false;
-    const std::wstring self = lowerWide(exe);
+    const std::wstring self = lowerWide(satellite::win::ownExePath().c_str());
+    if (self.empty()) return false;
 
     ComScope com;
     INetFwPolicy2* policy = nullptr;

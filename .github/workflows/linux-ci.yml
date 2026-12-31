@@ -73,19 +73,39 @@ jobs:
           ccache -s
 
       - name: Run tests
+        id: tests
         # The runner has AES, so a skipped AES-256-GCM vector fails the run.
         env:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release -j "$(nproc)"
 
-      # The unprivileged ctest pass above skips uinput_smoke (it cannot open
-      # the event nodes it creates). This lane runs the binary directly as
-      # root so a skip (module missing, node never appearing) fails loudly
-      # instead of masquerading as coverage.
+      # CTest shows what a test said only when it fails. All of it is in this file, the lock laws'
+      # pairs, nestings and blocking regions too.
+      - name: Upload what the tests said
+        if: ${{ !cancelled() && steps.tests.conclusion != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-linux-x64
+          path: build/Testing/Temporary/LastTest.log
+          retention-days: 14
+          if-no-files-found: error
+
+      # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
+      # starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        run: |
+          scripts/check-tests-left-nothing.sh --self-test
+          scripts/check-tests-left-nothing.sh
+
+      # The ctest pass above skips uinput_smoke: its devices are real, so it
+      # waits to be asked, and as root, or it cannot open the event nodes it
+      # creates. This runner is nobody's. The binary runs directly, so a skip
+      # (module missing, node never appearing) fails loudly instead of
+      # masquerading as coverage.
       - name: uinput smoke test (real kernel, as root)
         run: |
           sudo modprobe uinput
-          sudo build/test_uinput_smoke
+          sudo env SATELLITE_TEST_REAL_DEVICES=1 build/test_uinput_smoke
 
       - name: Verify binary links against AppIndicator
         run: |
@@ -252,6 +272,13 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: ctest --preset release -j "$(nproc)"
 
+      # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
+      # starts a Satellite, which does write there.
+      - name: The tests left nothing in this account
+        run: |
+          scripts/check-tests-left-nothing.sh --self-test
+          scripts/check-tests-left-nothing.sh
+
   fuzz:
     name: Fuzz smoke (decrypt->dispatch robustness, bounded)
     runs-on: ubuntu-24.04
@@ -396,7 +423,7 @@ jobs:
           ccache -z
           cmake --build build-tsan -j "$(nproc)" --target \
             test_screen_lanes test_screen_sender test_screen_service \
-            test_picture_link test_idle_wakeups
+            test_picture_link test_idle_wakeups test_hermetic test_hermetic_refusals
           ccache -s
 
       - name: Run under ThreadSanitizer
@@ -406,7 +433,7 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: |
           ctest --test-dir build-tsan --output-on-failure -j 2 \
-            -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups)$'
+            -R '^(test_screen_lanes|test_screen_sender|test_screen_service|test_picture_link|idle_wakeups|test_hermetic|test_hermetic_refusals|hermetic_refusals_each)$'
 
   asan-ubsan:
     name: Address + UndefinedBehavior sanitizers (core, screen, session, cast, gamestream, supervisors)
@@ -462,7 +489,7 @@ jobs:
             test_gamestream_pairing test_gamestream_rtsp test_gamestream_media \
             test_gamestream_control test_gamestream_adapter \
             test_routes_client test_routes_admin test_routes_screen \
-            test_steam_vdf test_library_index
+            test_steam_vdf test_library_index test_hermetic test_hermetic_refusals
           ccache -s
 
       - name: Run under ASan + UBSan
@@ -473,7 +500,7 @@ jobs:
           SATELLITE_TEST_CPU_HAS_AES: "1"
         run: |
           ctest --test-dir build-asan-ubsan --output-on-failure -j "$(nproc)" \
-            -R '^(test_screen_domain|test_screen_subdomains|test_screen_pure_helpers|test_audio_pipeline_supervisor|test_picture_pipeline_supervisor|test_cast_session_supervisor|test_screen_self_check_runner|test_screen_collaborators|session_collaborators|session_service|session_hot_path|session_topology|test_multistream_fanout|test_screen_lanes|test_screen_sender|test_screen_service|test_sctp_codec|test_cast_media|test_gamestream_pairing|test_gamestream_rtsp|test_gamestream_media|test_gamestream_control|test_gamestream_adapter|test_routes_client|test_routes_admin|test_routes_screen|test_steam_vdf|test_library_index)$'
+            -R '^(test_screen_domain|test_screen_subdomains|test_screen_pure_helpers|test_audio_pipeline_supervisor|test_picture_pipeline_supervisor|test_cast_session_supervisor|test_screen_self_check_runner|test_screen_collaborators|session_collaborators|session_service|session_hot_path|session_topology|test_multistream_fanout|test_screen_lanes|test_screen_sender|test_screen_service|test_sctp_codec|test_cast_media|test_gamestream_pairing|test_gamestream_rtsp|test_gamestream_media|test_gamestream_control|test_gamestream_adapter|test_routes_client|test_routes_admin|test_routes_screen|test_steam_vdf|test_library_index|test_hermetic|test_hermetic_refusals|hermetic_refusals_each)$'
 
   reproducibility:
     name: Build reproducibility

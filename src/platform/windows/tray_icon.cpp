@@ -2,6 +2,7 @@
 #include "tray_icon.h"
 #include "core/tracked_mutex.h"
 #include "core/tray_status.h"
+#include "platform/windows/win_registry.h"
 #include "platform/windows/win_utf8.h"
 #include "resource.h"
 #include "shell_integration.h"
@@ -51,19 +52,10 @@ BOOL shellNotify(DWORD op, PNOTIFYICONDATAW data) {
 // taskbar, 1 = light taskbar). Default to dark when the key is absent so the
 // white monochrome glyph remains visible on older/custom shells.
 bool systemUsesLightTaskbar() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
-                      KEY_READ, &key) != ERROR_SUCCESS) {
-        return false;
-    }
-    DWORD value = 0;
-    DWORD type = 0;
-    DWORD size = sizeof(value);
-    const LONG rc = RegQueryValueExW(key, L"SystemUsesLightTheme", nullptr, &type,
-                                     reinterpret_cast<LPBYTE>(&value), &size);
-    RegCloseKey(key);
-    return rc == ERROR_SUCCESS && type == REG_DWORD && value != 0;
+    const auto isLight = satellite::win::registryDword(
+        HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"SystemUsesLightTheme");
+    return isLight.value_or(0) != 0;
 }
 
 void releaseOwnedTrayIcon() {

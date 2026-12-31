@@ -18,7 +18,8 @@
                                              vendored freshness: no build
         scripts/ci-local.ps1 -WithMsvc       also windows-msvc-ci.yml: the MSVC
                                              build, its tests, the installer and
-                                             its silent round-trip (elevated)
+                                             its silent round-trip (elevated, and
+                                             where no Satellite is installed)
         scripts/ci-local.ps1 -AllowMissing   downgrade a missing tool to a notice
 
     Without -AllowMissing a gate whose tool is absent FAILS rather than
@@ -27,8 +28,10 @@
 
     CI-only, with the reason: the MSVC lane's CFG/CET dumpbin read-back and
     the UIAccess compile check (they need the runner's Visual Studio layout;
-    -WithMsvc runs the rest of that lane). The Linux/macOS equivalent is
-    scripts/ci-local.sh.
+    -WithMsvc runs the rest of that lane), the Plug and Play probe (it makes
+    real devices, elevated; scripts/hardware-selftest.ps1 runs it), and
+    scripts/check-tests-left-nothing.sh (it reads an account that never ran a
+    Satellite). The Linux/macOS equivalent is scripts/ci-local.sh.
 
 .PARAMETER AllowMissing
     Downgrade a missing gated tool (bash, cmake, g++) to a notice

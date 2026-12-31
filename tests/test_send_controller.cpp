@@ -132,13 +132,6 @@ class Simulation {
     std::vector<Cut> cuts;
 
   private:
-    static void fillPattern(Bytes& out, size_t length, uint32_t seed) {
-        out.resize(length);
-        for (size_t i = 0; i < length; i++) {
-            out[i] = static_cast<uint8_t>((i * 131 + (i >> 8U) * 17 + seed) & 0xFFU);
-        }
-    }
-
     void sendShard(const SentFlight& flight, uint32_t shard, uint8_t extraFlags) {
         if (cachedFrame_ != flight.frame) {
             cachedFrame_ = flight.frame;

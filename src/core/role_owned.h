@@ -26,7 +26,9 @@ inline void noteRoleUse(ThreadRole) noexcept {}
 
 template <typename T, ThreadRole OWNER> class RoleOwned {
   public:
+    RoleOwned() = default;
     template <typename... Args>
+        requires(sizeof...(Args) > 0)
     explicit RoleOwned(std::in_place_t, Args&&... args) : value_(std::forward<Args>(args)...) {}
 
     // On the owner's thread only. Making and destroying it are the maker's.

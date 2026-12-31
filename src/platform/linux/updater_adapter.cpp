@@ -8,6 +8,7 @@
 #include "core/package_format.h"
 #include "core/version.h"
 #include "net/sha256_util.h"
+#include "net/write_all.h"
 
 #include <curl/curl.h>
 
@@ -568,17 +569,11 @@ bool LinuxUpdaterAdapter::applyUpdate(const std::string& localPath, const Update
     std::string script = satellite::update::buildSwapScript(pid, localPath, currentPath);
 
     // A truncated script would still get executed — abort rather than risk it.
-    size_t off = 0;
-    while (off < script.size()) {
-        ssize_t n = ::write(fd, script.data() + off, script.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            outError = std::string("helper script write failed: ") + std::strerror(errno);
-            ::close(fd);
-            ::unlink(helperPath);
-            return false;
-        }
-        off += static_cast<size_t>(n);
+    if (!satellite::writeAll(fd, script)) {
+        outError = std::string("helper script write failed: ") + std::strerror(errno);
+        ::close(fd);
+        ::unlink(helperPath);
+        return false;
     }
     ::fchmod(fd, 0700);
     ::close(fd);

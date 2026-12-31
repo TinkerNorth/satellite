@@ -6,10 +6,8 @@
 #include "config.h"
 
 #include "config_posix.h"
-#include "net/atomic_file.h"
-#ifndef SATELLITE_BUILD_TESTS
 #include "login_item.h"
-#endif
+#include "net/atomic_file.h"
 
 #import <Foundation/Foundation.h>
 
@@ -72,31 +70,7 @@ static std::string buildLaunchAgentPlistXml(const std::string& exe) {
     }
 }
 
-// Registers/unregisters the LaunchAgent with the user's launchd. Elided from
-// test builds: the platform suite redirects HOME into a tmpdir to exercise the
-// plist contract hermetically, and `launchctl load -w` would still mutate the
-// REAL launchd override database (keyed by label, not by path).
-#ifdef SATELLITE_BUILD_TESTS
-static void launchctlSetLoaded(bool /*load*/, const std::string& /*plist*/) {}
-static bool (*g_testSetLoginItem)(bool) = nullptr;
-static bool (*g_testGetLoginItem)(bool&) = nullptr;
-void setMainAppLoginItemHooksForTest(bool (*setFn)(bool), bool (*getFn)(bool&)) {
-    g_testSetLoginItem = setFn;
-    g_testGetLoginItem = getFn;
-}
-static bool trySetMainAppLoginItem(bool enable) {
-    return g_testSetLoginItem != nullptr && g_testSetLoginItem(enable);
-}
-static bool tryGetMainAppLoginItem(bool& outEnabled) {
-    return g_testGetLoginItem != nullptr && g_testGetLoginItem(outEnabled);
-}
-#else
-static bool trySetMainAppLoginItem(bool enable) {
-    return satellite::macos::setMainAppLoginItem(enable);
-}
-static bool tryGetMainAppLoginItem(bool& outEnabled) {
-    return satellite::macos::getMainAppLoginItem(outEnabled);
-}
+// Registers/unregisters the LaunchAgent with the user's launchd.
 static void launchctlSetLoaded(bool load, const std::string& plist) {
     // posix_spawn rather than system(): no shell, so the plist path is an
     // argument and never something to quote, and the exit status is ours to
@@ -138,11 +112,10 @@ static void launchctlSetLoaded(bool load, const std::string& plist) {
                what + " failed with exit status " + std::to_string(WEXITSTATUS(status)));
     }
 }
-#endif
 
 void setAutoStart(bool enable) {
     std::string plist = launchAgentPath();
-    if (trySetMainAppLoginItem(enable)) {
+    if (satellite::macos::setMainAppLoginItem(enable)) {
         // Remove any legacy LaunchAgent plist so upgrading from an older
         // release never double-launches Satellite on login.
         struct stat st{};
@@ -164,7 +137,7 @@ void setAutoStart(bool enable) {
 
 bool getAutoStart() {
     bool managed = false;
-    if (tryGetMainAppLoginItem(managed) && managed) return true;
+    if (satellite::macos::getMainAppLoginItem(managed) && managed) return true;
     struct stat st{};
     return stat(launchAgentPath().c_str(), &st) == 0;
 }

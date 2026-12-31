@@ -50,16 +50,4 @@ bool shouldArm(const char* compiled, const char* envOverride, bool userEnabled) 
     return haveCompiled || haveOverride;
 }
 
-std::string databaseDirFor(const std::string& configFilePath) {
-    const std::size_t cut = configFilePath.find_last_of("/\\");
-    if (cut == std::string::npos) {
-        // No directory component at all: keep it beside whatever the caller
-        // named rather than inventing an absolute path.
-        return "sentry";
-    }
-    // Reuse the separator already in the path so a Windows caller does not get
-    // a mixed one back.
-    return configFilePath.substr(0, cut + 1) + "sentry";
-}
-
 } // namespace satellite::crash

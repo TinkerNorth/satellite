@@ -43,6 +43,8 @@ class GameStreamPairing {
     using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
 
     explicit GameStreamPairing(GameStreamTrustStore& trustStore, ClockFn clockFn = {});
+    // Wipes what windows still open hold. No lock: an object being destroyed has no other user.
+    ~GameStreamPairing();
 
     // Opens a time-bounded operator PIN window (never always-live).
     bool openPinWindow(std::string pin, uint32_t ttlSec = 120);
@@ -54,8 +56,6 @@ class GameStreamPairing {
     bool isPinWindowOpen() const;
     bool isOtpWindowOpen() const;
 
-    // Checks remaining lockout seconds for a client IP (0 if not locked out).
-    uint32_t retryAfterSeconds(std::string_view clientIp) const;
     size_t trackedBackoffIpCount() const;
 
     // Phase 1 (HTTP): phrase=getservercert&salt=<16B hex>&clientcert=<hex PEM>
@@ -87,9 +87,6 @@ class GameStreamPairing {
                                   std::string_view clientCertHex, std::string_view otpProofHex,
                                   std::string_view clientSigHex);
 
-    // True when `fingerprintHex` completed Phase 4 and is awaiting Phase 5 mTLS.
-    bool isPendingMtlsFingerprint(std::string_view fingerprintHex) const;
-
     // Derives the standard Moonlight/Sunshine AES-128-ECB pairing key:
     // SHA-256(salt || pin)[0..16].
     static std::array<uint8_t, 16> derivePairingKey(const std::array<uint8_t, 16>& salt,
@@ -115,6 +112,12 @@ class GameStreamPairing {
         std::array<uint8_t, 32> clientExpectedHash{};
         int phase = 0; // 1..4
         std::chrono::steady_clock::time_point expiresAt{};
+
+        // A move copies the arrays, so each side wipes its own when it goes.
+        PendingSession() = default;
+        PendingSession(PendingSession&&) noexcept = default;
+        PendingSession& operator=(PendingSession&&) noexcept = default;
+        ~PendingSession() { wipeSecrets(); }
         void wipeSecrets() noexcept;
     };
 

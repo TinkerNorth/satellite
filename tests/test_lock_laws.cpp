@@ -41,9 +41,10 @@
 #include "platform/windows/screen/win_picture_support_adapter.h"
 #include "tray_icon.h"
 #include "vigem_adapter.h"
-#else
-#include <stdlib.h>
-#include <unistd.h>
+
+#include "fake_sound_devices.h"
+#include "fake_win_capture.h"
+#include "hermetic.h"
 #endif
 
 #ifdef __APPLE__
@@ -178,7 +179,6 @@ constexpr uint32_t MOTION_DELTA_US = 2000;
 constexpr uint8_t BATTERY_LEVEL = 80;
 constexpr uint8_t TOUCH_TRACKING_ID = 7;
 constexpr uint32_t TOUCH_MS_PER_FRAME = 8;
-constexpr uint16_t FIRST_PORT = 41000;
 constexpr uint32_t SENDER_IPV4 = 0x0100007fu;
 constexpr uint16_t GAMEPAD_DATA_MIN_LEN = 1 + INPUT_WIRE_PAYLOAD_BYTES_V1;
 constexpr double NANOS_PER_MICRO = 1000.0;
@@ -204,64 +204,6 @@ ProcessBarrierFn productionBarrier() {
 #endif
 }
 
-unsigned long processId() {
-#ifdef _WIN32
-    return static_cast<unsigned long>(GetCurrentProcessId());
-#else
-    return static_cast<unsigned long>(getpid());
-#endif
-}
-
-class ConfigSandbox {
-  public:
-    ConfigSandbox() : marker_("satellite-lock-laws-" + std::to_string(processId())) {
-#ifdef _WIN32
-        wchar_t temp[MAX_PATH];
-        const DWORD length = GetTempPathW(MAX_PATH, temp);
-        if (length == 0 || length >= MAX_PATH) return;
-        dir_ = std::filesystem::path(std::wstring(temp, length)) / marker_;
-        std::error_code ec;
-        std::filesystem::create_directories(dir_, ec);
-        if (ec) return;
-        ready_ = SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", dir_.wstring().c_str()) != 0;
-#else
-        std::string pattern = "/tmp/" + marker_ + "-XXXXXX";
-        std::vector<char> buffer(pattern.begin(), pattern.end());
-        buffer.push_back('\0');
-        const char* made = mkdtemp(buffer.data());
-        if (made == nullptr) return;
-        dir_ = made;
-        ready_ = setenv("SATELLITE_CONFIG_DIR", made, 1) == 0;
-#endif
-        ready_ = ready_ && configPath().find(marker_) != std::string::npos;
-    }
-
-    ~ConfigSandbox() {
-        std::error_code ec;
-        if (!dir_.empty()) std::filesystem::remove_all(dir_, ec);
-#ifdef _WIN32
-        SetEnvironmentVariableW(L"SATELLITE_CONFIG_DIR", nullptr);
-#else
-        unsetenv("SATELLITE_CONFIG_DIR");
-#endif
-    }
-
-    ConfigSandbox(const ConfigSandbox&) = delete;
-    ConfigSandbox& operator=(const ConfigSandbox&) = delete;
-
-    bool ready() const { return ready_; }
-
-    bool saved() const {
-        std::error_code ec;
-        return std::filesystem::exists(dir_ / "config.json", ec);
-    }
-
-  private:
-    const std::string marker_;
-    std::filesystem::path dir_;
-    bool ready_ = false;
-};
-
 struct Credentials {
     uint32_t token = 0;
     CryptoKey key{};
@@ -269,7 +211,7 @@ struct Credentials {
 
 class Dish {
   public:
-    Dish(std::string id, uint8_t seed, uint16_t port) : id_(std::move(id)), port_(port) {
+    Dish(std::string id, uint8_t seed) : id_(std::move(id)) {
         for (size_t i = 0; i < pairingKey_.size(); ++i) {
             pairingKey_[i] = static_cast<uint8_t>(seed + i);
         }
@@ -281,7 +223,7 @@ class Dish {
     const std::string& id() const { return id_; }
     std::string name() const { return "Lock law " + id_; }
     std::string ip() const { return "127.0.0.1"; }
-    uint16_t port() const { return port_; }
+    uint16_t port() const { return socket_.port(); }
     const CryptoKey& pairingKey() const { return pairingKey_; }
     std::string keyHex() const { return hexEncode(pairingKey_.data(), pairingKey_.size()); }
 
@@ -308,7 +250,7 @@ class Dish {
 
   private:
     const std::string id_;
-    const uint16_t port_;
+    const satellite::screen::test::TestSocket socket_;
     CryptoKey pairingKey_{};
     std::mutex mtx_;
     std::atomic<const Credentials*> current_{nullptr};
@@ -1063,15 +1005,14 @@ void expectTheRunReachedEverything(const std::string& phase, const LawRun& run, 
     EXPECT(run.tally().dashboardFrames.load() > 0);
 }
 
-void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& sandbox,
-                                   WorkerCalls& calls) {
-    Dish a("dish-a", 0x10, FIRST_PORT);
-    Dish b("dish-b", 0x30, FIRST_PORT + 1);
-    Dish c("dish-c", 0x50, FIRST_PORT + 2);
-    Dish d("dish-d", 0x70, FIRST_PORT + 3);
-    Dish r("dish-r", 0x90, FIRST_PORT + 4);
-    Dish l("dish-l", 0x98, FIRST_PORT + 5);
-    Dish p("dish-p", 0xA8, FIRST_PORT + 6);
+void runTheServiceOnTheMockBackend(LifecycleWatch& watch, WorkerCalls& calls) {
+    Dish a("dish-a", 0x10);
+    Dish b("dish-b", 0x30);
+    Dish c("dish-c", 0x50);
+    Dish d("dish-d", 0x70);
+    Dish r("dish-r", 0x90);
+    Dish l("dish-l", 0x98);
+    Dish p("dish-p", 0xA8);
     pairInConfig({&a, &b, &c, &r, &l, &p});
 
     LawBackend backend(watch, calls);
@@ -1214,9 +1155,10 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, const ConfigSandbox& s
     EXPECT(sessionModeEvents.load(std::memory_order_relaxed) > 0U);
     TEST("mock: the maintenance tick unplugged the pads the backend lost, under the laws");
     EXPECT(vacated > 0);
-    TEST("mock: the pairing service saved the config into the sandbox");
+    TEST("mock: the pairing service saved the config");
     EXPECT(g_configStore->flush(WAIT_LIMIT));
-    EXPECT(sandbox.saved());
+    const std::string saved = configPath();
+    EXPECT(std::filesystem::exists(std::u8string(saved.begin(), saved.end())));
     TEST("mock: an unchanged identity refresh publishes nothing, a renamed one publishes the name");
     const std::shared_ptr<const Config> settled = g_configStore->current();
     refreshPairedDeviceIdentity(b.id(), b.ip(), b.name());
@@ -1583,12 +1525,12 @@ class CheckedProvisioner : public hm::IHidMaestroProvisioner {
 };
 
 void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
-    Dish w1("dish-w1", 0xA0, FIRST_PORT + 10);
-    Dish w2("dish-w2", 0xB0, FIRST_PORT + 11);
-    Dish w3("dish-w3", 0xC0, FIRST_PORT + 12);
-    Dish w4("dish-w4", 0xD0, FIRST_PORT + 13);
-    Dish wr("dish-wr", 0xE0, FIRST_PORT + 14);
-    Dish wl("dish-wl", 0xF0, FIRST_PORT + 15);
+    Dish w1("dish-w1", 0xA0);
+    Dish w2("dish-w2", 0xB0);
+    Dish w3("dish-w3", 0xC0);
+    Dish w4("dish-w4", 0xD0);
+    Dish wr("dish-wr", 0xE0);
+    Dish wl("dish-wl", 0xF0);
     pairInConfig({&w1, &w2, &w3, &w4, &wr, &wl});
 
     FakeHelper fake;
@@ -1673,6 +1615,8 @@ void runTheServiceOnTheWindowsBackends(LifecycleWatch& watch) {
             nestedCount(beforeRun, "service.topology", "hidmaestro.helper");
 
         expectTheRunReachedEverything("windows", run, false);
+        TEST("windows: the pointer's moves went all the way to SendInput");
+        EXPECT(satellite::test::injectedInputs() > 0);
         TEST("windows: the helper client connected once, in the background, to an in-process "
              "helper over a real pipe");
         EXPECT_EQ(connects.load(), 1);
@@ -1998,8 +1942,7 @@ void runTheScreen() {
     // catalogVersion from ThreadRole::HttpClient while streaming to verify library.cache is a
     // strict leaf mutex never nested with screen.state or touched by hot threads.
     const std::filesystem::path artTmpDir =
-        std::filesystem::temp_directory_path() /
-        ("satellite-lock-laws-art-" + std::to_string(processId()));
+        std::filesystem::temp_directory_path() / "satellite-lock-laws-art";
     std::error_code artEc;
     std::filesystem::remove_all(artTmpDir, artEc);
     std::filesystem::create_directories(artTmpDir, artEc);
@@ -2260,7 +2203,6 @@ void runTheGameStream() {
     // Exercise the live GameStreamControlServer UDP loop on ThreadRole::GameStreamControl.
     const uint16_t ctrlPort = adapter.host().controlPort();
     EXPECT(ctrlPort != 0U);
-    netInit();
     const SOCKET cliSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     EXPECT(cliSock != INVALID_SOCKET);
     if (cliSock != INVALID_SOCKET) {
@@ -2528,57 +2470,58 @@ void runTheLinuxScreenPorts() {
 void runTheWindowsScreenPorts() {
     using namespace satellite::screen;
     using namespace satellite::screen::win;
-    struct NullPictureSink final : IPictureSink {
-        std::optional<PictureOrder> takeOrder(bool) noexcept override { return std::nullopt; }
-        void onPicture(const EncodedPicture&) noexcept override {}
-        void onCannot() noexcept override {}
-        void onLeftOut() noexcept override {}
-        void onBlocked(bool) noexcept override {}
-        void onFailed(PictureStage, int64_t) noexcept override {}
-    };
-    struct NullSoundSink final : ISoundSink {
-        void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {}
+    struct CountingSoundSink final : ISoundSink {
+        std::atomic<int> blocks{0};
+        void onSound(PcSoundBlock, std::chrono::steady_clock::time_point) noexcept override {
+            blocks++;
+        }
         void onSoundFailed(int64_t) noexcept override {}
     };
 
     TEST("windows picture law: unified WinPictureSupportAdapter + WinDisplayCaptureHub + "
          "WinEncodePipeline probe and run without locking ScreenPicture");
-    NullPictureSink picSink;
     WinPictureSupportAdapter supportAdapter(nullptr, nullptr);
     supportAdapter.setChangeCallback([] {});
     (void)supportAdapter.support();
     (void)probeWindowsEncodeAdapters();
 
-    WinDisplayCaptureHub hub;
+    const auto screen = std::make_shared<win::test::CaptureScript>();
+    screen->disp = win::test::makeDefaultDisplay();
+    WinDisplayCaptureHub hub(nullptr, {}, {},
+                             std::make_unique<win::test::FakeWinCaptureSource>(screen));
     DisplayCaptureHubStart hubSpec;
     hubSpec.sourceId = "primary";
     hubSpec.cursorChannel = true;
-    std::string hubErr;
-    if (hub.start(hubSpec, hubErr)) {
-        WinEncodePipeline pipe;
-        EncodePipelineStart pipeSpec;
-        pipeSpec.video.codec = VideoCodec::H264;
-        pipeSpec.video.width = 640U;
-        pipeSpec.video.height = 360U;
-        pipeSpec.video.fps = 30U;
-        pipeSpec.video.cursorChannel = true;
-        std::string pipeErr;
-        if (pipe.start(hub, pipeSpec, picSink, pipeErr)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
-            pipe.stop();
-        }
-        hub.stop();
+    std::string error;
+    EXPECT_TELLING(hub.start(hubSpec, error), error);
+    win::test::FakeWinEncoderFactory encoders(std::make_shared<win::test::EncoderScript>());
+    win::test::RecordingSink pictures;
+    WinEncodePipeline pipe(&encoders);
+    EncodePipelineStart pipeSpec;
+    pipeSpec.video = {VideoCodec::H264, 1920U, 1080U, 60U};
+    pipeSpec.video.cursorChannel = true;
+    EXPECT_TELLING(pipe.start(hub, pipeSpec, pictures, error), error);
+    for (uint32_t shown = 1U; shown <= 5U; ++shown) {
+        screen->pushDxgi(win::test::makeDxgiFrame(true));
+        EXPECT(waitFor([&pictures, shown] { return pictures.pictures >= shown; }));
     }
+    pipe.stop();
+    hub.stop();
 
-    TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker");
-    NullSoundSink sndSink;
-    WasapiSoundPort sound;
-    sound.setChangeCallback([] {});
-    (void)sound.support();
-    if (sound.start(sndSink).started) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    TEST("windows sound law: WasapiSoundPort probes and runs without locking AudioWorker, through "
+         "the virtual speakers it makes the default meanwhile");
+    satellite::test::FakeSoundDevices devices;
+    {
+        CountingSoundSink sink;
+        WasapiSoundPort sound;
+        sound.setChangeCallback([] {});
+        EXPECT(sound.support().reason == SoundReason::None);
+        EXPECT(sound.start(sink).started);
+        EXPECT(devices.isDefault(devices.virtualSpeakers));
+        EXPECT(waitFor([&sink] { return sink.blocks > 5; }));
         sound.stop();
     }
+    EXPECT(devices.isDefault(devices.speakers));
 }
 #endif
 
@@ -2752,14 +2695,7 @@ int main() {
             std::cerr << "sodium_init failed\n";
             return 1;
         }
-        ConfigSandbox sandbox;
-        if (!sandbox.ready()) {
-            std::cerr
-                << "configPath() could not be pointed at a sandbox directory; refusing to run "
-                   "anything that saves the config\n";
-            return 1;
-        }
-
+        EXPECT(netInit());
         lockstats::reset();
         TEST("logger law: the log writer starts");
         EXPECT(logWriter().start(std::make_unique<DiscardingLogSink>()));
@@ -2768,7 +2704,7 @@ int main() {
 #ifdef _WIN32
         timeBeginPeriod(1);
 #endif
-        runTheServiceOnTheMockBackend(watch, sandbox, calls);
+        runTheServiceOnTheMockBackend(watch, calls);
         runTheScreen();
         runTheCastSender();
         runTheGameStream();

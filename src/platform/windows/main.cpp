@@ -20,6 +20,7 @@
 #include "platform/windows/win_clipboard_bridge.h"
 #include "pointer_inject.h"
 #include "process_barrier.h"
+#include "run_entry.h"
 #include "shell_integration.h"
 #include "toast.h"
 #include "tray.h"
@@ -34,7 +35,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -223,11 +223,7 @@ static bool g_installDefaultsApplied = false;
 // On first run (no JSON yet) seed autostart from the registry so the
 // installer's task selection survives; the JSON is authoritative after that.
 Config loadConfigSeedingAutostart() {
-    bool firstRun = false;
-    {
-        std::ifstream probe(configPath());
-        firstRun = !probe.is_open();
-    }
+    const bool firstRun = !configExists();
     Config cfg = loadConfig();
     if (firstRun) cfg.autoStart = getAutoStart();
     return cfg;
@@ -311,7 +307,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
 
     crash::init(g_configStore->current()->crashReporting, lifecycle::sentryDir());
     lifecycle::rearmCrashFilterChain();
-    lifecycle::reconcileAutoStart();
+    lifecycle::reconcileAutoStart(g_configStore->current()->autoStart);
 
     lifecycle::startFileLogger(lifecycle::logDir());
     if (g_installDefaultsApplied) {

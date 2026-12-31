@@ -63,6 +63,9 @@ function Get-ArpKey {
     foreach ($k in $arpCandidates) { if (Test-Path $k) { return $k } }
     return $null
 }
+if (Get-ArpKey) {
+    throw 'Satellite is installed on this PC. The setup under test would take its place, close it, and remove it at the end; run this where there is none.'
+}
 
 $Setup = (Resolve-Path $Setup).Path
 if (-not $WorkRoot) { $WorkRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP } }

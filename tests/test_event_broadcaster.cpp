@@ -29,12 +29,13 @@ constexpr auto TICK_PERIOD = 5ms;
 constexpr auto NO_TICKS = 1h;
 constexpr auto NOT_YET = 60ms;
 constexpr auto WAIT_LIMIT = 10s;
-constexpr auto IDLE_SETTLE = 40ms;
-constexpr auto IDLE_WATCH = 60ms;
+constexpr int IDLE_PERIODS = 13;
 
 EventBroadcasterOptions manual() { return EventBroadcasterOptions{STREAM_CAP, NO_TICKS, false}; }
 
-EventBroadcasterOptions timed() { return EventBroadcasterOptions{STREAM_CAP, TICK_PERIOD, true}; }
+EventBroadcasterOptions timed(std::chrono::milliseconds period = TICK_PERIOD) {
+    return EventBroadcasterOptions{STREAM_CAP, period, true};
+}
 
 #ifdef SATELLITE_LOCK_STATS
 bool onBackgroundRole() { return currentThreadRole() == ThreadRole::Background; }
@@ -244,6 +245,7 @@ void testTheThreadBuildsOncePerPeriodForAnyNumberOfStreams() {
          "role holding no lock, and never waits for a stream that does not read");
     CountingBuild build(true);
     EventBroadcaster hub([&build] { return build(); }, timed());
+    const Clock::time_point began = Clock::now();
     const std::unique_ptr<Subscription> stalled = hub.subscribe();
     EXPECT(stalled != nullptr);
 
@@ -260,38 +262,53 @@ void testTheThreadBuildsOncePerPeriodForAnyNumberOfStreams() {
         });
     }
     for (std::thread& viewer : viewers) viewer.join();
+    const int builds = build.builds();
+    const auto periodsBegun = (Clock::now() - began) / TICK_PERIOD + 1;
 
     EXPECT_EQ(delivered.load(), (STREAM_COUNT - 1) * FRAMES_EACH);
-    EXPECT(build.builds() >= FRAMES_EACH);
-    EXPECT(build.builds() * 2 < delivered.load());
+    EXPECT(builds >= FRAMES_EACH);
+    EXPECT_TELLING(builds <= periodsBegun, builds << " builds in " << periodsBegun << " periods");
     EXPECT_EQ(build.lockHeld(), 0);
     EXPECT_EQ(build.wrongRole(), 0);
     hub.close();
 }
 
-void testTheThreadIdlesWhenTheLastStreamLeaves() {
-    TEST("the broadcaster thread stops building when the last stream leaves, and builds a fresh "
-         "frame at once for the next one");
+void testTheThreadStopsBuildingWhenTheLastStreamLeaves() {
+    TEST("the broadcaster thread stops building when the last stream leaves");
     CountingBuild build(true);
     EventBroadcaster hub([&build] { return build(); }, timed());
-    {
+    std::unique_ptr<Subscription> stream = hub.subscribe();
+    EXPECT(stream != nullptr);
+    if (!stream) return;
+    EXPECT(stream->next() != nullptr);
+    stream.reset();
+    // One build may have been under way as the stream left.
+    const int atMost = build.builds() + 1;
+
+    // Another broadcaster counts the periods that go by meanwhile, a frame for each.
+    CountingBuild beats;
+    EventBroadcaster metronome([&beats] { return beats(); }, timed());
+    const std::unique_ptr<Subscription> beat = metronome.subscribe();
+    EXPECT(beat != nullptr);
+    for (int period = 0; beat && period < IDLE_PERIODS; ++period) beat->next();
+    EXPECT(build.builds() <= atMost);
+    metronome.close();
+    hub.close();
+}
+
+void testTheThreadBuildsAFreshFrameAtOnceForTheNextStream() {
+    TEST("the first stream after an idle spell is built a fresh frame at once, however long the "
+         "period, and that one only");
+    CountingBuild build(true);
+    EventBroadcaster hub([&build] { return build(); }, timed(NO_TICKS));
+    for (const char* frame : {"frame-1", "frame-2"}) {
         const std::unique_ptr<Subscription> stream = hub.subscribe();
         EXPECT(stream != nullptr);
         if (!stream) return;
-        EXPECT(stream->next() != nullptr);
+        EXPECT_EQ(text(stream->next()), std::string(frame));
     }
-    std::this_thread::sleep_for(IDLE_SETTLE);
-    const int settled = build.builds();
-    std::this_thread::sleep_for(IDLE_WATCH);
-    EXPECT_EQ(build.builds(), settled);
-
-    const std::unique_ptr<Subscription> again = hub.subscribe();
-    EXPECT(again != nullptr);
-    if (!again) return;
-    PendingNext fresh(*again);
-    EXPECT(fresh.waitDone(WAIT_LIMIT));
-    EXPECT_EQ(text(fresh.frame()), "frame-" + std::to_string(settled + 1));
     hub.close();
+    EXPECT_EQ(build.builds(), 2);
 }
 
 #ifdef SATELLITE_LOCK_STATS
@@ -336,7 +353,8 @@ int main() {
         testCloseWakesBlockedStreamsAndRefusesNewOnes();
         testAStreamOutlivingTheBroadcasterIsHarmless();
         testTheThreadBuildsOncePerPeriodForAnyNumberOfStreams();
-        testTheThreadIdlesWhenTheLastStreamLeaves();
+        testTheThreadStopsBuildingWhenTheLastStreamLeaves();
+        testTheThreadBuildsAFreshFrameAtOnceForTheNextStream();
 #ifdef SATELLITE_LOCK_STATS
         testTheFrameLockNestsWithNothing();
 #endif
