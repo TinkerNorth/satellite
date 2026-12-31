@@ -6,10 +6,12 @@
 // rumble callback. Everything else in the suite fakes this layer; this test
 // is the only place the adapter meets an actual kernel.
 //
-// Requirements: a writable /dev/uinput AND permission to open the created
+// The pads, the mouse and the keyboard are real, and a desktop takes them for
+// the person's own, so the test runs only for whoever wants them (hermetic.h):
+// CI does. It needs a writable /dev/uinput AND permission to open the created
 // /dev/input/event* nodes (root, or an input-group user with a udev rule).
-// When either is missing the test exits 77 — wired to SKIP_RETURN_CODE so
-// ctest reports "skipped", never a silent pass. CI runs it via sudo.
+// Otherwise it exits 77 — wired to SKIP_RETURN_CODE so ctest reports "skipped",
+// never a silent pass. CI runs it via sudo.
 #include "../src/core/gamepad_backend.h"
 #include "../src/platform/linux/gamepad_adapter.h"
 
@@ -33,6 +35,7 @@
 #include <string>
 #include <thread>
 
+#include "hermetic.h"
 #include "test_util.h"
 
 // Kernel ABI values, absent from headers older than the grip keys (Ubuntu
@@ -176,6 +179,10 @@ bool waitFor(const std::atomic<bool>& flag, int deadlineMs) {
 int main() {
     return satellite::test::runMain("test_uinput_smoke", []() -> int {
         std::cout << "Running uinput smoke test...\n\n";
+        if (!satellite::test::mayMakeDevices()) {
+            std::cout << "SKIP: nobody asked for real devices (SATELLITE_TEST_REAL_DEVICES)\n";
+            return kSkipExitCode;
+        }
 
         const BackendStatus status = probeBackend();
         if (!status.available) {

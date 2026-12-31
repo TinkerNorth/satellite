@@ -131,6 +131,14 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      # The tests above switch no device of the PC. This one makes two of its own, to see what Windows
+      # says when they go and come back. This runner is nobody's.
+      - name: Probe Plug and Play with real devices
+        env:
+          SATELLITE_TEST_REAL_DEVICES: "1"
+        shell: msys2 {0}
+        run: build/test_windows_devnode_probe.exe
+
       # tests/hermetic.h keeps every test out of the account it runs in. In the tests' own shell,
       # and before anything below starts a Satellite, which does write there.
       - name: The tests left nothing in this account

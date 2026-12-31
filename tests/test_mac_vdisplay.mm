@@ -15,7 +15,7 @@
 #include "platform/macos/screen/mac_sound_port.h"
 #include "platform/macos/screen/mac_vdisplay.h"
 #include "fake_mac_displays.h"
-#include "test_env.h"
+#include "hermetic.h"
 #include "test_util.h"
 
 #include <atomic>
@@ -226,8 +226,8 @@ void testWhatTheSystemRefuses() {
 
 void testRealMonitor() {
     TEST("CI: this macOS adds a real monitor");
-    if (!satellite::test::environmentValue("SATELLITE_TEST_REAL_DISPLAY")) {
-        std::cout << "  NOTE: only CI asks for a real monitor (SATELLITE_TEST_REAL_DISPLAY)\n";
+    if (!satellite::test::mayMakeDevices()) {
+        std::cout << "  NOTE: only CI asks for a real monitor (SATELLITE_TEST_REAL_DEVICES)\n";
         return;
     }
     MacVirtualDisplayPort port;

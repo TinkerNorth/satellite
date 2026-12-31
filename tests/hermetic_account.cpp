@@ -43,8 +43,8 @@ void require(bool done, const char* what) {
 
 // All a test program is told of the person's environment: what the system needs to run one, and
 // what CI and a sanitizer ask of a test.
-constexpr std::array<std::string_view, 7> KEPT = {"PATH",       "LANG",   "LC_ALL",        "TERM",
-                                                  "SystemRoot", "windir", "GITHUB_ACTIONS"};
+constexpr std::array<std::string_view, 6> KEPT = {"PATH", "LANG",       "LC_ALL",
+                                                  "TERM", "SystemRoot", "windir"};
 constexpr std::array<std::string_view, 7> KEPT_FAMILIES = {
     "SATELLITE_TEST_", "ASAN_", "LSAN_", "TSAN_", "UBSAN_", "LLVM_PROFILE_", "GCOV_"};
 

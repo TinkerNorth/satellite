@@ -23,6 +23,11 @@ const std::filesystem::path& ownFolder();
 // The calls that end the run for what they would do to the PC. test_hermetic_refusals tries each.
 std::vector<std::string> refusals();
 
+// Whether whoever runs the program wants real devices on this PC, such as a monitor or a
+// controller: SATELLITE_TEST_REAL_DEVICES. CI does, on a runner that is nobody's, for the tests
+// that need them.
+bool mayMakeDevices();
+
 // The mouse, key and touch events the program has injected so far. They went nowhere.
 uint64_t injectedInputs() noexcept;
 

@@ -2767,10 +2767,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     # Real-kernel uinput smoke test: plugs virtual pads through the production
     # adapter and reads them back from /dev/input as a game would, including
-    # the FF_RUMBLE upload → rumble-callback round trip. Needs a writable
-    # /dev/uinput plus permission to open the created event nodes; exits 77
-    # when either is missing so ctest reports "skipped" (CI runs it via sudo
-    # after `modprobe uinput`, dev machines without the module skip cleanly).
+    # the FF_RUMBLE upload → rumble-callback round trip. A desktop takes them for
+    # the person's own, so it waits to be asked (SATELLITE_TEST_REAL_DEVICES) and
+    # exits 77 until then, which ctest reports as "skipped". CI asks, via sudo
+    # after `modprobe uinput`: it needs a writable /dev/uinput plus permission
+    # to open the created event nodes.
     add_executable(test_uinput_smoke
         tests/test_uinput_smoke.cpp
     )
@@ -3116,8 +3117,9 @@ if(WIN32)
 endif()
 
 # The Plug and Play behaviour the helper's device watch reads, probed with two
-# software devices and no HIDMaestro driver. It needs elevation: elsewhere it
-# skips, and on GitHub Actions a skip fails.
+# software devices and no HIDMaestro driver. They are real, so it skips until it
+# is asked (SATELLITE_TEST_REAL_DEVICES), as CI and scripts/hardware-selftest.ps1
+# do, and then needs elevation.
 if(WIN32)
     satellite_add_pure_test(test_win_registry tests/test_win_registry.cpp)
     satellite_add_pure_test(test_windows_devnode_probe tests/test_windows_devnode_probe.cpp)

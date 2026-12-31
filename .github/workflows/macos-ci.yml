@@ -110,7 +110,7 @@ jobs:
       # monitor is ended (tests/hermetic_desktop.cpp). This desktop is nobody's.
       - name: Add a real monitor
         env:
-          SATELLITE_TEST_REAL_DISPLAY: "1"
+          SATELLITE_TEST_REAL_DEVICES: "1"
         run: build/test_mac_vdisplay
 
       # tests/hermetic.h keeps every test out of the account it runs in. Before anything below

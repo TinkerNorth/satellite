@@ -44,9 +44,15 @@ uint64_t injectedInputs() noexcept { return injected.load(std::memory_order_rela
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace satellite::test {
+
+// Not from the C library, which may not have been started yet.
+bool mayMakeDevices() {
+    return GetEnvironmentVariableW(L"SATELLITE_TEST_REAL_DEVICES", nullptr, 0) != 0;
+}
 
 namespace {
 
@@ -189,8 +195,14 @@ constexpr std::array REFUSED = {
 // On x64 the caller cleans up after a call, so one that takes nothing can stand in for any.
 template <size_t WHICH> void refuseCall() { refuse(REFUSED[WHICH].act, REFUSED[WHICH].function); }
 
+template <size_t WHICH> void refuseOne() {
+    const Refused& refused = REFUSED[WHICH];
+    if (mayMakeDevices() && std::string_view(refused.function) == "CM_Enable_DevNode") return;
+    replaceImport(refused.module, refused.function, &refuseCall<WHICH>);
+}
+
 template <size_t... WHICH> void refuseCalls(std::index_sequence<WHICH...> /*all*/) {
-    (replaceImport(REFUSED[WHICH].module, REFUSED[WHICH].function, &refuseCall<WHICH>), ...);
+    (refuseOne<WHICH>(), ...);
 }
 
 decltype(&::GetProcAddress) realFind = nullptr;
@@ -312,6 +324,12 @@ SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 #include <unistd.h>
 
 #include <csignal>
+#ifdef __linux__
+#include <linux/uinput.h>
+#include <sys/ioctl.h>
+
+#include <cstdarg>
+#endif
 #ifdef __APPLE__
 #include <libproc.h>
 #include <objc/runtime.h>
@@ -324,6 +342,8 @@ SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 #endif
 
 namespace satellite::test {
+
+bool mayMakeDevices() { return environmentValue("SATELLITE_TEST_REAL_DEVICES").has_value(); }
 
 namespace {
 
@@ -420,12 +440,10 @@ template <size_t... WHICH> void refuseMethods(std::index_sequence<WHICH...> /*al
     if (lookUp == nullptr || classOf == nullptr || selector == nullptr || replace == nullptr) {
         return;
     }
-    // CI asks for a real one, on a runner whose desktop is nobody's.
-    const bool mayAddMonitors = environmentValue("SATELLITE_TEST_REAL_DISPLAY").has_value();
     const auto refuseOne = [&](const RefusedMethod& refused, IMP standIn) {
         const Class type = lookUp(refused.type);
         if (type == nullptr) return;
-        if (mayAddMonitors && std::string_view(refused.type) == "CGVirtualDisplay") return;
+        if (mayMakeDevices() && std::string_view(refused.type) == "CGVirtualDisplay") return;
         const Class answers = refused.isOfClass ? classOf(reinterpret_cast<id>(type)) : type;
         replace(answers, selector(refused.method), standIn, "@@:");
     };
@@ -465,6 +483,9 @@ StartedPrograms::~StartedPrograms() { recorder = nullptr; }
 std::vector<std::string> refusals() {
     std::vector<std::string> names = {"posix_spawn", "posix_spawnp", "execv",  "execvp",
                                       "execve",      "execl",        "execlp", "kill"};
+#ifdef __linux__
+    names.emplace_back("UI_DEV_CREATE");
+#endif
 #ifdef __APPLE__
     names.insert(names.end(), {"AudioHardwareCreateProcessTap", "IOPMSleepSystem"});
     for (const RefusedMethod& refused : REFUSED_METHODS) names.push_back(nameOf(refused));
@@ -512,6 +533,20 @@ int kill(pid_t pid, int sig) {
     }
     return satellite::test::realKill(pid, sig);
 }
+
+#ifdef __linux__
+int ioctl(int fd, unsigned long request, ...) {
+    if (request == UI_DEV_CREATE && !satellite::test::mayMakeDevices()) {
+        refuse("make a controller, a mouse or a keyboard", "UI_DEV_CREATE");
+    }
+    va_list more;
+    va_start(more, request);
+    void* const argument = va_arg(more, void*); // one, of whatever type, as the system's reads it
+    va_end(more);
+    static auto* const real = satellite::test::systems(&::ioctl, "ioctl");
+    return real(fd, request, argument);
+}
+#endif
 
 #ifdef __APPLE__
 // CoreGraphics', CoreAudio's and IOKit's, whose headers a test program does without.

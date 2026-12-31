@@ -37,6 +37,10 @@
 
 extern char** environ;
 #endif
+#ifdef __linux__
+#include <linux/uinput.h>
+#include <sys/ioctl.h>
+#endif
 #ifdef __APPLE__
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -293,6 +297,9 @@ constexpr std::array DESKTOP = std::to_array<Act>({
     {"execlp", [] { return int64_t{execlp(nothing, nothing, static_cast<char*>(nullptr))}; }},
     {"a child that starts one", &letAChildTry},
     {"kill", [] { return int64_t{kill(getppid(), SIGURG)}; }}, // which a program ignores
+#ifdef __linux__
+    {"UI_DEV_CREATE", [] { return int64_t{ioctl(-1, UI_DEV_CREATE)}; }},
+#endif
 #ifdef __APPLE__
     {"AudioHardwareCreateProcessTap",
      [] { return int64_t{AudioHardwareCreateProcessTap(nullptr, nullptr)}; }},

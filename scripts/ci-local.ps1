@@ -28,7 +28,8 @@
 
     CI-only, with the reason: the MSVC lane's CFG/CET dumpbin read-back and
     the UIAccess compile check (they need the runner's Visual Studio layout;
-    -WithMsvc runs the rest of that lane), and
+    -WithMsvc runs the rest of that lane), the Plug and Play probe (it makes
+    real devices, elevated; scripts/hardware-selftest.ps1 runs it), and
     scripts/check-tests-left-nothing.sh (it reads an account that never ran a
     Satellite). The Linux/macOS equivalent is scripts/ci-local.sh.
 

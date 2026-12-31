@@ -97,14 +97,15 @@ jobs:
           scripts/check-tests-left-nothing.sh --self-test
           scripts/check-tests-left-nothing.sh
 
-      # The unprivileged ctest pass above skips uinput_smoke (it cannot open
-      # the event nodes it creates). This lane runs the binary directly as
-      # root so a skip (module missing, node never appearing) fails loudly
-      # instead of masquerading as coverage.
+      # The ctest pass above skips uinput_smoke: its devices are real, so it
+      # waits to be asked, and as root, or it cannot open the event nodes it
+      # creates. This runner is nobody's. The binary runs directly, so a skip
+      # (module missing, node never appearing) fails loudly instead of
+      # masquerading as coverage.
       - name: uinput smoke test (real kernel, as root)
         run: |
           sudo modprobe uinput
-          sudo build/test_uinput_smoke
+          sudo env SATELLITE_TEST_REAL_DEVICES=1 build/test_uinput_smoke
 
       - name: Verify binary links against AppIndicator
         run: |

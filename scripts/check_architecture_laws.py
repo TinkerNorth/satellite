@@ -325,7 +325,7 @@ PC_CALLS = tuple(
     """
     SetDisplayConfig ChangeDisplaySettingsA ChangeDisplaySettingsW ChangeDisplaySettingsExA
     ChangeDisplaySettingsExW CM_Enable_DevNode CM_Disable_DevNode CM_Request_Device_EjectW
-    CM_Get_Device_Interface_List_SizeW SwDeviceCreate DiInstallDriverW
+    CM_Get_Device_Interface_List_SizeW SwDeviceCreate DiInstallDriverW UI_DEV_CREATE
     SendInput keybd_event mouse_event SetCursorPos ClipCursor BlockInput InjectTouchInput
     CreateSyntheticPointerDevice RegisterHotKey CreateMutexA CreateMutexW
     OpenClipboard MessageBoxA MessageBoxW TrackPopupMenu Shell_NotifyIconA Shell_NotifyIconW

@@ -3,8 +3,10 @@
 // Probes the Windows Plug and Play behaviour the HIDMaestro helper's device
 // watch builds on, with two software devices (SwDeviceCreate) shaped like a
 // HIDMaestro pad: a parent and a child below it. No HIDMaestro driver is
-// involved. It needs an elevated process; it skips (77) when it cannot run,
-// except on GitHub Actions, where skipping is a failure.
+// involved. The devices are real, so it skips (77) unless whoever runs it wants
+// them (hermetic.h): CI does, and scripts/hardware-selftest.ps1. Then it needs an
+// elevated process, and fails without one.
+#include "hermetic.h"
 #include "test_util.h"
 
 #include <winsock2.h>
@@ -91,12 +93,6 @@ Api resolveApi() {
 bool underWine() {
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     return ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
-}
-
-bool onGitHubActions() {
-    char value[8] = {};
-    const DWORD length = GetEnvironmentVariableA("GITHUB_ACTIONS", value, sizeof(value));
-    return length < sizeof(value) && std::string(value, length) == "true";
 }
 
 bool tokenElevated(HANDLE token) {
@@ -759,10 +755,8 @@ void cleanUp(Probe& p) {
     }
 }
 
-int skipOrFail(const char* why) {
+int cannotRun(const char* why) {
     std::cout << "windows_devnode_probe: cannot run: " << why << "\n";
-    if (!onGitHubActions()) return SKIPPED;
-    std::cout << "windows_devnode_probe: GitHub Actions runs this probe, so a skip there fails\n";
     return 1;
 }
 
@@ -814,12 +808,17 @@ int runProbe(Probe& p) {
 
 int main() {
     return satellite::test::runMain("windows_devnode_probe", []() -> int {
-        const Api api = resolveApi();
-        if (underWine()) return skipOrFail("Wine has no Plug and Play manager to probe");
-        if (!api.complete()) {
-            return skipOrFail("cfgmgr32 lacks SwDeviceCreate or CM_Register_Notification");
+        if (!satellite::test::mayMakeDevices()) {
+            std::cout << "windows_devnode_probe: nobody asked for real devices "
+                         "(SATELLITE_TEST_REAL_DEVICES)\n";
+            return SKIPPED;
         }
-        if (!processElevated()) return skipOrFail("software devices need an elevated process");
+        const Api api = resolveApi();
+        if (underWine()) return cannotRun("Wine has no Plug and Play manager to probe");
+        if (!api.complete()) {
+            return cannotRun("cfgmgr32 lacks SwDeviceCreate or CM_Register_Notification");
+        }
+        if (!processElevated()) return cannotRun("software devices need an elevated process");
 
         Probe probe;
         probe.api = api;
