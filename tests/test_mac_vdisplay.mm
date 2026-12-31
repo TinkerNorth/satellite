@@ -235,10 +235,9 @@ void testRealMonitor() {
     const VirtualDisplayState started = port.startVirtualDisplay(fullHd(), err);
     std::cout << "  CGVirtualDisplay start: active=" << started.active
               << " id=" << started.displayId << " err='" << err << "'\n";
-    if (started.active) {
-        EXPECT(started.displayId.starts_with("disp:"));
-        EXPECT(port.isOwnVirtualDisplay(port.activeDisplayId()));
-    }
+    EXPECT_TELLING(started.active, err);
+    EXPECT(started.displayId.starts_with("disp:"));
+    EXPECT(port.isOwnVirtualDisplay(port.activeDisplayId()));
     port.stopVirtualDisplay();
     EXPECT_EQ(port.activeDisplayId(), 0U);
 }
