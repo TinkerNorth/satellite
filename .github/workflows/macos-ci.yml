@@ -104,7 +104,9 @@ jobs:
       # tests/hermetic.h keeps every test out of the account it runs in. Before anything below
       # starts a Satellite, which does write there.
       - name: The tests left nothing in this account
-        run: scripts/check-tests-left-nothing.sh
+        run: |
+          scripts/check-tests-left-nothing.sh --self-test
+          scripts/check-tests-left-nothing.sh
 
       - name: Verify .app bundle layout
         run: |

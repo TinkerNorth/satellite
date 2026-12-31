@@ -123,7 +123,9 @@ jobs:
       # and before anything below starts a Satellite, which does write there.
       - name: The tests left nothing in this account
         shell: msys2 {0}
-        run: scripts/check-tests-left-nothing.sh
+        run: |
+          scripts/check-tests-left-nothing.sh --self-test
+          scripts/check-tests-left-nothing.sh
 
       - name: Verify satellite.exe was produced
         run: |

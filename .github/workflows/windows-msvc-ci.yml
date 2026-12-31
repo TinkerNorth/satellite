@@ -148,7 +148,9 @@ jobs:
       # starts a Satellite, which does write there.
       - name: The tests left nothing in this account
         shell: bash
-        run: scripts/check-tests-left-nothing.sh
+        run: |
+          scripts/check-tests-left-nothing.sh --self-test
+          scripts/check-tests-left-nothing.sh
 
       - name: Verify satellite.exe was produced
         shell: pwsh
