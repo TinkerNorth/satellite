@@ -5,13 +5,14 @@
 //
 // Hermeticity: homeDir() reads $HOME first, so every test runs with HOME
 // redirected into a per-test tmpdir (config and LaunchAgents plist land
-// there). launchctl registration is compiled out under
-// SATELLITE_BUILD_TESTS (see config.cpp) — `launchctl load -w` would mutate
-// the real user's launchd override database, which no file snapshot restores.
+// there). What launchctl would be told is written down instead
+// (StartedPrograms): `launchctl load -w` would mutate the real user's launchd
+// override database, which no file snapshot restores.
 // PIN rotation uses the backdateClockForTest seam, never sleeps.
 #include "../src/core/log_rotation.h"
 #include "../src/platform/macos/config.h"
 #include "../src/platform/macos/crypto.h"
+#include "../src/platform/macos/login_item.h"
 #include "../src/platform/posix/file_log.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -30,6 +31,7 @@
 #include <system_error>
 #include <vector>
 
+#include "hermetic.h"
 #include "private_files_cases.h"
 #include "test_util.h"
 
@@ -266,8 +268,35 @@ static void testLoadConfigMissingFile() {
     EXPECT_EQ(c.discoveryBroadcastEnabled, true);
 }
 
+// The login item of a signed Satellite.app, in the place of the system's (login_item.mm), which a
+// test's program has none of.
+static struct {
+    bool isThere = false;
+    bool isOn = false;
+    int timesSet = 0;
+} loginItem;
+
+bool satellite::macos::setMainAppLoginItem(bool enable) {
+    if (!loginItem.isThere) return false;
+    loginItem.isOn = enable;
+    loginItem.timesSet++;
+    return true;
+}
+
+bool satellite::macos::getMainAppLoginItem(bool& outEnabled) {
+    if (loginItem.isThere) outEnabled = loginItem.isOn;
+    return loginItem.isThere;
+}
+
+static std::string linesOf(const satellite::test::StartedPrograms& started) {
+    std::string lines;
+    for (const std::string& line : started.lines) lines += line + "\n";
+    return lines;
+}
+
 static void testAutoStartEnable() {
     TempHome tmp;
+    const satellite::test::StartedPrograms started;
     std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
 
     TEST("getAutoStart: false on a clean profile");
@@ -275,8 +304,9 @@ static void testAutoStartEnable() {
 
     setAutoStart(true);
 
-    TEST("setAutoStart(true): creates the LaunchAgent plist");
+    TEST("setAutoStart(true): creates the LaunchAgent plist, and launchd is told of it");
     EXPECT(fileExists(plist));
+    EXPECT_EQ(linesOf(started), "/bin/launchctl load -w " + plist + "\n");
 
     TEST("getAutoStart: true after enable");
     EXPECT_EQ(getAutoStart(), true);
@@ -302,14 +332,18 @@ static void testAutoStartEnable() {
 static void testAutoStartDisable() {
     TempHome tmp;
     std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
-
-    setAutoStart(true);
+    {
+        const satellite::test::StartedPrograms started;
+        setAutoStart(true);
+    }
     EXPECT(fileExists(plist));
 
+    const satellite::test::StartedPrograms started;
     setAutoStart(false);
 
-    TEST("setAutoStart(false): removes the plist");
+    TEST("setAutoStart(false): removes the plist, and launchd is told");
     EXPECT(!fileExists(plist));
+    EXPECT_EQ(linesOf(started), "/bin/launchctl unload -w " + plist + "\n");
 
     TEST("getAutoStart: false after disable");
     EXPECT_EQ(getAutoStart(), false);
@@ -317,6 +351,7 @@ static void testAutoStartDisable() {
 
 static void testAutoStartIdempotent() {
     TempHome tmp;
+    const satellite::test::StartedPrograms started;
     TEST("setAutoStart(false): no-op when not previously enabled");
     setAutoStart(false);
     EXPECT_EQ(getAutoStart(), false);
@@ -568,67 +603,35 @@ static void testNarrowPrivateFiles() {
 
 static void testAutoStartLegacyPlistUpgradeWithManagedLoginItem() {
     TempHome tmp;
+    const satellite::test::StartedPrograms started;
     const std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
-
-    struct FakeSmState {
-        bool enabled = false;
-        int setCalls = 0;
-    };
-    static FakeSmState fake{};
-    fake = FakeSmState{};
-
-    struct HookGuard {
-        HookGuard() {
-            setMainAppLoginItemHooksForTest(
-                [](bool enable) {
-                    fake.enabled = enable;
-                    fake.setCalls++;
-                    return true;
-                },
-                [](bool& outEnabled) {
-                    outEnabled = fake.enabled;
-                    return true;
-                });
-        }
-        ~HookGuard() { setMainAppLoginItemHooksForTest(nullptr, nullptr); }
-    };
 
     // Simulate a v2.4 -> v2.5 upgrade: legacy LaunchAgent plist already exists
     // on disk while SMAppService has not yet been registered (managed == false).
     setAutoStart(true);
     EXPECT(fileExists(plist));
 
-    {
-        HookGuard guard;
-        TEST("getAutoStart: reports true when SMAppService is off but legacy LaunchAgent plist "
-             "still exists");
-        EXPECT_EQ(getAutoStart(), true);
+    loginItem = {.isThere = true, .isOn = false, .timesSet = 0};
+    TEST("getAutoStart: reports true when SMAppService is off but legacy LaunchAgent plist "
+         "still exists");
+    EXPECT_EQ(getAutoStart(), true);
 
-        TEST("setAutoStart(false): unregisters SMAppService and removes legacy LaunchAgent plist");
-        setAutoStart(false);
-        EXPECT(!fileExists(plist));
-        EXPECT_EQ(getAutoStart(), false);
-        EXPECT_EQ(fake.setCalls, 1);
+    TEST("setAutoStart(false): unregisters SMAppService and removes legacy LaunchAgent plist");
+    setAutoStart(false);
+    EXPECT(!fileExists(plist));
+    EXPECT_EQ(getAutoStart(), false);
+    EXPECT_EQ(loginItem.timesSet, 1);
 
-        TEST("setAutoStart(true): migrates to SMAppService and cleans up any legacy plist");
-        // Put back a legacy plist to verify enabling removes it (no double-launch).
-        setMainAppLoginItemHooksForTest(nullptr, nullptr);
-        setAutoStart(true);
-        EXPECT(fileExists(plist));
-        setMainAppLoginItemHooksForTest(
-            [](bool enable) {
-                fake.enabled = enable;
-                fake.setCalls++;
-                return true;
-            },
-            [](bool& outEnabled) {
-                outEnabled = fake.enabled;
-                return true;
-            });
-        setAutoStart(true);
-        EXPECT(!fileExists(plist));
-        EXPECT_EQ(getAutoStart(), true);
-    }
+    TEST("setAutoStart(true): migrates to SMAppService and cleans up any legacy plist");
+    // Put back a legacy plist to verify enabling removes it (no double-launch).
+    loginItem.isThere = false;
+    setAutoStart(true);
+    EXPECT(fileExists(plist));
+    loginItem.isThere = true;
+    setAutoStart(true);
+    EXPECT(!fileExists(plist));
+    EXPECT_EQ(getAutoStart(), true);
+    loginItem = {};
 }
 
 static void testBundleInfoPlistTemplate() {

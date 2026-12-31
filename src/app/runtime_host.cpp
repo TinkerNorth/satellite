@@ -135,6 +135,7 @@ struct RuntimeHost::Impl {
               &serverCertSha256Hex,
               satellite::crash::CrashControl{&satellite::crash::active,
                                              &satellite::crash::setEnabled},
+              &triggerSystemSleep,
           } {
         satellite::setSha256Provider(&satellite::net::sha256Chunks);
         sessions.setRandomBytes(fillRandomBytes);

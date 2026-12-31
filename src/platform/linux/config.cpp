@@ -60,10 +60,6 @@ static std::string systemdUserDir() {
 }
 
 static bool runSystemctlUser(const std::vector<const char*>& args) {
-#ifdef SATELLITE_BUILD_TESTS
-    (void)args;
-    return false;
-#else
     if (::access("/usr/bin/systemctl", X_OK) != 0 && ::access("/bin/systemctl", X_OK) != 0) {
         return false;
     }
@@ -79,7 +75,6 @@ static bool runSystemctlUser(const std::vector<const char*>& args) {
     if (::posix_spawn(&pid, bin, nullptr, nullptr, argv.data(), environ) != 0) return false;
     int status = 0;
     return ::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#endif
 }
 
 static bool validateUserConfigDir(const std::string& rawDir, std::filesystem::path& outNorm) {

@@ -83,15 +83,11 @@ void hostSleepRoute(const RouteServices& services, const Request& req, Response&
     logMsg(LogLevel::INFO, "client",
            "Remote sleep requested by paired device " + auth.deviceId + " (" + req.remote_addr +
                ")");
-#ifdef SATELLITE_BUILD_TESTS
-    replyOk(res);
-#else
-    if (!triggerSystemSleep()) {
+    if (services.sleep == nullptr || !services.sleep()) {
         replyError(res, 500, "sleep command failed");
         return;
     }
     replyOk(res);
-#endif
 }
 
 void catalogRoute(const SessionService& svc, const satellite::ControllerDbService* controllerDb,

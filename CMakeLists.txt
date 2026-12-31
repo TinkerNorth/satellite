@@ -2306,6 +2306,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         if(APPLE)
             target_sources(test_lock_laws PRIVATE
+                src/platform/macos/login_item.mm
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
                 src/platform/macos/screen/mac_sound_port.mm
@@ -2313,6 +2314,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             )
             set_source_files_properties(
                 src/platform/macos/config.mm
+                src/platform/macos/login_item.mm
                 src/platform/macos/screen/mac_display_topology.mm
                 src/platform/macos/screen/mac_picture_port.mm
                 src/platform/macos/screen/mac_sound_port.mm
@@ -2320,6 +2322,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
             )
             target_link_libraries(test_lock_laws PRIVATE
+                "-framework ServiceManagement"
                 "-framework AppKit"
                 "-framework AudioToolbox"
                 "-framework CoreAudio"
@@ -2473,12 +2476,13 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(APPLE)
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
             src/platform/macos/config.mm
+            src/platform/macos/login_item.mm
             src/platform/posix/config_posix.cpp
             src/platform/macos/globals.cpp
             src/platform/macos/gamepad_backend.cpp
             src/platform/macos/mac_hid_gamepad_adapter.cpp
         )
-        set_source_files_properties(src/platform/macos/config.mm
+        set_source_files_properties(src/platform/macos/config.mm src/platform/macos/login_item.mm
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set(SATELLITE_ROUTE_TEST_PLATFORM_DIR
             ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos)
@@ -2521,6 +2525,9 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             OpenSSL::SSL
             OpenSSL::Crypto
             Threads::Threads
+            # login_item.mm: SMAppService, and the signature it asks for.
+            "-framework ServiceManagement"
+            "-framework Security"
             # probeBackend -> MacHidGamepadAdapter (IOHIDUserDevice probe).
             "-framework IOKit"
             "-framework Foundation"
@@ -2554,8 +2561,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         # No CPPHTTPLIB_OPENSSL_SUPPORT: the tests exercise the route table on
         # a plain loopback server (TLS wrapping stays webserver.cpp's job).
-        # SATELLITE_BUILD_TESTS keeps setAutoStart hermetic (launchctl /
-        # desktop registration elided, same seam as the platform suites).
+        # SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
         target_compile_definitions(${name} PRIVATE
             CPPHTTPLIB_NO_EXCEPTIONS
             SATELLITE_BUILD_TESTS
@@ -2788,9 +2794,9 @@ endif()
 # Exercises the macOS-only adapters that don't need an entitled process or a
 # desktop session: config persistence under ~/Library/Application Support,
 # LaunchAgent autostart plist handling, path utilities, and PIN rotation
-# semantics. HOME is redirected into a
-# per-test tmpdir by the harness, and launchctl registration is compiled out
-# under SATELLITE_BUILD_TESTS, so the suite never touches real user state.
+# semantics. HOME is redirected into a per-test tmpdir by the harness, and what
+# launchctl would be told is written down instead (StartedPrograms), so the
+# suite never touches real user state.
 if(APPLE)
     add_executable(test_macos_platform
         tests/test_macos_platform.cpp
@@ -2804,8 +2810,7 @@ if(APPLE)
     target_include_directories(test_macos_platform SYSTEM PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/lib
     )
-    # SATELLITE_BUILD_TESTS gates the backdateClockForTest seam and elides
-    # launchctl registration (see the linux platform suite for the pattern).
+    # SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
     target_compile_definitions(test_macos_platform PRIVATE
         CPPHTTPLIB_NO_EXCEPTIONS
         SATELLITE_BUILD_TESTS

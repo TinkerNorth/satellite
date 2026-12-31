@@ -41,6 +41,7 @@
 #include <system_error>
 #include <thread>
 
+#include "hermetic.h"
 #include "loopback_server.h"
 #include "test_util.h"
 
@@ -213,6 +214,9 @@ int main() {
         }
 
         TempHome home;
+        // The first change of any setting switches autostart as well (core/config_effects.h), which
+        // would tell the PC's systemd or launchd.
+        const satellite::test::StartedPrograms started;
         g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
         g_appRunning = true;
         logWriter().start(std::make_unique<DiscardingLogSink>());

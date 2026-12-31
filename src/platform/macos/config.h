@@ -7,9 +7,5 @@
 void setAutoStart(bool enable);
 bool getAutoStart();
 
-#ifdef SATELLITE_BUILD_TESTS
-void setMainAppLoginItemHooksForTest(bool (*setFn)(bool), bool (*getFn)(bool&));
-#endif
-
 std::string getExeDir();
 std::string getCurrentDate();

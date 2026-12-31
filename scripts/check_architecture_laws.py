@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """
-Satellite Architecture Laws Gate (Laws A1-A9).
+Satellite Architecture Laws Gate (Laws A1-A10).
 
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
 ratchets, web ES-module / CSP hygiene, one home for what is easy to get wrong, a
-test guard that covers what src/ can do to the PC, and no source that nothing
-builds.
+test guard that covers what src/ can do to the PC, no source that nothing builds,
+and no code of the product that a test's build leaves out.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -355,6 +355,17 @@ INCLUDE_ROOTS = (".", "src", "tests") + tuple(
 )
 # A source that no target builds, or a header that nothing includes, and why it stays.
 UNBUILT_FILES: dict[str, str] = {}
+
+# ── Law A10 constants ────────────────────────────────────────────────────────
+TEST_BUILD = "SATELLITE_BUILD_TESTS"
+# Where a test's build has other code than the product all the same, and what for.
+OTHER_CODE_IN_TESTS = {
+    "src/core/session_service_topology.cpp": "draws the same tokens in every run",
+    "src/platform/macos/mac_hid_gamepad_adapter.cpp": "has pads without a device, which macOS "
+    "makes for a signed Satellite only",
+    "src/platform/windows/hidmaestro_helper_client.cpp": "counts the reads of a pipe, and starts a "
+    "helper of the test's own",
+}
 
 # ── Tokenizers (comment/string/raw-string/digit-separator aware) ─────────────
 
@@ -903,6 +914,44 @@ def check_law_a9(root: Path, errors: list[str]) -> None:
         errors.append(f"[A9] {rel}: is built, or gone; take it off UNBUILT_FILES")
 
 
+def left_out_of_tests(text: str) -> list[int]:
+    """The lines where code begins that the product has and a test's build does not."""
+    lines: list[int] = []
+    of_tests: list[bool] = []  # for each condition that is open
+    for lineno, line in enumerate(strip_cpp(text, strip_strings=True).splitlines(), 1):
+        m = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        if m is None:
+            continue
+        word, condition = m.groups()
+        if word in ("if", "ifdef", "ifndef"):
+            of_tests.append(TEST_BUILD in condition)
+            is_not = word == "ifndef" or re.search(rf"!\s*defined\W+{TEST_BUILD}\b", condition)
+            if of_tests[-1] and is_not:
+                lines.append(lineno)
+        elif word == "endif":
+            of_tests.pop()
+        elif of_tests[-1]:
+            lines.append(lineno)
+    return lines
+
+
+def check_law_a10(root: Path, errors: list[str]) -> None:
+    """Law A10: a test's build has the code of the product, and more; never other code."""
+    others = set()
+    for f in iter_cpp_files(root / "src"):
+        rel = rel_posix(f, root)
+        for lineno in left_out_of_tests(f.read_text(encoding="utf-8", errors="replace")):
+            if rel in OTHER_CODE_IN_TESTS:
+                others.add(rel)
+                continue
+            errors.append(
+                f"[A10] {rel}:{lineno}: no test sees this code. Stand in for what it calls "
+                f"(tests/hermetic.h), or take it as a parameter"
+            )
+    for rel in sorted(OTHER_CODE_IN_TESTS.keys() - others):
+        errors.append(f"[A10] {rel}: has no such code any more; take it off OTHER_CODE_IN_TESTS")
+
+
 JS_IMPORT_RE = re.compile(
     r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]""",
     re.MULTILINE,
@@ -1033,7 +1082,16 @@ def run_self_test() -> int:
     )
     assert acts == {"Shell_NotifyIconW", "SetSuspendState", "kill", "PolicyConfigClient"}, acts
 
-    # 8. A repository in small: laws A7 to A9 name what is done by hand, what is unguarded and what
+    # 8. Law A10: what a test's build adds is no concern, what it leaves out is.
+    assert left_out_of_tests(
+        "#ifdef SATELLITE_BUILD_TESTS\nvoid probe();\n#endif\n#ifdef _WIN32\n#else\n#endif\n"
+    ) == []
+    assert left_out_of_tests(
+        "#ifdef SATELLITE_BUILD_TESTS\n#ifdef _WIN32\n#else\n#endif\n#else\nsuspend();\n#endif\n"
+        "#ifndef SATELLITE_BUILD_TESTS\n#endif\n#if !defined(SATELLITE_BUILD_TESTS)\n#endif\n"
+    ) == [5, 8, 10]
+
+    # 9. A repository in small: laws A7 to A9 name what is done by hand, what is unguarded and what
     # nothing builds.
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -1084,12 +1142,12 @@ def run_self_test() -> int:
             "[A9] tools/unused.h",
         ]
 
-    print("check_architecture_laws.py --self-test: OK (8/8 assertions passed)")
+    print("check_architecture_laws.py --self-test: OK (9/9 assertions passed)")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A9).")
+    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A10).")
     parser.add_argument("--self-test", action="store_true", help="Run tokenizer & detector self-tests.")
     args = parser.parse_args()
 
@@ -1106,6 +1164,7 @@ def main() -> int:
     check_law_a7(REPO_ROOT, errors)
     check_law_a8(REPO_ROOT, errors)
     check_law_a9(REPO_ROOT, errors)
+    check_law_a10(REPO_ROOT, errors)
 
     if errors:
         print(f"architecture laws: FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -1118,7 +1177,8 @@ def main() -> int:
         f"A4 0 hot-path locks [{len(HOT_PATH_FILES)} files], A5 shrink-only LOC ratchet "
         f"[{len(FILE_LOC_RATCHET)} entries <= {CODE_LOC_CAP} cap], A6 web ESM/CSP hygiene, "
         f"A7 one home for {len(ONE_HOME)} things, A8 0 acts on the PC open to a test, "
-        f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt])"
+        f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt], "
+        f"A10 0 lines left out of tests [{len(OTHER_CODE_IN_TESTS)} files exempt])"
     )
     return 0
 
