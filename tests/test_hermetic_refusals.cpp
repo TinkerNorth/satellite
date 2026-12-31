@@ -34,6 +34,8 @@
 #include <unistd.h>
 
 #include <csignal>
+
+extern char** environ;
 #endif
 #ifdef __APPLE__
 #include <objc/message.h>

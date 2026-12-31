@@ -285,16 +285,16 @@ void testWriteAll() {
 
 #ifndef _WIN32
 
-extern "C" ssize_t write(int fd, const void* buf, size_t n) {
+static ssize_t writeOfToday(int fd, const void* bytes, size_t count) {
     static auto* const real = satellite::test::systems(&::write, "write");
     const int asked = ++writes;
     struct stat st{};
     if (fstat(fd, &st) == 0) modeAtTheLastWrite = st.st_mode & 0777U;
     switch (disk) {
     case Disk::TakesALittle:
-        return real(fd, buf, std::min(n, size_t{3}));
+        return real(fd, bytes, std::min(count, size_t{3}));
     case Disk::IsInterrupted:
-        if (asked > 1) return real(fd, buf, n);
+        if (asked > 1) return real(fd, bytes, count);
         errno = EINTR;
         return -1;
     case Disk::TakesNothing:
@@ -305,9 +305,18 @@ extern "C" ssize_t write(int fd, const void* buf, size_t n) {
         errno = ENOSPC;
         return -1;
     default:
-        return real(fd, buf, n);
+        return real(fd, bytes, count);
     }
 }
+
+// The headers of the two have different names for the last.
+#ifdef __APPLE__
+extern "C" ssize_t write(int fd, const void* buf, size_t nbyte) {
+    return writeOfToday(fd, buf, nbyte);
+}
+#else
+extern "C" ssize_t write(int fd, const void* buf, size_t n) { return writeOfToday(fd, buf, n); }
+#endif
 
 extern "C" int fsync(int fd) {
     static auto* const real = satellite::test::systems(&::fsync, "fsync");

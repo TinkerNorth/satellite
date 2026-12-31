@@ -55,12 +55,12 @@ void giveBack(void* memory) noexcept {
 
 } // namespace
 
-void* operator new(size_t size) {
-    void* const block = std::malloc(sizeof(BlockSize) + size);
+void* operator new(size_t sz) {
+    void* const block = std::malloc(sizeof(BlockSize) + sz);
     if (block == nullptr) throw std::bad_alloc();
-    return new (block) BlockSize{size} + 1;
+    return new (block) BlockSize{sz} + 1;
 }
-void operator delete(void* memory) noexcept { giveBack(memory); }
-void operator delete(void* memory, size_t /*size*/) noexcept { giveBack(memory); }
+void operator delete(void* p) noexcept { giveBack(p); }
+void operator delete(void* p, size_t /*sz*/) noexcept { giveBack(p); }
 
 #endif

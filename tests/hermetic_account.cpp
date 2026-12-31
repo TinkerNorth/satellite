@@ -27,6 +27,8 @@
 #include <unistd.h>
 
 #include <cstdlib>
+
+extern char** environ;
 #endif
 
 namespace {

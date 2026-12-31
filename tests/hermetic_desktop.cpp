@@ -315,6 +315,7 @@ SATELLITE_BEFORE_STATIC_OBJECTS(takeTheDesktop)
 #ifdef __APPLE__
 #include <libproc.h>
 #include <objc/runtime.h>
+#include <sys/sysctl.h>
 
 #include <array>
 #include <cstddef>
@@ -362,17 +363,20 @@ struct LastLook {
 
 #ifdef __APPLE__
 
-// Its own child, or one it had the system start from its own folder.
+// Its own child, or one it had the system start from its own folder. That one's path may be the
+// shell's, and the script an argument, so all it was started with is looked through.
 bool isOwnProgram(pid_t pid) {
     proc_bsdinfo about{};
     if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &about, sizeof(about)) == sizeof(about) &&
         about.pbi_ppid == static_cast<uint32_t>(getpid())) {
         return true;
     }
-    std::string path(PROC_PIDPATHINFO_MAXSIZE, '\0');
-    proc_pidpath(pid, path.data(), static_cast<uint32_t>(path.size()));
-    std::error_code error;
-    return path.starts_with(std::filesystem::canonical(ownFolder(), error).native());
+    std::array<int, 3> arguments = {CTL_KERN, KERN_PROCARGS2, pid};
+    size_t size = 0;
+    if (sysctl(arguments.data(), 3, nullptr, &size, nullptr, 0) != 0) return false;
+    std::string started(size, '\0');
+    return sysctl(arguments.data(), 3, started.data(), &size, nullptr, 0) == 0 &&
+           started.find(ownFolder().native()) != std::string::npos;
 }
 
 // What Satellite asks the Mac's classes for. One way stays open: NSWorkspace starts an application
@@ -489,9 +493,15 @@ int posix_spawnp(pid_t* pid, const char* file, const posix_spawn_file_actions_t*
 
 int execv(const char* path, char* const /*argv*/[]) { refuseToBecome(path, "execv"); }
 int execvp(const char* file, char* const /*argv*/[]) { refuseToBecome(file, "execvp"); }
+#ifdef __APPLE__ // whose header has another name for the first
+int execve(const char* file, char* const /*argv*/[], char* const /*envp*/[]) {
+    refuseToBecome(file, "execve");
+}
+#else
 int execve(const char* path, char* const /*argv*/[], char* const /*envp*/[]) {
     refuseToBecome(path, "execve");
 }
+#endif
 int execl(const char* path, const char* /*arg*/, ...) { refuseToBecome(path, "execl"); }
 int execlp(const char* file, const char* /*arg*/, ...) { refuseToBecome(file, "execlp"); }
 
