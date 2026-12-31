@@ -23,6 +23,7 @@
 #include <iostream>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -306,10 +307,14 @@ NodeState readNode(const std::wstring& instanceId) {
 }
 
 std::string describe(const NodeState& state) {
-    if (!state.present()) return "not located (CONFIGRET " + std::to_string(state.located) + ")";
-    return "located, status 0x" + std::to_string(state.status) + " (started " +
-           ((state.status & DN_STARTED) != 0 ? "yes" : "no") + "), problem " +
-           std::to_string(state.problem);
+    std::ostringstream text;
+    if (!state.present()) {
+        text << "not located (CONFIGRET " << state.located << ")";
+    } else {
+        text << "located, status 0x" << std::hex << state.status << std::dec << " (started "
+             << ((state.status & DN_STARTED) != 0 ? "yes" : "no") << "), problem " << state.problem;
+    }
+    return text.str();
 }
 
 template <typename Predicate>
