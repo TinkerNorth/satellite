@@ -26,7 +26,7 @@ Config loadConfig() {
 
 bool saveConfig(const Config& cfg) {
     blockingRegion("config.save");
-    return atomicWriteFile(configPath(), satellite::serializeConfig(cfg));
+    return atomicWriteFile(satellite::utf8FromPath(configFile()), satellite::serializeConfig(cfg));
 }
 
 bool configExists() {
