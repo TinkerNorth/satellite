@@ -1153,6 +1153,7 @@ follows is one pure table (`core/own_file_policy.h`):
 | `server-cert.pem`, `server-key.pem` | The client API's certificate | The client API stays closed until it can be | A new pair; clients report a changed identity, and the person is told |
 | `gamestream/gamestream-server-cert.pem`, `-key.pem`, `gamestream/gamestream_paired.json` | The same and who is paired, for GameStream | GameStream stays off until they can be | New ones; the person is told |
 | `display_topology_journal.json`, `audio_state_journal.json` | What to put back after a crash | Monitors, default sink and mute are not touched | Nothing is put back; the log says so |
+| `controllerdb-manifest.json` | The newest controller list | The bundled list, and no newer one is kept | It is fetched again |
 
 The journals lie in `%LOCALAPPDATA%\TinkerNorth\Satellite` and in
 `~/.local/state/satellite`, the rest beside the settings. What a person has to know
