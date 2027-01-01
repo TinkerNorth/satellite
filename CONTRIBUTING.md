@@ -292,7 +292,8 @@ work at all.
   `scripts/check_architecture_laws.py` names its laws, A1 to A11, with why each
   is there, and `--self-test` shows each of them failing. A7 is the table of
   what has one home (reading the registry, writing a file to its end, making a
-  path of the settings' name): a new row costs three lines.
+  path of the settings' name, reading and replacing a file that Satellite has to
+  find again): a new row costs three lines.
 
 ## Branching & PRs
 

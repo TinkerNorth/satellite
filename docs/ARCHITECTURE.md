@@ -1160,7 +1160,8 @@ The journals lie in `%LOCALAPPDATA%\TinkerNorth\Satellite` and in
 of them (`core/file_notice.h`) is in the log, on every view of the dashboard, and in
 the tray: a notification, and a row for as long as a file cannot be read.
 Logs, dumps and downloads are not among these files: Satellite does not read them
-again, or checks a hash first.
+again, or checks a hash first. The architecture laws (A7) name every other place in
+`src/` that reads or replaces a file by hand, with what it is.
 
 CI starts the real program with the settings, and then the certificate's key, locked
 away (`scripts/check-unreadable-files.sh`): nobody is served meanwhile, and everything

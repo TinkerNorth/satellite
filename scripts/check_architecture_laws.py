@@ -271,6 +271,69 @@ class OneHome(NamedTuple):
     in_strings: bool = False  # whether it is looked for in the code's texts as well
 
 
+# Whoever reads or replaces a file by hand, and why that is none of Satellite's own: what it has to
+# find again at the next start, and must neither take for empty nor replace while it cannot be read.
+OTHER_FILES = {
+    "is where they are": (
+        "src/core/file_util.h",
+        "src/net/atomic_file.h",
+        "src/net/atomic_file.cpp",
+        "src/net/own_files.cpp",
+    ),
+    "reads what Satellite was installed with": (
+        "src/adapters/controller_db_adapter.cpp: "
+        "return satellite::readFileBytes(bundledDir_ / satellite::CONTROLLER_DB_MANIFEST,",
+        "src/app/tray_screen.cpp",
+        "src/net/routes_common.cpp",
+    ),
+    "has a file by its hash: whatever lies there is the same, or is fetched again": (
+        "src/adapters/controller_db_adapter.cpp: "
+        "if (!satellite::readFileBytes(pathOf(entry.first, entry.second), bytes)) return false;",
+        "src/adapters/controller_db_adapter.cpp: "
+        "std::filesystem::remove(cacheDir_ / name, stays);",
+        "src/app/runtime_host.cpp: return satellite::atomicWriteFilePath(path, bytes);",
+        "src/net/sha256_util.h",
+        "src/platform/linux/updater_adapter.cpp",
+        "src/platform/windows/updater_adapter.cpp",
+    ),
+    "has the entry that starts Satellite at login, which it reads before it writes": (
+        "src/platform/linux/autostart_entry.cpp",
+        "src/platform/macos/config.mm",
+    ),
+    "has the logs and the dumps, which are written only": (
+        "src/core/log_rotation.h",
+        "src/platform/posix/file_log.cpp",
+        "src/platform/windows/file_log.cpp",
+        "src/platform/windows/app_lifecycle.cpp",
+    ),
+    "changes who may read a file, and nothing in it": ("src/platform/posix/config_posix.cpp",),
+    "has a file for a game, or for a helper's answer, while the two run": (
+        "src/platform/linux/gamepad_adapter.cpp",
+        "src/platform/windows/hidmaestro_helper_client.cpp",
+    ),
+    "reads what the system or another program has written": (
+        "src/core/screen/library_index.cpp",
+        "src/net/cast_development.cpp",
+        "src/net/local_iface.cpp",
+        "src/platform/linux/screen/linux_apps.cpp",
+        "src/platform/linux/screen/linux_display_topology.cpp: "
+        'std::ifstream statusFile(entry.path() / "");',
+        "src/platform/linux/screen/linux_display_topology.cpp: "
+        'std::ifstream modesFile(entry.path() / "");',
+        'src/platform/linux/screen/linux_display_topology.cpp: std::ifstream file("");',
+        'src/platform/linux/screen/linux_display_topology.cpp: const int devNull = ::open("", O_RDWR);',
+        "src/platform/linux/screen/portal_pipewire_capture.cpp",
+        "src/platform/linux/screen/vaapi_encoder.cpp",
+        "src/platform/windows/screen/win_apps_port.cpp",
+    ),
+    "opens a device": (
+        "src/platform/linux/screen/linux_gamescope_host.cpp",
+        "src/platform/linux/screen/wayland_image_copy_capture.cpp",
+        "src/platform/windows/screen/satdisplay_control_device.cpp",
+        "src/platform/windows/vigem.cpp",
+    ),
+}
+
 ONE_HOME = (
     OneHome(
         re.compile(r"\bReg(?:Get|Query)Value\w*"),
@@ -303,6 +366,17 @@ ONE_HOME = (
             "::write(pipefd[1], utf8.data() + written, utf8.size() - written);": "gives up on a "
             "full pipe in time",
         },
+    ),
+    OneHome(
+        re.compile(
+            r"\b(?:readFile(?:Bytes|String)|atomicWriteFilePath|std::[io]?fstream|\w+WithContentsOf\w+"
+            r"|(?:Create|Delete|Replace)File[AW]|MoveFileEx[AW]"
+            r"|(?:filesystem|fs)::(?:rename|remove|remove_all|copy|copy_file|resize_file))\b"
+            r"|(?<![\w.>:])(?:::|std::)?(?:openat|rename|unlink|unlinkat)\s*\(|(?<!\w)::open\s*\("
+        ),
+        "OwnFiles (net/own_files.h) reads and replaces a file of Satellite's own, and knows one that "
+        "cannot be read from an empty one; any other is on OTHER_FILES",
+        {home: what for what, homes in OTHER_FILES.items() for home in homes},
     ),
     OneHome(
         re.compile(r"\bconfigPath\s*\("),
@@ -1194,6 +1268,18 @@ def run_self_test() -> int:
         )
         assert [c for c in calls if not ONE_HOME[1].pattern.search(c)] == []
         assert [o for o in others if ONE_HOME[1].pattern.search(o)] == []
+        # Files that are read or replaced by hand, and what is no file or has no hand in it.
+        by_hand = (
+            "readFileBytes(path, out)", "satellite::atomicWriteFilePath(p, b)", "std::ifstream in(p);",
+            "std::filesystem::remove(p, e);", "fs::rename(a, b, e);", "::open(p, O_RDONLY)",
+            "unlink(p)", "CreateFileW(p, 0)", "[NSData dataWithContentsOfFile:p]",
+        )
+        others = (
+            "#include <fstream>", "files.save(contents)", "fs::exists(p, e)", "socket.open(port)",
+            "ControlDevice::open()", "line.erase(std::remove(b, e, c), e)", "trayicon::remove()",
+        )
+        assert [c for c in by_hand if not ONE_HOME[2].pattern.search(c)] == []
+        assert [o for o in others if ONE_HOME[2].pattern.search(o)] == []
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"
