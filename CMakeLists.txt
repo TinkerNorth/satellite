@@ -2723,6 +2723,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
     target_link_libraries(test_linux_platform PRIVATE Threads::Threads)
     add_test(NAME linux_platform COMMAND test_linux_platform)
+    satellite_add_settings_test(test_autostart_entry)
 
     # Linux screen runtime suite: runtime dlopen loader, D-Bus sender sanitizer,
     # graceful headless probing of picture/sound/apps/keep-awake ports (zero

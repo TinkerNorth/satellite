@@ -2,7 +2,6 @@
 #include "../src/core/log_rotation.h"
 #include "../src/net/local_iface.h"
 #include "../src/platform/linux/config.h"
-#include "../src/platform/linux/desktop_exec.h"
 #include "../src/platform/linux/gamepad_adapter.h"
 #include "../src/platform/linux/netlink_rejoin.h"
 #include "../src/platform/linux/update_helper_script.h"
@@ -332,7 +331,7 @@ static void testAutoStartEnable() {
     EXPECT_EQ(linesOf(started), toSystemctl({"daemon-reload", "enable satellite.service"}));
 }
 
-static void testAutoStartAppImageAndQuoting() {
+static void testAutoStartAppImage() {
     TempXdg tmp;
     const satellite::test::StartedPrograms started;
     const std::string desktop = tmp.path + "/autostart/satellite.desktop";
@@ -354,12 +353,6 @@ static void testAutoStartAppImageAndQuoting() {
     TEST("setAutoStart(true): prefers $APPIMAGE and quotes spaced paths");
     EXPECT(body.find("Exec=\"/home/user/My Apps/Satellite 2.5.0.AppImage\"\n") !=
            std::string::npos);
-
-    TEST("desktop_exec: escapes quotes, dollar signs, backticks, backslashes, and percent signs");
-    EXPECT_EQ(satellite::linuxos::resolveAutostartExec(nullptr, "/opt/My Apps/satellite"),
-              std::string("\"/opt/My Apps/satellite\""));
-    EXPECT_EQ(satellite::linuxos::escapeDesktopExecArg("/tmp/a \"b\" $c `d` \\e %f"),
-              std::string("\"/tmp/a \\\"b\\\" \\$c \\`d\\` \\\\e %%f\""));
 }
 
 static void testAutoStartDisable() {
@@ -925,7 +918,7 @@ int main() {
         testDiscoveryBroadcastConfig();
         testLoadConfigMissingFile();
         testAutoStartEnable();
-        testAutoStartAppImageAndQuoting();
+        testAutoStartAppImage();
         testAutoStartDisable();
         testAutoStartIdempotent();
         testSleep();

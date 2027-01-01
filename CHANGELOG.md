@@ -151,6 +151,8 @@ settled at protocol 1 to 5 are unchanged.
   and its pairing link and the entries of its jump list start it.
 - A server certificate that is damaged, or that has lost its key, is replaced at the next
   start. Before, no device could connect until somebody deleted the files.
+- Linux: Satellite starts at login from a folder with a quote, a backslash, a `%` or a `$`
+  in its path, in a desktop's session and in Gaming Mode.
 
 ### Clarified
 

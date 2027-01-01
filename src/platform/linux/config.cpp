@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "config.h"
 
+#include "autostart_exec.h"
 #include "config_posix.h"
 #include "core/xdg_base_dir.h"
-#include "desktop_exec.h"
 #include "net/write_all.h"
 
 #include <fcntl.h>
@@ -130,11 +130,11 @@ void setAutoStart(bool enable) {
     const std::string desktopDir = autostartDir();
     const std::string unitDir = systemdUserDir();
     if (enable) {
-        const std::string execValue = satellite::linuxos::resolveAutostartExec(
+        const std::string program = satellite::linuxos::autostartProgram(
             getenv("APPIMAGE"), getExeDir() + "/satellite");
         // Write XDG desktop autostart for KDE/GNOME/wlroots desktop sessions.
         const std::string desktopBody = std::string("[Desktop Entry]\nType=Application\nName=") +
-                                        APP_TITLE + "\nExec=" + execValue +
+                                        APP_TITLE + "\nExec=" + satellite::linuxos::desktopExec(program) +
                                         "\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
                                         "Terminal=false\n";
         (void)writeFixedFileInDir(desktopDir, "satellite.desktop", desktopBody);
@@ -151,7 +151,7 @@ void setAutoStart(bool enable) {
             "[Service]\n"
             "Type=simple\n"
             "ExecStart=" +
-            execValue +
+            satellite::linuxos::systemdExec(program) +
             "\n"
             "Restart=on-failure\n"
             "RestartSec=2\n"
