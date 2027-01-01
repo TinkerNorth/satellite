@@ -266,7 +266,8 @@ class OneHome(NamedTuple):
 
     pattern: re.Pattern[str]
     instead: str
-    homes: dict[str, str]  # each file that has it all the same, and what for
+    # Each file that has it all the same, or "file: the line of code" where one line may, and what for.
+    homes: dict[str, str]
     in_strings: bool = False  # whether it is looked for in the code's texts as well
 
 
@@ -278,17 +279,29 @@ ONE_HOME = (
     ),
     OneHome(
         # A call: with :: in front, or behind what no declaration has there.
-        re.compile(r"(?:(?<!\w)::|[=(;{},!]\s*|\breturn\s+)write\s*\("),
+        re.compile(
+            r"(?:(?<!\w)::|(?:[=(;{},!?)]|(?<!:):|&&|\|\|)\s*|\b(?:return|else|do)\s+)write\s*\("
+        ),
         "writeAll (net/write_all.h) writes a file to its end",
         {
             "src/net/write_all.h": "is where it is",
-            "src/gamestream/gs_control_server.cpp": "wakes a thread through a pipe",
-            "src/net/datagram_receiver.cpp": "wakes a thread through a pipe",
-            "src/platform/linux/linux_session_watcher.cpp": "wakes a thread through a pipe",
-            "src/platform/linux/main.cpp": "wakes a thread through a pipe",
-            "src/platform/linux/screen/x11_capture.cpp": "wakes a thread through a pipe",
-            "src/platform/linux/gamepad_adapter.cpp": "hands events to a device, and wakes a thread",
-            "src/platform/linux/linux_clipboard_bridge.cpp": "gives up on a full pipe in time",
+            "src/gamestream/gs_control_server.cpp: "
+            "const ssize_t ignored = ::write(wfd, &byte, 1U);": "wakes a thread through a pipe",
+            "src/net/datagram_receiver.cpp: do { n = ::write(wakePipeWrite_, &b, 1); } "
+            "while (n < 0 && errno == EINTR);": "wakes a thread through a pipe",
+            "src/platform/linux/linux_session_watcher.cpp: "
+            "const ssize_t ignored = ::write(wakePipe_[1], &byte, 1);": "wakes a thread through a pipe",
+            "src/platform/linux/main.cpp: do { n = ::write(g_netlinkWakePipe[1], &b, 1); } "
+            "while (n < 0 && errno == EINTR);": "wakes a thread through a pipe",
+            "src/platform/linux/screen/x11_capture.cpp: do { n = ::write(wakePipe[1], &b, 1); } "
+            "while (n < 0 && errno == EINTR);": "wakes a thread through a pipe",
+            "src/platform/linux/gamepad_adapter.cpp: do { n = ::write(wakeWrite, &b, 1); } "
+            "while (n < 0 && errno == EINTR);": "wakes a thread through a pipe",
+            "src/platform/linux/gamepad_adapter.cpp: return ::write(fd, events, bytes) "
+            "== static_cast<ssize_t>(bytes);": "hands events to a device, which takes all or none",
+            "src/platform/linux/linux_clipboard_bridge.cpp: const ssize_t n = "
+            "::write(pipefd[1], utf8.data() + written, utf8.size() - written);": "gives up on a "
+            "full pipe in time",
         },
     ),
     OneHome(
@@ -868,10 +881,12 @@ def check_law_a7(root: Path, errors: list[str], rules: tuple[OneHome, ...] = ONE
         for rule in rules:
             cleaned = code[rule.in_strings]
             for m in rule.pattern.finditer(cleaned):
-                if rel in rule.homes:
-                    in_use.add((rule.instead, rel))
-                    continue
                 lineno = cleaned.count("\n", 0, m.end()) + 1
+                line = f"{rel}: {cleaned.splitlines()[lineno - 1].strip()}"
+                home = rel if rel in rule.homes else line
+                if home in rule.homes:
+                    in_use.add((rule.instead, home))
+                    continue
                 errors.append(f"[A7] {rel}:{lineno}: '{m.group(0)}' by hand: {rule.instead}")
     for rule in rules:
         for rel in sorted(rule.homes):
@@ -1153,15 +1168,32 @@ def run_self_test() -> int:
                 {"src/a.h": "", "src/a.cpp": ""},
                 ["[A7] src/a.cpp: has none any more: use the helper; take it off ONE_HOME"],
             ),
+            ({"src/a.h: void g() { HandMade(); }": ""}, []),
+            (
+                {"src/a.h: void h() { HandMade(); }": ""},
+                [
+                    "[A7] src/a.h:3: 'HandMade' by hand: use the helper",
+                    "[A7] src/a.h: void h() { HandMade(); }: has none any more: use the helper; "
+                    "take it off ONE_HOME",
+                ],
+            ),
         ):
             errors: list[str] = []
             check_law_a7(root, errors, (OneHome(by_hand, "use the helper", homes),))
             assert errors == wanted, errors
-        # Of these, the first five are calls of the system's write(); the rest only have its name.
-        calls = "::write(fd, b, n); n = write(fd, b, n); if (write(fd, b, n) < 0) return write(1, b, n);"
-        calls += " { write(fd, b, n); }"
-        others = "bool write(View batch) override; Log::write(line); out.write(b, n); Write write(a, b);"
-        assert len(ONE_HOME[1].pattern.findall(calls)) == 5 and not ONE_HOME[1].pattern.search(others)
+        # Calls of the system's write(), and what only has its name.
+        calls = (
+            "::write(fd, b, n);", "n = write(fd, b, n);", "if (write(fd, b, n) < 0)",
+            "return write(1, b, n);", "{ write(fd, b, n); }", "ok && write(fd, b, n)",
+            "bad || write(fd, b, n)", "(void)write(fd, b, n);", "if (ok) write(fd, b, n);",
+            "else write(fd, b, n);", "ok ? write(a, b, n) : 0", "case 1: write(fd, b, n);",
+        )
+        others = (
+            "bool write(View batch) override;", "Log::write(line);", "out.write(b, n);",
+            "Write write(a, b);", "std::optional<int> write(int fd);", "overwrite(fd);",
+        )
+        assert [c for c in calls if not ONE_HOME[1].pattern.search(c)] == []
+        assert [o for o in others if ONE_HOME[1].pattern.search(o)] == []
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"
