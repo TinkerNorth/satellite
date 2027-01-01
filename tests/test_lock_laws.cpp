@@ -2133,7 +2133,7 @@ void runTheGameStream() {
          "with zero locks on hot threads");
     EXPECT(adapter.start(0U, true));
 
-    const auto cliId = generateSelfSignedRsa2048("LockLaw-Client");
+    const auto cliId = satellite::net::makeCertificate("LockLaw-Client");
     EXPECT(cliId.has_value());
     if (!cliId) {
         adapter.stop();

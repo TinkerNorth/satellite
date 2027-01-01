@@ -5,8 +5,11 @@
 // with Satellite's native Protocol 7 mTLS store.
 #pragma once
 
+#include "core/file_notice.h"
 #include "core/tracked_mutex.h"
 #include "gamestream/gs_types.h"
+#include "net/own_files.h"
+#include "net/tls.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -17,11 +20,6 @@
 #include <vector>
 
 namespace satellite::gamestream {
-
-struct ServerIdentityPem {
-    std::string certPem;
-    std::string keyPem;
-};
 
 struct PairedClient {
     std::string uuid;
@@ -34,9 +32,7 @@ struct PairedClient {
 };
 
 // ── Clean-room OpenSSL X.509 / RSA / SHA-256 helpers (OpenSSL 3.x & 4.x) ─────
-std::optional<ServerIdentityPem> generateSelfSignedRsa2048(std::string_view commonName);
 bool isValidX509Pem(std::string_view certPem);
-std::optional<std::string> certFingerprintSha256Hex(std::string_view certPem);
 std::optional<std::vector<uint8_t>> certSignatureBytes(std::string_view certPem);
 std::optional<std::vector<uint8_t>> signRsaSha256(std::string_view keyPem,
                                                   std::span<const uint8_t> data);
@@ -59,15 +55,20 @@ class GameStreamTrustStore {
     explicit GameStreamTrustStore(std::filesystem::path storageDir = {});
 
     // Loads or generates the isolated server RSA-2048 certificate and loads
-    // `gamestream_paired.json` if present.
+    // `gamestream_paired.json` if present. False while one of them cannot be read: with others,
+    // every client would take this PC for a stranger, and the next one to pair would own it.
     bool initialize();
 
+    // What whoever sits at the PC has to know of these files.
+    std::optional<FileNotice> notice() const;
+
     // Returns the isolated server certificate/key PEM pair.
-    ServerIdentityPem serverIdentity() const;
+    net::CertificateWithKey serverIdentity() const;
 
     // Registers a newly paired client. The first paired client automatically
     // receives PERM_ALL; every subsequent client defaults to PERM_VIEW_ONLY
-    // unless `explicitPermissions` is provided.
+    // unless `explicitPermissions` is provided. Nothing changes, here and in the next two, where
+    // the file cannot have it too.
     std::optional<PairedClient> addOrUpdateClient(std::string uuid, std::string name,
                                                   std::string certPem,
                                                   std::optional<uint32_t> explicitPermissions = {});
@@ -81,19 +82,19 @@ class GameStreamTrustStore {
     std::vector<PairedClient> listClients() const;
     size_t clientCount() const;
 
-    std::filesystem::path pairedJsonPath() const;
-    std::filesystem::path serverCertPath() const;
-    std::filesystem::path serverKeyPath() const;
-
   private:
-    bool loadLocked();
-    bool saveLocked() const;
-    bool ensureServerCertLocked();
+    bool loadIdentityLocked();
+    bool loadClientsLocked();
+    std::vector<PairedClient> clientsToChangeLocked();
+    bool keepLocked(std::vector<PairedClient> clients);
 
-    std::filesystem::path storageDir_;
+    const std::filesystem::path storageDir_;
     mutable TrackedMutex mutex_{"gamestream.trustStore"};
-    ServerIdentityPem serverIdentity_;
+    std::optional<OwnFiles> pairings_; // none in memory
+    net::CertificateWithKey serverIdentity_;
     std::vector<PairedClient> clients_;
+    bool isLoaded_ = false;
+    std::optional<FileNotice> notice_;
 };
 
 } // namespace satellite::gamestream

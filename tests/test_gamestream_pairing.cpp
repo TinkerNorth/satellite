@@ -9,7 +9,6 @@
 #include <array>
 #include <chrono>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <new>
 #include <string>
@@ -29,18 +28,17 @@ struct FakeClock {
 struct TestClientCreds {
     std::string uuid;
     std::string name;
-    ServerIdentityPem id;
+    satellite::net::CertificateWithKey id;
     std::string fp;
 };
 
 TestClientCreds makeClient(std::string uuid, std::string name) {
-    auto id = generateSelfSignedRsa2048(name);
+    auto id = satellite::net::makeCertificate(name);
     EXPECT(id.has_value());
     if (!id) { return {}; }
-    auto fp = certFingerprintSha256Hex(id->certPem);
-    EXPECT(fp.has_value());
-    if (!fp) { return {}; }
-    return TestClientCreds{std::move(uuid), std::move(name), std::move(*id), std::move(*fp)};
+    std::string fp = satellite::net::certSha256Hex(id->certPem);
+    EXPECT(!fp.empty());
+    return TestClientCreds{std::move(uuid), std::move(name), std::move(*id), std::move(fp)};
 }
 
 std::array<uint8_t, 16> clientSalt() {
@@ -256,46 +254,6 @@ void testOtpSignedByAnother() {
 
 int main() {
     return satellite::test::runMain("test_gamestream_pairing", [] {
-        const auto tmpDir =
-            std::filesystem::temp_directory_path() / "satellite_test_gamestream_pairing";
-        std::error_code ec;
-        std::filesystem::remove_all(tmpDir, ec);
-
-        {
-            TEST("isolated trust store persists gamestream_paired.json and enforces Apollo perms");
-            GameStreamTrustStore store(tmpDir);
-            EXPECT(store.initialize());
-            EXPECT(std::filesystem::exists(store.serverCertPath()));
-            EXPECT(std::filesystem::exists(store.serverKeyPath()));
-            EXPECT(store.pairedJsonPath().filename() == "gamestream_paired.json");
-
-            const auto c1 = makeClient("uuid-1", "Living Room TV");
-            const auto c2 = makeClient("uuid-2", "Guest Tablet");
-
-            const auto added1 = store.addOrUpdateClient(c1.uuid, c1.name, c1.id.certPem);
-            EXPECT(added1.has_value());
-            EXPECT_EQ(added1->permissions, PERM_ALL);
-            EXPECT(added1->isPrimary);
-
-            const auto added2 = store.addOrUpdateClient(c2.uuid, c2.name, c2.id.certPem);
-            EXPECT(added2.has_value());
-            EXPECT_EQ(added2->permissions, PERM_VIEW_ONLY);
-            EXPECT(!added2->isPrimary);
-
-            EXPECT(store.setClientPermissions(c2.uuid, PERM_VIEW_ONLY | PERM_CONTROLLER_INPUT));
-
-            // Reload from disk into a fresh trust store instance.
-            GameStreamTrustStore reloaded(tmpDir);
-            EXPECT(reloaded.initialize());
-            EXPECT_EQ(reloaded.clientCount(), size_t{2});
-            const auto r1 = reloaded.findByFingerprint(c1.fp);
-            const auto r2 = reloaded.findByUuid(c2.uuid);
-            EXPECT(r1.has_value() && r1->permissions == PERM_ALL);
-            EXPECT(r2.has_value() && r2->permissions == (PERM_VIEW_ONLY | PERM_CONTROLLER_INPUT));
-            EXPECT(reloaded.removeClient(c2.uuid));
-            EXPECT_EQ(reloaded.clientCount(), size_t{1});
-        }
-
         {
             TEST("full 5-phase Moonlight pairing succeeds only while window is open");
             FakeClock clock;
@@ -434,7 +392,5 @@ int main() {
         testDestructionWipesAPairingThatIsHalfway();
         testLockedOutAtEveryStep();
         testOtpSignedByAnother();
-
-        satellite::test::removeTestDir(tmpDir);
     });
 }

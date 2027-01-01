@@ -296,7 +296,6 @@ set(SATELLITE_NET_SOURCES
     ${SATELLITE_ROUTES_CLIENT_SOURCES}
     ${SATELLITE_SCREEN_JSON_SOURCES}
     src/net/config_io.cpp
-    src/net/tls.cpp
     src/net/machine_id.cpp
     src/net/pairing.cpp
     src/net/pairing_keys.cpp
@@ -3525,6 +3524,7 @@ if(TARGET satellite)
         src/gamestream/gs_audio_sender.cpp
         src/gamestream/gs_control_server.cpp
         src/gamestream/gs_host.cpp
+        src/net/tls.cpp
     )
     add_library(satellite_gamestream STATIC ${SATELLITE_GAMESTREAM_SOURCES})
     target_link_libraries(satellite_gamestream PUBLIC satellite_platform_sys)
@@ -3570,6 +3570,7 @@ if(TARGET satellite)
     endif()
 
     foreach(gs_test IN ITEMS
+        test_gamestream_trust_store
         test_gamestream_pairing
         test_gamestream_http
         test_gamestream_rtsp

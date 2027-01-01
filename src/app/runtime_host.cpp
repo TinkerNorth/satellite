@@ -227,9 +227,12 @@ struct RuntimeHost::Impl {
         const std::shared_ptr<const Config> cfg = configStore.current();
         if (!cfg->gamestreamHost) return true;
         if (ensureMachineId().empty()) return false;
-        gamestream.start(static_cast<uint16_t>(cfg->gamestreamHttpPort),
-                         cfg->gamestreamAllowDoubleRefresh);
-        return true;
+        const bool isStarted = gamestream.start(static_cast<uint16_t>(cfg->gamestreamHttpPort),
+                                                cfg->gamestreamAllowDoubleRefresh);
+        if (onFileNotices) onFileNotices();
+        const std::optional<FileNotice> notice = gamestream.host().trustStore().notice();
+        const bool isForAFile = notice && rowOf(notice->trouble).lasts;
+        return isStarted || !isForAFile; // waiting changes nothing else
     }
 
     bool startClientApi() {
@@ -254,8 +257,14 @@ struct RuntimeHost::Impl {
 
     std::vector<FileNotice> fileNotices() {
         std::vector<FileNotice> out = configStore.notices();
-        const std::lock_guard<std::mutex> lk(certificateMtx);
-        if (certificateNotice) out.push_back(*certificateNotice);
+        const auto add = [&out](const std::optional<FileNotice>& notice) {
+            if (notice) out.push_back(*notice);
+        };
+        {
+            const std::lock_guard<std::mutex> lk(certificateMtx);
+            add(certificateNotice);
+        }
+        if (configStore.gamestreamHost()) add(gamestream.host().trustStore().notice());
         return out;
     }
 

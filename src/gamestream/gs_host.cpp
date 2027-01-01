@@ -40,10 +40,7 @@ GameStreamHost::~GameStreamHost() { stop(); }
 
 bool GameStreamHost::start() {
     std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
-    if (!initialized_) {
-        if (!trustStore_.initialize()) { return false; }
-        initialized_ = true;
-    }
+    if (!trustStore_.initialize()) { return false; }
     if (enabled_.load(std::memory_order_acquire)) { return bindListenersLocked(); }
     return true;
 }
@@ -78,10 +75,7 @@ bool GameStreamHost::setEnabled(bool enabled) {
     {
         std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
         if (enabled_.load(std::memory_order_acquire)) { return true; }
-        if (!initialized_) {
-            if (!trustStore_.initialize()) { return false; }
-            initialized_ = true;
-        }
+        if (!trustStore_.initialize()) { return false; }
         bound = bindListenersLocked();
         if (bound) { enabled_.store(true, std::memory_order_release); }
     }

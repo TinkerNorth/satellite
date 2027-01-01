@@ -132,7 +132,6 @@ class GameStreamHost {
     TrackedMutex mediaConfigMutex_{"gamestream.media_cfg"};
     GameStreamHostOptions options_;
     IGameStreamMediaBridge* mediaBridge_ = nullptr;
-    bool initialized_ = false;
     std::atomic<bool> enabled_{false};
     std::atomic<bool> activeSession_{false};
 

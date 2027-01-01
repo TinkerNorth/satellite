@@ -263,7 +263,7 @@ fails for a suite that is not in it.
 | Capture and encoding | `bitstream_vui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_d3d11_warp`, `win_capture_encode_unit`, `win_screen_ports`, `linux_picture_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
 | Monitors | `display_strategy_policy`, `display_topology_journal`, `display_rect_mailbox`, `vdisplay_mode_policy`, `vdisplay_recovery`, `vdisplay_wire`, `satdisplay_protocol`, `satdisplay_ring`, `linux_vdisplay_policy`, `linux_vdisplay`, `mac_vdisplay_policy`, `mac_vdisplay` |
 | Apps and games | `app_table`, `library_index`, `steam_vdf`, `screen_app_close_reliability`, `win_apps_decision`, `linux_apps_policy`, `protocol7_steamos` |
-| GameStream | `gamestream_pairing`, `gamestream_http`, `gamestream_rtsp`, `gamestream_media`, `gamestream_control`, `gamestream_adapter` |
+| GameStream | `gamestream_trust_store`, `gamestream_pairing`, `gamestream_http`, `gamestream_rtsp`, `gamestream_media`, `gamestream_control`, `gamestream_adapter` |
 | Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `cast_session_supervisor`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `sctp_codec`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `tls`, `network_info`, `ipv4_util`, `net_compat`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_tokens_contract`, `httplib_idle` |
@@ -1150,6 +1150,7 @@ follows is one pure table (`core/own_file_policy.h`):
 | `config.json` | The settings and the paired devices | No client is served until it can be | The defaults; the person is told |
 | `machine-id` | How clients know this PC again | It is not announced, and clients go by the address | A new one |
 | `server-cert.pem`, `server-key.pem` | The client API's certificate | The client API stays closed until it can be | A new pair; clients report a changed identity, and the person is told |
+| `gamestream/gamestream-server-cert.pem`, `-key.pem`, `gamestream/gamestream_paired.json` | The same and who is paired, for GameStream | GameStream stays off until they can be | New ones; the person is told |
 
 They lie beside the settings. What a person has to know
 of them (`core/file_notice.h`) is in the log, on every view of the dashboard, and in
