@@ -342,7 +342,9 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 ; Don't leave behind empty %APPDATA% / %LOCALAPPDATA% trees. Logs and
 ; dumps under LocalAppData stick around (uninsneveruninstall on [Dirs]) so
 ; a user reinstalling after a crash still has the dump file.
-Type: files;          Name: "{userappdata}\satellite\config.json"
+; The settings have a copy beside them, and a damaged file is kept. Each has the
+; pairing keys in it.
+Type: files;          Name: "{userappdata}\satellite\config.json*"
 Type: dirifempty;     Name: "{userappdata}\satellite"
 
 [Code]

@@ -47,7 +47,7 @@ describing another.
 
 ## 2. What stays on your PC
 
-**Configuration.** Satellite keeps one JSON file: `%APPDATA%\satellite\config.json`
+**Configuration.** Satellite keeps its settings in a JSON file: `%APPDATA%\satellite\config.json`
 on Windows, `$XDG_CONFIG_HOME/satellite/config.json` (usually
 `~/.config/satellite/config.json`) on Linux. It holds your settings (the UDP
 port, the screen port, autostart, discovery broadcast, the network interface,
@@ -56,7 +56,10 @@ the controller audio switches, the *Allow screen and sound* switch, the
 clients: each one's name, its public key and the pairing secret Satellite
 derived with it. On Linux Wayland, it also keeps the system's screen-picker
 restore token (`screenRestoreToken`) so your desktop does not have to ask which
-display to share every time. Nothing in it is uploaded anywhere.
+display to share every time. Beside it lies a copy, `config.json.bak`, for the
+day the file is damaged, and a damaged file is kept as `config.json.damaged-1` and
+so on until you delete it. They hold the same as the file does. Nothing in them is
+uploaded anywhere.
 
 **Logs.** A rolling log of what Satellite is doing (pairings, sessions,
 errors, and that a picture or a sound began or ended, never what was in it or

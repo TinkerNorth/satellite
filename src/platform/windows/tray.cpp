@@ -76,10 +76,11 @@ static satellite::tray::TrayStatusInput currentTrayStatus(const TrayServices& se
         in.udpPort = cfg->udpPort;
         in.screenPort = cfg->screenPort;
         in.clientPort = DEFAULT_CLIENT_PORT;
-        in.webPort = cfg->webPort;
     }
+    in.webPort = g_webPort;
     in.screenRows = services.screen.tooltipRows();
     in.physicalMonitorsBlanked = services.screen.physicalMonitorsBlanked();
+    in.isFileUnread = services.screen.isFileUnread();
     in.pendingPairRequests = pendingPairRequests().size();
     const UpdateStatusSnapshot upd = services.updates.snapshot();
     in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
@@ -207,9 +208,8 @@ static void openUrl(const wchar_t* url) {
 }
 
 static std::wstring webUiUrl(const wchar_t* path = L"") {
-    const int webPort = g_configStore->current()->webPort;
     wchar_t buf[128]{};
-    StringCchPrintfW(buf, ARRAYSIZE(buf), L"http://localhost:%d%s", webPort, path);
+    StringCchPrintfW(buf, ARRAYSIZE(buf), L"http://localhost:%d%s", g_webPort.load(), path);
     return {buf};
 }
 

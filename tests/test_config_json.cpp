@@ -116,17 +116,21 @@ static void test_special_chars_in_name() {
     if (!out.pairedDevices.empty()) { EXPECT_EQ(out.pairedDevices[0].name, d.name); }
 }
 
-static void test_tolerant_parsing() {
-    TEST("empty/garbage/truncated input does not throw and keeps defaults");
+static void test_what_is_no_settings() {
+    TEST("empty, truncated, zeroed and garbage input, another top level, and paired devices that "
+         "are "
+         "no list: it says that these are no settings, does not throw, and keeps the defaults");
     const Config defaults;
 
     for (const std::string& bad :
          {std::string(""), std::string("not json"), std::string("{\"udpPort\":"),
-          std::string("[1,2,3]"), std::string("12345"), std::string("null")}) {
+          std::string("[1,2,3]"), std::string("12345"), std::string("null"), std::string(64, '\0'),
+          std::string(R"({"udpPort":1,"pairedDevices":{"id":"dev-0"}})"),
+          std::string(R"({"udpPort":1,"pairedDevices":null})")}) {
         Config cfg;
         bool threw = false;
         try {
-            parseConfigInto(bad, cfg);
+            EXPECT(!parseConfigInto(bad, cfg));
         } catch (...) { threw = true; }
         EXPECT(!threw);
         EXPECT_EQ(cfg.udpPort, defaults.udpPort);
@@ -138,7 +142,8 @@ static void test_tolerant_parsing() {
 static void test_present_overrides_absent_keeps_default() {
     TEST("present key overrides; absent keys keep struct defaults");
     Config cfg;
-    parseConfigInto(R"({"udpPort":1234})", cfg);
+    EXPECT(parseConfigInto("{}", cfg));
+    EXPECT(parseConfigInto(R"({"udpPort":1234})", cfg));
     EXPECT_EQ(cfg.udpPort, 1234);
     EXPECT(cfg.autoCheck);
     EXPECT(cfg.allowReversePairingWhenWindowClosed);
@@ -150,6 +155,61 @@ static void test_present_overrides_absent_keeps_default() {
     EXPECT(!toggled.allowReversePairingWhenWindowClosed);
     parseConfigInto(R"({"allowReversePairingWhenWindowClosed":true})", toggled);
     EXPECT(toggled.allowReversePairingWhenWindowClosed);
+}
+
+static PairedDevice device(const std::string& id, const std::string& key,
+                           DeviceRole role = DeviceRole::Guest) {
+    PairedDevice d;
+    d.id = id;
+    d.name = "Name of " + id;
+    d.sharedKeyHex = key;
+    d.role = role;
+    return d;
+}
+
+static void test_with_changes() {
+    Config before;
+    before.udpPort = 1111;
+    before.allowScreen = true;
+    before.networkInterface = "eth0";
+    before.pairedDevices = {device("stays", "k1"), device("goes", "k2"), device("rekeyed", "k3")};
+
+    TEST("withChanges: nothing changed, so it is the settings that were read, whatever they are");
+    Config onto;
+    onto.udpPort = 2222;
+    onto.pairedDevices = {device("other", "k4")};
+    EXPECT(isSameConfig(withChanges(before, before, onto), onto));
+    EXPECT(!isSameConfig(before, onto));
+
+    TEST("withChanges: where the file has what it had, the changes are all kept");
+    Config now = before;
+    now.allowScreen = false;
+    now.networkInterface.clear();
+    now.pairedDevices = {device("stays", "k1"), device("rekeyed", "k5"), device("new", "k6")};
+    EXPECT(isSameConfig(withChanges(before, now, before), now));
+
+    TEST("withChanges: a setting that was changed here wins, and the others are the file's");
+    onto = before;
+    onto.udpPort = 3333;
+    onto.allowScreen = true;
+    onto.networkInterface = "wlan0";
+    onto.pairedDevices = {device("stays", "k1", DeviceRole::Admin), device("goes", "k2"),
+                          device("rekeyed", "k3"), device("theirs", "k7")};
+    now = before;
+    now.allowScreen = false;
+    now.pairedDevices = {device("stays", "k1"), device("rekeyed", "k5"), device("new", "k6")};
+    const Config merged = withChanges(before, now, onto);
+    EXPECT_EQ(merged.udpPort, 3333);
+    EXPECT(!merged.allowScreen);
+    EXPECT_EQ(merged.networkInterface, std::string("wlan0"));
+
+    TEST(
+        "withChanges: a device that was removed here stays away, one that was paired again has its "
+        "new key, and nobody's other device is lost");
+    Config wanted = merged;
+    wanted.pairedDevices = {device("stays", "k1", DeviceRole::Admin), device("rekeyed", "k5"),
+                            device("theirs", "k7"), device("new", "k6")};
+    EXPECT(isSameConfig(merged, wanted));
 }
 
 static void test_paired_device_missing_id_skipped() {
@@ -558,7 +618,8 @@ int main() {
     return satellite::test::runMain("config_json", [] {
         test_full_round_trip();
         test_special_chars_in_name();
-        test_tolerant_parsing();
+        test_what_is_no_settings();
+        test_with_changes();
         test_present_overrides_absent_keeps_default();
         test_paired_device_missing_id_skipped();
         test_shared_key_on_disk_name();

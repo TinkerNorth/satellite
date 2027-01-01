@@ -18,6 +18,7 @@ import { barSVG } from './loaders.js';
 import { registerView } from './router.js';
 import { showOffline } from './offline_monitor.js';
 import { getNetInfo } from './netinfo_view.js';
+import { renderFileNotices } from './file_notices_view.js';
 import {
   checkBackendStatus,
   updateBackendPanel,
@@ -82,6 +83,7 @@ export function updateStatus(d) {
   if (d.backend) {
     updateBackendPanel(d.backend, d.backendAvailable);
   }
+  renderFileNotices(d.files);
 }
 
 export async function pollDashboardStatus() {

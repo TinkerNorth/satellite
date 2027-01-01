@@ -42,11 +42,12 @@ void logBeaconSwitch(bool enabled) {
 }
 
 // pairPort / httpPort both carry the single HTTPS client API port.
-void sendBeacon(SOCKET sock, sockaddr_in& dest, const char* hostname, const BeaconConfig& cfg,
-                const std::string& machineId) {
+// The stable per-install id outlives DHCP lease changes, so the dish keys its
+// remembered-satellite entry on this instead of the mutable IP.
+void sendBeacon(SOCKET sock, sockaddr_in& dest, const char* hostname, const BeaconConfig& cfg) {
     dest.sin_port = htons(static_cast<uint16_t>(cfg.discPort));
     const std::string beacon = buildDiscoveryBeacon(hostname, cfg.udpPort, DEFAULT_CLIENT_PORT,
-                                                    DEFAULT_CLIENT_PORT, machineId);
+                                                    DEFAULT_CLIENT_PORT, ensureMachineId());
     sendto(sock, beacon.c_str(), static_cast<int>(beacon.size()), 0,
            reinterpret_cast<sockaddr*>(&dest), sizeof(dest));
 }
@@ -69,10 +70,6 @@ void discoveryThread(uint32_t to) {
     char hostname[256] = {};
     netGetHostname(hostname, sizeof(hostname));
 
-    // Stable per-install id: outlives DHCP lease changes, so the dish keys its
-    // remembered-satellite entry on this instead of the mutable IP.
-    const std::string machineId = ensureMachineId();
-
     sockaddr_in dest{};
     dest.sin_family = AF_INET;
     dest.sin_addr.s_addr = to;
@@ -91,7 +88,7 @@ void discoveryThread(uint32_t to) {
             logBeaconSwitch(cfg.enabled);
             announced = cfg.enabled;
         }
-        if (cfg.enabled) sendBeacon(sock, dest, hostname, cfg, machineId);
+        if (cfg.enabled) sendBeacon(sock, dest, hostname, cfg);
 
         std::unique_lock<std::mutex> lk(g_discMtx);
         const auto woke = [&] { return !g_appRunning || g_discWakeGen != seenGen; };

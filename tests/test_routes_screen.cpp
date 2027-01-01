@@ -1385,7 +1385,7 @@ int main() {
     setenv("XDG_CONFIG_HOME", made, 1);
     return satellite::test::runMain("test_routes_screen", [made] {
         const std::filesystem::path home = made;
-        g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
+        g_configStore = std::make_unique<ConfigStore>(Config{}, nullptr);
         g_appRunning = true;
         g_webDir = WEB_DIR;
         logWriter().start(std::make_unique<DiscardingLogSink>());

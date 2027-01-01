@@ -24,10 +24,16 @@ ShownPlace placeOf(const screen::ScreenOverview::Spot& spot) {
     return {};
 }
 
+std::vector<std::string> joined(std::vector<std::string> rows,
+                                const std::vector<std::string>& more) {
+    rows.insert(rows.end(), more.begin(), more.end());
+    return rows;
+}
+
 } // namespace
 
-TrayScreen::TrayScreen(screen::ScreenService& screen, ScreenWords words)
-    : screen_(screen), words_(std::move(words)) {}
+TrayScreen::TrayScreen(screen::ScreenService& screen, ScreenWords words, FileNotices fileNotices)
+    : screen_(screen), words_(std::move(words)), fileNotices_(std::move(fileNotices)) {}
 
 std::vector<ScreenNotice> TrayScreen::refresh() {
     const screen::ScreenOverview now = screen_.overview();
@@ -47,13 +53,20 @@ std::vector<ScreenNotice> TrayScreen::refresh() {
     }
     const ScreenSign before =
         std::exchange(sign_, signOf(placeOf(now.picture), placeOf(now.sound)));
-    return noticesSince(before, sign_, words_);
+    std::vector<ScreenNotice> due = noticesSince(before, sign_, words_);
+    const std::vector<FileNotice> filesBefore = std::exchange(files_, fileNotices_());
+    for (ScreenNotice& notice : noticesSince(filesBefore, files_, words_)) {
+        due.push_back(std::move(notice));
+    }
+    return due;
 }
 
-std::vector<std::string> TrayScreen::rows() const { return signRows(sign_, words_); }
+std::vector<std::string> TrayScreen::rows() const {
+    return joined(fileRows(files_, words_), signRows(sign_, words_));
+}
 
 std::vector<std::string> TrayScreen::tooltipRows() const {
-    return satellite::tray::tooltipRows(sign_, words_);
+    return joined(fileRows(files_, words_), satellite::tray::tooltipRows(sign_, words_));
 }
 
 std::string TrayScreen::restoreDisplaysItem() const {

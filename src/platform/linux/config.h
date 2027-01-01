@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 #include "core/autostart_policy.h"
-#include "core/config_io.h"
+#include "net/config_io.h"
 #include "globals.h"
 
 // $XDG_CONFIG_HOME, or ~/.config. Not created.

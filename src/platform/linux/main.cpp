@@ -191,10 +191,10 @@ static void logPrivateFiles(const std::vector<PrivateFileReport>& reports) {
 
 // The settings, with what was chosen outside of them: whether Satellite starts at login, which the
 // entry for it says.
-static Config loadSettings() {
-    Config cfg = loadConfig();
-    cfg.autoStart = satellite::startsAtLogin(cfg.autoStart, autoStartOwner());
-    return cfg;
+static LoadedConfig loadSettings(ConfigFile& file) {
+    LoadedConfig found = file.load();
+    found.config.autoStart = satellite::startsAtLogin(found.config.autoStart, autoStartOwner());
+    return found;
 }
 
 static std::string resolveWebDir() {
@@ -248,7 +248,10 @@ int main() {
     if (!startNetwork() || !startCrypto()) return 1;
     LogAdapter logAdapter;
     const std::vector<PrivateFileReport> privateFiles = narrowPrivateFiles(configFolder().string());
-    g_configStore = std::make_unique<ConfigStore>(loadSettings(), saveConfig, &logAdapter);
+    ConfigFile configFile;
+    g_configStore = std::make_unique<ConfigStore>(
+        [&configFile] { return loadSettings(configFile); },
+        [&configFile](const Config& cfg) { return configFile.save(cfg); }, &logAdapter);
     repairAutoStart(g_configStore->current()->autoStart);
 
     crash::init(g_configStore->current()->crashReporting, (configFolder() / "sentry").string());
@@ -297,8 +300,8 @@ int main() {
         if (stat(bundled.c_str(), &iconSt) == 0) screenSignIcon = bundled;
     }
     satellite::screen::linuxos::LinuxScreenSign screenSign(
-        [&screen = runtime.screen()] { screen.stopShowing(); },
-        [] { return g_configStore->current()->webPort; }, std::move(screenSignIcon));
+        [&screen = runtime.screen()] { screen.stopShowing(); }, [] { return g_webPort.load(); },
+        std::move(screenSignIcon));
     runtime.screen().setChangeCallback([&screen = runtime.screen(), &screenSign] {
         requestTrayRefresh();
         screenSign.sync(satellite::screen::linuxos::activeSignFromOverview(screen.overview()));
@@ -315,7 +318,7 @@ int main() {
     openNetlinkWakePipe();
     std::thread netlinkWatcher(netlinkWatcherThread);
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
-                                              APP_TITLE, g_configStore->current()->webPort));
+                                              APP_TITLE, g_webPort.load()));
 
     if (!runTrayLoop(runtime, screenSign) || g_appRunning) {
         if (g_appRunning) runHeadlessLoop();

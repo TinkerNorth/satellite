@@ -8,12 +8,12 @@
 #include "app/audio_settings.h"
 #include "app/cast_host.h"
 #include "app/cast_media_bridge.h"
+#include "app/patient_start.h"
 #include "app/screen_host.h"
 #include "app/screen_service.h"
 #include "app/screen_settings.h"
 #include "config.h"
 #include "core/config_effects.h"
-#include "core/config_io.h"
 #include "core/config_store.h"
 #include "core/controller_db_service.h"
 #include "core/file_util.h"
@@ -25,21 +25,24 @@
 #include "gamestream/gs_satellite_adapter.h"
 #include "globals.h"
 #include "net/atomic_file.h"
+#include "net/config_io.h"
 #include "net/discovery.h"
 #include "net/local_iface.h"
 #include "net/machine_id.h"
 #include "net/mdns_responder.h"
 #include "net/pin_rotation.h"
 #include "net/receiver.h"
+#include "net/routes_admin.h"
 #include "net/session_crypto.h"
 #include "net/sha256_util.h"
-#include "net/tls.h"
 #include "net/webserver.h"
 #include "updater_adapter.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -66,8 +69,8 @@ buildScreenPorts(const RuntimeHostConfig& cfg,
 satellite::gamestream::GameStreamSatelliteOptions buildGameStreamOptions() {
     satellite::gamestream::GameStreamSatelliteOptions gsOpts;
     gsOpts.isolatedTrustDir = configFolder() / "gamestream";
-    gsOpts.uniqueId = ensureMachineId();
     gsOpts.refreshIdentity = [](satellite::gamestream::HostIdentity& id) {
+        id.uniqueId = satellite::gamestream::formatMachineIdAsUuid(ensureMachineId());
         char hostBuf[128] = {};
         if (netGetHostname(hostBuf, sizeof(hostBuf)) && hostBuf[0] != '\0') {
             id.hostName = hostBuf;
@@ -98,8 +101,13 @@ struct RuntimeHost::Impl {
     satellite::gamestream::GameStreamSatelliteAdapter gamestream;
     PinRotation pins;
     satellite::ConfigEffects effects;
-    RouteServices routeServices;
     HttpServers servers;
+    RouteServices routeServices;
+    std::function<void()> onFileNotices;
+    std::mutex certificateMtx;
+    std::optional<FileNotice> certificateNotice;
+    PatientStart starts;
+    std::atomic<bool> isServing{false};
 
     std::thread recvThread;
     std::thread adminThread;
@@ -137,11 +145,16 @@ struct RuntimeHost::Impl {
               &screen,
               cfg.openScreenPermission,
               &gamestream,
-              &serverCertSha256Hex,
+              [this] { return clientCertSha256Hex(servers); },
               &satellite::crash::active,
               &effects,
               &triggerSystemSleep,
-          } {
+              [this] { return fileNotices(); },
+          },
+          onFileNotices(cfg.onConfigChanged),
+          starts({[this] { return startServices(); }, [this] { return startGameStream(); },
+                  [this] { return startClientApi(); }}) {
+        g_webPort = configStore.current()->webPort;
         satellite::setSha256Provider(&satellite::net::sha256Chunks);
         sessions.setRandomBytes(fillRandomBytes);
         sessions.setKeyDeriverEx(deriveSessionKeyEx);
@@ -193,6 +206,63 @@ struct RuntimeHost::Impl {
 
         if (cfg.onUpdateStatus) { updates.setStatusCallback(std::move(cfg.onUpdateStatus)); }
     }
+
+    // Nothing that goes by the settings runs before they are known: with the defaults, every
+    // paired device would be turned away and forget this PC, and what was switched off be on.
+    bool startServices() {
+        if (!configStore.isKnown()) return false;
+        effects.apply(configStore);
+        updates.start();
+        controllerDb.start();
+        screen.start();
+        recvThread = std::thread(receiverThread, std::ref(sessions), std::ref(clientAdapter));
+        discThread = std::thread(discoveryThread, INADDR_BROADCAST);
+        mdnsThread = std::thread(mdnsResponderThread);
+        isServing = true;
+        return true;
+    }
+
+    bool startGameStream() {
+        if (!configStore.isKnown()) return false;
+        const std::shared_ptr<const Config> cfg = configStore.current();
+        if (!cfg->gamestreamHost) return true;
+        if (ensureMachineId().empty()) return false;
+        gamestream.start(static_cast<uint16_t>(cfg->gamestreamHttpPort),
+                         cfg->gamestreamAllowDoubleRefresh);
+        return true;
+    }
+
+    bool startClientApi() {
+        if (!configStore.isKnown()) return false;
+        const ClientServerStart opened = openClientServer(servers);
+        tellOfCertificate(opened.notice);
+        if (!opened.isReady) return !opened.notice; // waiting changes nothing else
+        clientThread = std::thread(clientApiThread, std::ref(servers.client), routeServices);
+        return true;
+    }
+
+    void tellOfCertificate(const std::optional<FileNotice>& notice) {
+        {
+            const std::lock_guard<std::mutex> lk(certificateMtx);
+            if (certificateNotice == notice) return;
+            certificateNotice = notice;
+        }
+        logMsg(notice ? LogLevel::WARN : LogLevel::INFO, "client",
+               notice ? logLineOf(*notice) : std::string("The certificate can be read again"));
+        if (onFileNotices) onFileNotices();
+    }
+
+    std::vector<FileNotice> fileNotices() {
+        std::vector<FileNotice> out = configStore.notices();
+        const std::lock_guard<std::mutex> lk(certificateMtx);
+        if (certificateNotice) out.push_back(*certificateNotice);
+        return out;
+    }
+
+    void onSettingsTakenOver(const Config& before) {
+        if (isServing) tellOfNewSettings(routeServices, before, *configStore.current());
+        starts.nudge();
+    }
 };
 
 RuntimeHost::RuntimeHost(RuntimeHostConfig config)
@@ -205,36 +275,24 @@ satellite::screen::ScreenService& RuntimeHost::screen() noexcept { return impl_-
 UpdateService& RuntimeHost::updates() noexcept { return impl_->updates; }
 HttpServers& RuntimeHost::httpServers() noexcept { return impl_->servers; }
 ConfigEffects& RuntimeHost::effects() noexcept { return impl_->effects; }
+std::vector<FileNotice> RuntimeHost::fileNotices() { return impl_->fileNotices(); }
 
 void RuntimeHost::start() {
     if (impl_->started) return;
     impl_->started = true;
-    impl_->updates.start();
     impl_->controllerDb.load();
-    impl_->controllerDb.start();
-    impl_->screen.start();
-    if (const auto gsCfg = impl_->configStore.current(); gsCfg->gamestreamHost) {
-        impl_->gamestream.start(static_cast<uint16_t>(gsCfg->gamestreamHttpPort),
-                                gsCfg->gamestreamAllowDoubleRefresh);
-    }
-    openClientServer(impl_->servers);
-    impl_->recvThread =
-        std::thread(receiverThread, std::ref(impl_->sessions), std::ref(impl_->clientAdapter));
-    const httplib::Server* const clientApi =
-        impl_->servers.client ? &*impl_->servers.client : nullptr;
+    impl_->configStore.setTakenOverCallback(
+        [impl = impl_.get()](const Config& before) { impl->onSettingsTakenOver(before); });
+    impl_->starts.start();
     impl_->adminThread = std::thread(adminHttpThread, std::ref(impl_->servers.admin),
-                                     impl_->routeServices, clientApi);
-    if (impl_->servers.client) {
-        impl_->clientThread =
-            std::thread(clientApiThread, std::ref(*impl_->servers.client), impl_->routeServices);
-    }
-    impl_->discThread = std::thread(discoveryThread, INADDR_BROADCAST);
-    impl_->mdnsThread = std::thread(mdnsResponderThread);
+                                     impl_->routeServices, &impl_->servers.client);
 }
 
 void RuntimeHost::stopTransport() {
     if (impl_->transportStopped) return;
     impl_->transportStopped = true;
+    impl_->configStore.setTakenOverCallback({});
+    impl_->starts.stop();
     g_appRunning = false;
     wakeReceiver();
     wakeDiscovery();

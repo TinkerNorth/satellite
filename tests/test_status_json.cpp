@@ -154,7 +154,19 @@ static void test_status_exact_shape() {
             R"("controllerAudioHaptics":true,"controllerAudioKeepDefaultDevice":true,)"
             R"("crashReporting":false,"crashReportingActive":false,)"
             R"("mdnsResponderActive":true,"backendAvailable":true,)"
-            R"("backend":{"kind":"vigem","available":true}})"));
+            R"("backend":{"kind":"vigem","available":true},"files":[]})"));
+
+    TEST("what has become of Satellite's own files rides /api/status and SSE, never /api/debug");
+    StatusFields withFiles = makeFields();
+    withFiles.files = {{satellite::FileTrouble::SettingsUnsaved, "/home/me/config.json"},
+                       {satellite::FileTrouble::CertificateNew, "C:\\a\\server-key.pem.damaged-1"}};
+    const std::string files =
+        R"("files":[{"trouble":"settings-unsaved","lasts":true,"path":"/home/me/config.json"},)"
+        R"({"trouble":"certificate-new","lasts":false,)"
+        R"("path":"C:\\a\\server-key.pem.damaged-1"}])";
+    EXPECT(buildStatusJson(withFiles).ends_with(files + "}"));
+    EXPECT(jsonDump(buildSseStatusObject(withFiles)).ends_with(files + "}"));
+    EXPECT(buildDebugJson(withFiles).find("config.json") == std::string::npos);
 
     TEST("D-95 screen strategy preferences ride /api/status only, never SSE or /api/debug");
     const StatusFields f = makeFields();
@@ -289,7 +301,7 @@ static void test_sse_exact_shape() {
                     R"("autoStart":true,"backendAvailable":true,)"
                     R"("backend":{"kind":"vigem","available":true},)"
                     R"("submitOk":1000,"submitFail":7,"lastLoopUs":250,"decryptFail":3,)"
-                    R"("replayDrop":5,"logSeq":42})"));
+                    R"("replayDrop":5,"logSeq":42,"files":[]})"));
 }
 
 static void test_senderIpLabel() {

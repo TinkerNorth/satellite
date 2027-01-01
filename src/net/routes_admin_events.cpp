@@ -34,6 +34,7 @@ std::string sseTick(const RouteServices& services) {
     readConfigStatus(f);
     readReceiverStatus(f);
     f.logSeq = currentLogSeq();
+    if (services.fileNotices) f.files = services.fileNotices();
 
     std::string frame = sseEvent("status", jsonDump(buildSseStatusObject(f)));
     frame += sseEvent("connections", buildConnectionsJson(svc));

@@ -95,7 +95,7 @@ namespace satellite::net::admin_routes {
 void readConfigStatus(satellite::StatusFields& f) {
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     f.udpPort = cfg->udpPort;
-    f.webPort = cfg->webPort;
+    f.webPort = g_webPort;
     f.autoStart = cfg->autoStart;
     f.allowMouseControl = cfg->allowMouseControl;
     f.allowKeyboardControl = cfg->allowKeyboardControl;

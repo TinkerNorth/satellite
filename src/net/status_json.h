@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "core/file_notice.h"
 #include "core/ipv4_util.h"
 #include "core/json.h"
 #include "core/update_types.h"
@@ -8,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace satellite {
 
@@ -76,8 +78,21 @@ struct StatusFields {
     uint64_t authBadProof = 0;
     uint64_t sessionsReaped = 0;
     JsonOut backend;
+    std::vector<FileNotice> files;
     JsonOut screen; // the media lane's counters; null where nothing can show it
 };
+
+inline JsonOut fileNoticesJson(const std::vector<FileNotice>& notices) {
+    JsonOut out = JsonOut::array();
+    for (const FileNotice& notice : notices) {
+        JsonOut j;
+        j["trouble"] = rowOf(notice.trouble).name;
+        j["lasts"] = rowOf(notice.trouble).lasts;
+        j["path"] = notice.path;
+        out.push_back(std::move(j));
+    }
+    return out;
+}
 
 inline std::string buildStatusJson(const StatusFields& f) {
     JsonOut j;
@@ -119,6 +134,7 @@ inline std::string buildStatusJson(const StatusFields& f) {
     j["mdnsResponderActive"] = f.mdnsResponderActive;
     j["backendAvailable"] = f.backendAvailable;
     j["backend"] = f.backend;
+    j["files"] = fileNoticesJson(f.files);
     return jsonDump(j);
 }
 
@@ -248,6 +264,7 @@ inline JsonOut buildSseStatusObject(const StatusFields& f) {
     j["decryptFail"] = f.decryptFail;
     j["replayDrop"] = f.replayDrop;
     j["logSeq"] = f.logSeq;
+    j["files"] = fileNoticesJson(f.files);
     return j;
 }
 

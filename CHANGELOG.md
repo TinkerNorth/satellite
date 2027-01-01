@@ -149,8 +149,19 @@ settled at protocol 1 to 5 are unchanged.
   pairings and the newest controller list.
 - Windows: in a folder whose path is longer than 260 letters, Satellite finds its helper,
   and its pairing link and the entries of its jump list start it.
-- A server certificate that is damaged, or that has lost its key, is replaced at the next
-  start. Before, no device could connect until somebody deleted the files.
+- **Settings and paired devices survive a file that cannot be read.** When a virus scanner
+  or a backup held the settings file for a moment as Satellite started, or the file was
+  damaged, Satellite started with the default settings and wrote them over the file at the
+  next change, and every device had to pair again. The same could happen to the
+  certificate, after which every device warned of a changed identity, and to the PC's id.
+  Now a file that cannot be read is left as it is and tried again until it can be, and
+  nothing is saved over it meanwhile. Each of these files has a copy beside it that
+  Satellite goes by until then, or starts from where the file is damaged, and the damaged
+  file is kept under a name that says so. The dashboard, the tray and the log say what has
+  happened.
+- A certificate or key that is damaged, or two that do not belong together, is replaced
+  from the copies, or by a new pair. Before, no device could connect until somebody
+  deleted the files.
 - **Start with Windows** and **Start at login** leave another Satellite's entry alone. The
   first change of any setting made an entry point to the Satellite that was running, a
   development build for example, and switching it off removed whichever there was. Now an

@@ -160,6 +160,43 @@ void testTheNotifications() {
               "screen: Tablet is showing this PC's screen | " + pixelPlays);
 }
 
+void testTheFiles() {
+    using satellite::FileNotice;
+    using satellite::FileTrouble;
+    const FileNotice unread{FileTrouble::SettingsUnsaved, "config.json"};
+    const FileNotice happened{FileTrouble::SettingsFromCopy, "config.json.damaged-1"};
+    const auto said = [](const std::vector<FileNotice>& before, const std::vector<FileNotice>& now,
+                         const ScreenWords& words) {
+        std::vector<std::string> out;
+        for (const ScreenNotice& notice : noticesSince(before, now, words)) {
+            EXPECT(notice.of == SignOf::Files);
+            out.push_back(notice.text);
+        }
+        return joined(out);
+    };
+
+    TEST("what becomes of Satellite's own files is said once, in the person's language");
+    EXPECT_EQ(said({}, {happened, unread}, {}),
+              std::string(satellite::rowOf(happened.trouble).english) + " | " +
+                  satellite::rowOf(unread.trouble).english);
+    EXPECT_EQ(said({happened}, {happened, unread}, {}),
+              std::string(satellite::rowOf(unread.trouble).english));
+    EXPECT_EQ(said({happened, unread}, {happened}, {}), std::string());
+    EXPECT_EQ(said({}, {unread}, wordsIn("de")),
+              jsonStr(stringsOf("de"), "files.settings-unsaved"));
+
+    TEST("the menu has a row for as long as a file cannot be read, and none for what has happened");
+    EXPECT_EQ(joined(fileRows({}, {})), std::string());
+    EXPECT_EQ(joined(fileRows({happened}, {})), std::string());
+    EXPECT_EQ(joined(fileRows({happened, unread}, {})), ScreenWords{}.filesUnread);
+
+    TEST("and the icon asks for attention as long");
+    TrayStatusInput in;
+    EXPECT(!trayNeedsAttention(in));
+    in.isFileUnread = true;
+    EXPECT(trayNeedsAttention(in));
+}
+
 void testEveryLanguageHasTheWords() {
     TEST("the English words are in the language file too, where a translator reads them");
     const Json file = stringsOf("en");
@@ -283,6 +320,7 @@ int main() {
         testTheMenu();
         testMarksInNames();
         testTheNotifications();
+        testTheFiles();
         testEveryLanguageHasTheWords();
         testTheMacsMenus();
         testTheSystemsLanguage();

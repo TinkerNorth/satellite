@@ -115,10 +115,10 @@ static void logPrivateFiles(const std::vector<PrivateFileReport>& reports) {
 
 // The settings, with what was chosen outside of them: whether Satellite starts at login, which the
 // entry for it says.
-static Config loadSettings() {
-    Config cfg = loadConfig();
-    cfg.autoStart = satellite::startsAtLogin(cfg.autoStart, autoStartOwner());
-    return cfg;
+static LoadedConfig loadSettings(ConfigFile& file) {
+    LoadedConfig found = file.load();
+    found.config.autoStart = satellite::startsAtLogin(found.config.autoStart, autoStartOwner());
+    return found;
 }
 
 // Inside an .app bundle the binary lives at Contents/MacOS/; the web UI is
@@ -153,7 +153,10 @@ static int runSatellite() {
         LogAdapter logAdapter;
         const std::vector<PrivateFileReport> privateFiles =
             narrowPrivateFiles(configFolder().string());
-        g_configStore = std::make_unique<ConfigStore>(loadSettings(), saveConfig, &logAdapter);
+        ConfigFile configFile;
+        g_configStore = std::make_unique<ConfigStore>(
+            [&configFile] { return loadSettings(configFile); },
+            [&configFile](const Config& cfg) { return configFile.save(cfg); }, &logAdapter);
         repairAutoStart(g_configStore->current()->autoStart);
 
         crash::init(g_configStore->current()->crashReporting, (configFolder() / "sentry").string());

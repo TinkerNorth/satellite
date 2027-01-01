@@ -293,11 +293,11 @@ ONE_HOME = (
     ),
     OneHome(
         re.compile(r"\bconfigPath\s*\("),
-        "core/config_io.h has the settings, whether there are any, and their folder; "
+        "net/config_io.h has the settings and their folder; "
         "of the text itself Windows makes another path",
         {
-            "src/core/config_io.h": "declares it",
-            "src/core/config_io.cpp": "is where a path is made of it",
+            "src/net/config_io.h": "declares it",
+            "src/net/config_io.cpp": "is where a path is made of it",
             "src/platform/windows/config.cpp": "knows where Windows wants the settings",
             "src/platform/linux/config.cpp": "knows where Linux wants the settings",
             "src/platform/macos/config.mm": "knows where macOS wants the settings",

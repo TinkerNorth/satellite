@@ -186,11 +186,23 @@ static void postScreenNotice(const satellite::tray::ScreenNotice& notice) {
     UNUserNotificationCenter* center = notificationCenter();
     if (center == nil) return;
     UNMutableNotificationContent* content = [[UNMutableNotificationContent alloc] init];
-    content.title = [NSString stringWithUTF8String:notice.text.c_str()];
-    const bool ofScreen = notice.of == satellite::tray::SignOf::Screen;
-    deliver(center,
-            ofScreen ? @"com.tinkernorth.satellite.screen" : @"com.tinkernorth.satellite.sound",
-            content, ofScreen ? "screen" : "sound");
+    NSString* text = [NSString stringWithUTF8String:notice.text.c_str()];
+    switch (notice.of) {
+    case satellite::tray::SignOf::Screen:
+        content.title = text;
+        deliver(center, @"com.tinkernorth.satellite.screen", content, "screen");
+        return;
+    case satellite::tray::SignOf::Sound:
+        content.title = text;
+        deliver(center, @"com.tinkernorth.satellite.sound", content, "sound");
+        return;
+    case satellite::tray::SignOf::Files:
+        content.title = @(APP_TITLE);
+        content.body = text; // sentences, which a title would cut; each of them stands
+        deliver(center, [@"com.tinkernorth.satellite.files." stringByAppendingString:text], content,
+                "files");
+        return;
+    }
 }
 
 static satellite::tray::ScreenWords screenWords() {
@@ -256,7 +268,8 @@ static void promptForPairing(const std::string& deviceId) {
         updates_ = &runtime->updates();
         sessions_ = &runtime->sessions();
         effects_ = &runtime->effects();
-        screen_.emplace(runtime->screen(), screenWords());
+        screen_.emplace(runtime->screen(), screenWords(),
+                        [runtime] { return runtime->fileNotices(); });
         lastAttention_ = false;
     }
     return self;
@@ -272,10 +285,11 @@ static void promptForPairing(const std::string& deviceId) {
         in.udpPort = cfg->udpPort;
         in.screenPort = cfg->screenPort;
         in.clientPort = DEFAULT_CLIENT_PORT;
-        in.webPort = cfg->webPort;
     }
+    in.webPort = g_webPort;
     in.screenRows = screen_->tooltipRows();
     in.physicalMonitorsBlanked = screen_->physicalMonitorsBlanked();
+    in.isFileUnread = screen_->isFileUnread();
     in.pendingPairRequests = pendingPairRequests().size();
     if (updates_ != nullptr) {
         const UpdateStatusSnapshot snap = updates_->snapshot();
@@ -326,8 +340,7 @@ static void promptForPairing(const std::string& deviceId) {
 }
 
 - (void)openLocalPath:(NSString*)path {
-    NSString* url = [NSString
-        stringWithFormat:@"http://localhost:%d%@", g_configStore->current()->webPort, path];
+    NSString* url = [NSString stringWithFormat:@"http://localhost:%d%@", g_webPort.load(), path];
     [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
 }
 

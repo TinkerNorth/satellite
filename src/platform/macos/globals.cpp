@@ -5,6 +5,7 @@ std::unique_ptr<ConfigStore> g_configStore;
 std::atomic<bool> g_appRunning{true};
 std::atomic<bool> g_listening{false};
 std::atomic<uint16_t> g_listeningPort{0};
+std::atomic<int> g_webPort{DEFAULT_WEB_PORT};
 std::atomic<bool> g_mdnsResponderActive{false};
 std::atomic<bool> g_uiAccess{false};
 std::atomic<uint64_t> g_packetCount{0};

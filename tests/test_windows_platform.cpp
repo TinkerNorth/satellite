@@ -27,33 +27,6 @@
 
 #include "test_util.h"
 
-static bool fileExists(const std::string& p) {
-    DWORD attrs = GetFileAttributesA(p.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0U);
-}
-
-// Config (de)serialization moved to nlohmann/json (core/config_json.h); the
-// JSON library is unit-tested by test_json. What this suite must still pin is
-// that special characters in persisted strings survive a save/load round-trip
-// through the public config API.
-static void testConfigEscapingRoundTrip() {
-    Config out;
-    out.networkInterface = "Eth \"quoted\" \\ backslash";
-    PairedDevice d;
-    d.id = "dev-special";
-    d.name = std::string("name\twith\ncontrol\x01 and \"quotes\"", 30);
-    d.sharedKeyHex = "00ff";
-    out.pairedDevices.push_back(d);
-    saveConfig(out);
-
-    Config in = loadConfig();
-    TEST("config round-trip: quotes/backslash in networkInterface survive");
-    EXPECT_EQ(in.networkInterface, out.networkInterface);
-    TEST("config round-trip: quotes/backslash/control in device name survive");
-    EXPECT_EQ(in.pairedDevices.size(), size_t{1});
-    if (in.pairedDevices.size() == 1) EXPECT_EQ(in.pairedDevices[0].name, d.name);
-}
-
 static void testConfigPath() {
     TEST("configPath: lives under satellite\\config.json");
     std::string p = configPath();
@@ -103,88 +76,6 @@ static void testLogRotationPreservesPreviousFiles() {
     EXPECT_EQ(one, std::string("first"));
     EXPECT_EQ(two, std::string("second"));
     std::filesystem::remove_all(dir, ec);
-}
-
-static void testConfigRoundTrip() {
-    Config out;
-    out.udpPort = 12345;
-    out.webPort = 23456;
-    out.discPort = 45678;
-    out.autoStart = true;
-    out.networkInterface = "Ethernet 2";
-    out.allowPublicNetwork = true;
-    PairedDevice d;
-    d.id = "device-1";
-    d.name = "Pixel 7";
-    d.lastIP = "192.168.1.42";
-    d.pairedAt = "2025-01-15";
-    d.sharedKeyHex = "deadbeef00";
-    out.pairedDevices.push_back(d);
-
-    saveConfig(out);
-
-    TEST("saveConfig: writes file");
-    EXPECT(fileExists(configPath()));
-
-    TEST("saveConfig: leaves no .tmp sibling behind");
-    EXPECT(!fileExists(configPath() + ".tmp"));
-
-    Config in = loadConfig();
-    TEST("loadConfig: round-trips ports");
-    EXPECT_EQ(in.udpPort, out.udpPort);
-    EXPECT_EQ(in.webPort, out.webPort);
-    EXPECT_EQ(in.discPort, out.discPort);
-
-    TEST("loadConfig: round-trips autoStart");
-    EXPECT_EQ(in.autoStart, true);
-
-    TEST("loadConfig: round-trips networkInterface and allowPublicNetwork");
-    EXPECT_EQ(in.networkInterface, std::string("Ethernet 2"));
-    EXPECT_EQ(in.allowPublicNetwork, true);
-
-    TEST("loadConfig: round-trips paired devices");
-    EXPECT_EQ(in.pairedDevices.size(), size_t{1});
-    if (in.pairedDevices.size() == 1) {
-        EXPECT_EQ(in.pairedDevices[0].id, std::string("device-1"));
-        EXPECT_EQ(in.pairedDevices[0].name, std::string("Pixel 7"));
-        EXPECT_EQ(in.pairedDevices[0].lastIP, std::string("192.168.1.42"));
-        EXPECT_EQ(in.pairedDevices[0].pairedAt, std::string("2025-01-15"));
-        EXPECT_EQ(in.pairedDevices[0].sharedKeyHex, std::string("deadbeef00"));
-    }
-}
-
-// An absent discoveryBroadcastEnabled key must default to true so a pre-1.6
-// config doesn't silently disable the legacy beacon.
-static void testDiscoveryBroadcastConfig() {
-    {
-        Config out;
-        out.discoveryBroadcastEnabled = true;
-        saveConfig(out);
-        Config in = loadConfig();
-        TEST("loadConfig: discoveryBroadcastEnabled round-trips true");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, true);
-    }
-    {
-        Config out;
-        out.discoveryBroadcastEnabled = false;
-        saveConfig(out);
-        Config in = loadConfig();
-        TEST("loadConfig: discoveryBroadcastEnabled round-trips false");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, false);
-    }
-    {
-        // A config JSON with no discoveryBroadcastEnabled key (pre-1.6 shape).
-        std::ofstream f(configPath(), std::ios::binary);
-        f << "{\r\n  \"udpPort\": 9876,\r\n  \"pairedDevices\": []\r\n}\r\n";
-        f.close();
-        Config in = loadConfig();
-        TEST("loadConfig: absent discoveryBroadcastEnabled key defaults to true");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, true);
-
-        TEST("loadConfig: absent networkInterface/allowPublicNetwork keep defaults");
-        EXPECT_EQ(in.networkInterface, std::string(""));
-        EXPECT_EQ(in.allowPublicNetwork, false);
-    }
 }
 
 static void testGetExeDir() {
@@ -780,12 +671,9 @@ int main() {
             return 1;
         }
 
-        testConfigEscapingRoundTrip();
         testConfigPath();
         testConfigDirOverride();
         testLogRotationPreservesPreviousFiles();
-        testConfigRoundTrip();
-        testDiscoveryBroadcastConfig();
         testGetExeDir();
         testGetCurrentDate();
         testHexCodec();

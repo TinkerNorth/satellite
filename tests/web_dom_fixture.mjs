@@ -437,6 +437,7 @@ import { resetDebugViewForTest } from '../web/js/views/debug_view.js';
 import { resetDiagnosticsViewForTest } from '../web/js/views/diagnostics_view.js';
 import { resetLogsViewForTest } from '../web/js/views/logs_view.js';
 import { bootApp } from '../web/app.js';
+import { resetFileNoticesForTest } from '../web/js/views/file_notices_view.js';
 import { updateScreen } from '../web/js/views/screen_view.js';
 import { updatePinPanel } from '../web/js/views/pairing_view.js';
 import { updateConnections } from '../web/js/views/controllers_view.js';
@@ -462,6 +463,7 @@ export function resetAllWebState() {
   resetDebugViewForTest();
   resetDiagnosticsViewForTest();
   resetLogsViewForTest();
+  resetFileNoticesForTest();
 }
 
 const realSetInterval = globalThis.setInterval;

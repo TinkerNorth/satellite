@@ -50,9 +50,9 @@ static TrayContext g_trayCtx{};
 static AppIndicator* g_indicator = nullptr;
 static GtkWidget* g_menu = nullptr;
 static GtkWidget* g_statusItem = nullptr;
-// What a device shows and what one plays, optional display restore, and the item that ends both;
-// hidden while nothing is.
-static std::array<GtkWidget*, 2> g_screenRows{};
+// What cannot be read of Satellite's own files, what a device shows and what one plays, optional
+// display restore, and the item that ends both; hidden while nothing is.
+static std::array<GtkWidget*, 3> g_screenRows{};
 static GtkWidget* g_activeStreamsItem = nullptr;
 static GtkWidget* g_castRootItem = nullptr;
 static GtkWidget* g_toggleCastOverlayItem = nullptr;
@@ -134,7 +134,7 @@ static void closeAllPairNotifications() {
 // xdg-open runs without a shell and without being waited for; GLib reaps it.
 // A spawn failure is the only one this side can see.
 static void openLocalUrl(const char* path) {
-    std::string url = "http://localhost:" + std::to_string(g_configStore->current()->webPort);
+    std::string url = "http://localhost:" + std::to_string(g_webPort);
     url += path;
     std::string program = "xdg-open";
     gchar* argv[] = {program.data(), url.data(), nullptr};
@@ -355,10 +355,11 @@ buildTrayStatus(const TrayContext& ctx, const std::vector<PairRequestView>& pair
         in.udpPort = cfg->udpPort;
         in.screenPort = cfg->screenPort;
         in.clientPort = DEFAULT_CLIENT_PORT;
-        in.webPort = cfg->webPort;
     }
+    in.webPort = g_webPort;
     in.screenRows = ctx.screen->tooltipRows();
     in.physicalMonitorsBlanked = ctx.screen->physicalMonitorsBlanked();
+    in.isFileUnread = ctx.screen->isFileUnread();
     in.pendingPairRequests = pairReqs.size();
     in.updateReady = (upd.state == UpdateState::Downloaded && upd.info.available);
     return in;
@@ -430,12 +431,25 @@ static gboolean pollPairExpiry(gpointer data) {
     return g_pollSourceId != 0 ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
 }
 
+#ifdef SATELLITE_HAS_LIBNOTIFY
+static void notifyOfFiles(const std::string& text) {
+    NotifyNotification* n = notify_notification_new(APP_TITLE, text.c_str(), "dialog-warning");
+    GError* err = nullptr;
+    if (notify_notification_show(n, &err) == FALSE) g_clear_error(&err);
+    g_object_unref(n);
+}
+#else
+static void notifyOfFiles(const std::string&) {} // the menu's row and the dashboard say it
+#endif
+
 static gboolean syncMenuState(gpointer data) {
     const auto* const ctx = static_cast<const TrayContext*>(data);
     if (!g_trayActive.load(std::memory_order_acquire) || ctx == nullptr) return G_SOURCE_REMOVE;
     // LinuxScreenSign owns desktop screen/sound notifications on Linux so stock
     // GNOME (tray built with no active SNI host) never shows duplicate notices.
-    static_cast<void>(ctx->screen->refresh());
+    for (const satellite::tray::ScreenNotice& notice : ctx->screen->refresh()) {
+        if (notice.of == satellite::tray::SignOf::Files) notifyOfFiles(notice.text);
+    }
     syncScreenItems(*ctx->screen);
     const std::vector<PairRequestView> pairReqs = pendingPairRequests();
     const UpdateStatusSnapshot upd =
@@ -720,7 +734,8 @@ bool addTrayIcon(satellite::app::RuntimeHost& runtime) {
     SessionService& sessions = runtime.sessions();
     g_trayCtx = TrayContext{
         &updates, &sessions, &runtime.effects(),
-        std::make_unique<satellite::tray::TrayScreen>(runtime.screen(), screenWords())};
+        std::make_unique<satellite::tray::TrayScreen>(
+            runtime.screen(), screenWords(), [&runtime] { return runtime.fileNotices(); })};
 
     g_indicator = newStatusIndicator("satellite", "input-gaming");
     if (g_indicator == nullptr) {

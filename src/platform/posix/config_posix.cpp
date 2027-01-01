@@ -2,7 +2,6 @@
 #include "config.h"
 
 #include "config_posix.h"
-#include "net/atomic_file.h"
 
 #include <fcntl.h>
 #include <pwd.h>
@@ -119,10 +118,6 @@ std::string privateFileLogLine(const PrivateFileReport& report) {
                "); other accounts on this computer may still read it";
     }
     return {};
-}
-
-bool atomicWriteFile(const std::string& path, const std::string& bytes) {
-    return satellite::atomicWriteFilePath(std::filesystem::path(path), bytes, true);
 }
 
 std::string getCurrentDate() {

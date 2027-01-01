@@ -293,7 +293,10 @@ void pairInConfig(const std::vector<const Dish*>& dishes) {
         device.sharedKeyHex = dish->keyHex();
         cfg.pairedDevices.push_back(device);
     }
-    g_configStore = std::make_unique<ConfigStore>(std::move(cfg), saveConfig);
+    const auto file = std::make_shared<ConfigFile>();
+    file->load(); // or it refuses to replace what it has not read
+    g_configStore = std::make_unique<ConfigStore>(
+        std::move(cfg), [file](const Config& now) { return file->save(now); });
 }
 
 class LifecycleWatch {

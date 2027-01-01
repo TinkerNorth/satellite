@@ -193,7 +193,7 @@ are ports (`IGamepadPort` / `IClientPort` / `ILogPort`, and `IScreenNoticePort`
 for the one message the screen lane sends down the control lane); `UpdateService` adds
 `IUpdaterPort`, and `ControllerDbService` adds `IControllerDbPort`. Configuration is not a port: the core never reads it. The
 webserver and `UpdateService` are themselves adapters/infrastructure and touch
-`g_configStore` (plus `loadConfig`/`saveConfig`) directly. Inverting that behind a
+`g_configStore` directly. Inverting that behind a
 port would add a seam with no domain consumer. (An earlier unused `IConfigPort` /
 `ConfigAdapter` pair was removed for exactly this reason.)
 
@@ -267,7 +267,7 @@ fails for a suite that is not in it.
 | Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `cast_session_supervisor`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `sctp_codec`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `tls`, `network_info`, `ipv4_util`, `net_compat`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_tokens_contract`, `httplib_idle` |
-| Configuration and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
+| Configuration, Satellite's own files and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `own_file_policy`, `own_files`, `file_notice`, `patient_start`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
 | Updater | `update_service`, `github_release`, `semver`, `linux_upgrade_commands`, `package_format` |
 | Controller audio | `audio_resampler`, `audio_jitter`, `audio_mix_matrix`, `pcm_convert`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
@@ -1100,19 +1100,66 @@ also published as atomics (`audioPolicy()`, `allowMouseControl()`, `allowScreen(
 
 Saving belongs to the saver thread (`ConfigSaver`). It wakes on a newer
 generation, gives a burst of updates 200 ms to settle, then calls the persist
-function (`saveConfig`) once with the latest snapshot, outside every lock. A
+function (`ConfigFile::save`) once with the latest snapshot, outside every lock. A
 failed save is retried with a doubling backoff from 250 ms to 30 s and logged
 once per streak. `flush(deadline)` waits until the generation published
 before the call is saved and cuts the 200 ms short; the tray's end-session
 handler flushes with its 2 s deadline. `stop()` runs at shutdown, makes one
 last attempt without backoff and joins.
 
+The settings are loaded by the store as well, and nothing is saved before they
+have been read. Where the file cannot be read, the constructor tries again for 200 ms
+and the saver thread for as long as it takes, with the backoff above. Meanwhile
+the store goes by the file's copy. Once the file can be read, or where somebody else
+has written it since it was last read, it takes the file's settings over and puts
+what was changed here on top: each setting, and each paired device. The services
+hear of the difference (`tellOfNewSettings` in `net/routes_admin.h`), as they do of a
+change on the page. Without a copy nobody knows the settings (`isKnown()`), and
+until somebody does, only the tray and the dashboard run: to a client that is not on an
+empty list of paired devices Satellite would answer `NOT_PAIRED`, and every
+client takes that for final and drops its key (`RuntimeHost`, `PatientStart`).
 
 Where the file lives: `%APPDATA%\satellite\config.json` on Windows,
 `$XDG_CONFIG_HOME/satellite/config.json` (else `~/.config/satellite/`) on
 Linux and `~/Library/Application Support/satellite/config.json` on macOS. It
-holds the pairing keys, so it is the owner's alone (mode `0600`) on Linux and
-macOS.
+holds the pairing keys, so it and its copy are the owner's alone (mode `0600`) on
+Linux and macOS.
+
+### Satellite's own files
+
+What Satellite has to find again at the next start is read and replaced by
+`OwnFiles` (`net/own_files.h`) alone. It tells four things apart that an empty
+string does not: there is no file, it was read, it is damaged, and it cannot be
+read, because a virus scanner or a backup holds it or the permissions are wrong. What
+follows is one pure table (`core/own_file_policy.h`):
+
+- One that cannot be read is never written over, moved or deleted. It is tried
+  again for as long as it takes.
+- One that is damaged is kept under its name and `.damaged-1`, `-2` and so on, and
+  its copy takes its place, or a new one where there is no copy.
+- Each has a copy beside it under its name and `.bak`, which is written after it and
+  always has what the file has. So a start from the copy brings back neither a
+  device that was removed nor a switch that was turned off, and the copy can stand
+  in for a file that is only locked for the moment. It does not where the file was
+  written after it, as an older version does, which makes no copy.
+- Before a file is replaced it is compared with what was last read or written here.
+  Where somebody else has written it, it is read first.
+
+| File | What for | Cannot be read, nor its copy | Damaged, without a copy |
+|---|---|---|---|
+| `config.json` | The settings and the paired devices | No client is served until it can be | The defaults; the person is told |
+| `machine-id` | How clients know this PC again | It is not announced, and clients go by the address | A new one |
+| `server-cert.pem`, `server-key.pem` | The client API's certificate | The client API stays closed until it can be | A new pair; clients report a changed identity, and the person is told |
+
+They lie beside the settings. What a person has to know
+of them (`core/file_notice.h`) is in the log, on every view of the dashboard, and in
+the tray: a notification, and a row for as long as a file cannot be read.
+Logs, dumps and downloads are not among these files: Satellite does not read them
+again, or checks a hash first.
+
+CI starts the real program with the settings, and then the certificate's key, locked
+away (`scripts/check-unreadable-files.sh`): nobody is served meanwhile, and everything
+is there once they can be read.
 
 ### Starting at login
 
@@ -1352,7 +1399,7 @@ the helper client's connect to the broker, the dashboard broadcaster) and Gui,
 the Windows message loop. The HTTP servers' pool threads take HttpAdmin or
 HttpClient per request from each server's pre-routing handler. ConfigSaver is
 the config store's saver thread; Topology is reserved for a thread that does
-not exist yet. The markers are `config.save` (every `saveConfig`),
+not exist yet. The markers are `config.save` (every save of the settings),
 `autostart.write` (the autostart registration), `crash.toggle` (the crash
 SDK's arm and disarm), `log.write` (the log writer's sink write and flush),
 `helper.pipe` (every HIDMaestro helper pipe wait and launch), `tray.shell`

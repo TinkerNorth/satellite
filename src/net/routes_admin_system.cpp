@@ -84,6 +84,7 @@ void statusRoute(const RouteServices& services, const Request&, Response& res) {
     readConfigStatus(f);
     f.screenSupported = services.svc.hostMediaSupport().screenSupported;
     f.crashReportingActive = services.crashReporting != nullptr && services.crashReporting();
+    if (services.fileNotices) f.files = services.fileNotices();
     readReceiverStatus(f);
     f.mdnsResponderActive = g_mdnsResponderActive.load();
     replyJson(res, buildStatusJson(f));
@@ -95,7 +96,7 @@ void netinfoRoute(const Request&, Response& res) {
     const std::string selected = cfg->networkInterface;
     info.udpPort = cfg->udpPort;
     info.screenPort = cfg->screenPort;
-    info.webPort = cfg->webPort;
+    info.webPort = g_webPort;
     info.discPort = cfg->discPort;
     info.allowPublic = cfg->allowPublicNetwork;
     info.clientPort = DEFAULT_CLIENT_PORT;
@@ -155,40 +156,17 @@ void echoPort(JsonOut& reply, const std::string& key, int port,
 void configRoute(const RouteServices& services, const Request& req, Response& res) {
     const Json body = parseBody(req.body);
     const std::set<long> held = portsOfOtherPrograms(services, body);
-    const bool wasBlanking = g_configStore->screenBlankPhysicalMonitors();
-    const std::shared_ptr<const Config> beforeCfg = g_configStore->current();
-    const bool wasGamestream = beforeCfg->gamestreamHost;
-    const int wasGamestreamPort = beforeCfg->gamestreamHttpPort;
-    const bool wasGamestreamDoubleRefresh = beforeCfg->gamestreamAllowDoubleRefresh;
+    const std::shared_ptr<const Config> before = g_configStore->current();
     ConfigPatchOutcome patch;
     const std::shared_ptr<const Config> cfg = g_configStore->update([&](Config& next) {
         patch = applyConfigPatch(body, next, [&](long port) { return held.contains(port); });
         return true;
     });
-    services.svc.notifyAudioPolicyChanged();
-    services.svc.notifyMousePolicyChanged();
-    services.svc.setAllowKeyboardControl(cfg->allowKeyboardControl);
-    services.svc.setAllowClipboardSync(cfg->allowClipboardSync);
-    services.svc.notifyScreenPolicyChanged();
-    if (services.gamestream != nullptr) {
-        if (cfg->gamestreamHost &&
-            (!wasGamestream || wasGamestreamPort != cfg->gamestreamHttpPort ||
-             wasGamestreamDoubleRefresh != cfg->gamestreamAllowDoubleRefresh)) {
-            services.gamestream->start(static_cast<uint16_t>(cfg->gamestreamHttpPort),
-                                       cfg->gamestreamAllowDoubleRefresh);
-        } else if (wasGamestream && !cfg->gamestreamHost) {
-            services.gamestream->stop();
-        }
+    if (services.screen != nullptr && !before->screenBlankPhysicalMonitors &&
+        cfg->screenBlankPhysicalMonitors) {
+        services.screen->beginBlankMonitorsConfirmation();
     }
-    if (services.screen != nullptr) {
-        if (!wasBlanking && cfg->screenBlankPhysicalMonitors) {
-            services.screen->beginBlankMonitorsConfirmation();
-        } else if (wasBlanking && !cfg->screenBlankPhysicalMonitors) {
-            services.screen->restorePhysicalDisplays();
-        }
-        services.screen->settingsChanged();
-    }
-    if (services.effects != nullptr) services.effects->apply(*g_configStore);
+    tellOfNewSettings(services, *before, *cfg);
     logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch));
     JsonOut resp;
     resp["ok"] = true;
@@ -441,3 +419,35 @@ void registerAdminSystemRoutes(httplib::Server& server, const RouteServices& ser
 }
 
 } // namespace satellite::net::admin_routes
+
+void tellOfNewSettings(const RouteServices& services, const Config& before, const Config& now) {
+    SessionService& svc = services.svc;
+    svc.notifyAudioPolicyChanged();
+    svc.notifyMousePolicyChanged();
+    svc.setAllowKeyboardControl(now.allowKeyboardControl);
+    svc.setAllowClipboardSync(now.allowClipboardSync);
+    svc.notifyScreenPolicyChanged();
+    for (const PairedDevice& device : before.pairedDevices) {
+        const bool isPaired = std::ranges::any_of(
+            now.pairedDevices, [&](const PairedDevice& d) { return d.id == device.id; });
+        if (!isPaired) svc.closeSessionsForDevice(device.id, CLOSE_REASON_UNPAIRED);
+    }
+    if (services.gamestream != nullptr) {
+        const bool isOther =
+            !before.gamestreamHost || before.gamestreamHttpPort != now.gamestreamHttpPort ||
+            before.gamestreamAllowDoubleRefresh != now.gamestreamAllowDoubleRefresh;
+        if (now.gamestreamHost && isOther) {
+            services.gamestream->start(static_cast<uint16_t>(now.gamestreamHttpPort),
+                                       now.gamestreamAllowDoubleRefresh);
+        } else if (before.gamestreamHost && !now.gamestreamHost) {
+            services.gamestream->stop();
+        }
+    }
+    if (services.screen != nullptr) {
+        if (before.screenBlankPhysicalMonitors && !now.screenBlankPhysicalMonitors) {
+            services.screen->restorePhysicalDisplays();
+        }
+        services.screen->settingsChanged();
+    }
+    if (services.effects != nullptr) services.effects->apply(*g_configStore);
+}

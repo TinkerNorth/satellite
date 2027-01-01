@@ -103,9 +103,13 @@ inline void parsePairedDevicesInto(const Json& j, Config& cfg) {
 // One field per line on purpose: this is the on-disk schema, and it reads
 // best as the list it is. Every key is optional; an absent one keeps the
 // struct default, which is what lets a config written by an older build load.
-inline void parseConfigInto(const std::string& text, Config& cfg) {
+// False, and `cfg` as it was, where the text is no settings: then nobody may
+// take it for settings without a value, and least of all for no paired devices.
+inline bool parseConfigInto(const std::string& text, Config& cfg) {
     Json j;
-    if (!jsonParse(text, j) || !j.is_object()) return;
+    if (!jsonParse(text, j) || !j.is_object()) return false;
+    const auto devices = j.find("pairedDevices");
+    if (devices != j.end() && !devices->is_array()) return false;
 
     long n = 0;
     // A legacy "pairPort" key (protocol-0 remnant, dropped in protocol 1) may
@@ -213,6 +217,49 @@ inline void parseConfigInto(const std::string& text, Config& cfg) {
     cfg.installDefaultsStamp = jsonStr(j, "installDefaultsStamp");
 
     parsePairedDevicesInto(j, cfg);
+    return true;
+}
+
+inline bool isSameConfig(const Config& a, const Config& b) {
+    return serializeConfigObj(a) == serializeConfigObj(b);
+}
+
+// What is in `now` and was not in `before`, put into `onto`; what has gone is taken out of it.
+inline void putChanges(const JsonOut& before, const JsonOut& now, JsonOut& onto) {
+    for (const auto& [key, value] : now.items()) {
+        const auto was = before.find(key);
+        if (was == before.end() || *was != value) onto[key] = value;
+    }
+    for (const auto& [key, value] : before.items()) {
+        if (!now.contains(key)) onto.erase(key);
+    }
+}
+
+// The settings `onto`, with all that has changed from `before` to `now` on top: each setting by
+// itself, and each paired device.
+inline Config withChanges(const Config& before, const Config& now, const Config& onto) {
+    const auto takeDevices = [](JsonOut& cfg) {
+        JsonOut byId = JsonOut::object();
+        for (const JsonOut& device : cfg["pairedDevices"]) {
+            byId[device["id"].get<std::string>()] = device;
+        }
+        cfg.erase("pairedDevices");
+        return byId;
+    };
+    JsonOut was = serializeConfigObj(before);
+    JsonOut is = serializeConfigObj(now);
+    JsonOut out = serializeConfigObj(onto);
+    const JsonOut devicesWere = takeDevices(was);
+    const JsonOut devicesAre = takeDevices(is);
+    JsonOut devices = takeDevices(out);
+    putChanges(was, is, out);
+    putChanges(devicesWere, devicesAre, devices);
+    out["pairedDevices"] = JsonOut::array();
+    for (const auto& [id, device] : devices.items()) out["pairedDevices"].push_back(device);
+
+    Config merged;
+    parseConfigInto(jsonDump(out), merged);
+    return merged;
 }
 
 } // namespace satellite

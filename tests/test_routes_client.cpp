@@ -10,8 +10,8 @@
 // wraps the same table in an SSLServer; route behavior is transport-
 // independent) and driven with httplib::Client. SessionService runs against
 // bare port stubs, so no virtual-gamepad backend is needed. Hermeticity: HOME
-// and XDG_CONFIG_HOME are redirected into a per-run tmpdir, so saveConfig()
-// inside the pairing routes never touches the real user profile.
+// and XDG_CONFIG_HOME are redirected into a per-run tmpdir, and the settings
+// are in memory alone, so nothing touches the real user profile.
 #include "../src/adapters/controller_db_adapter.h"
 #include "../src/core/controller_db_service.h"
 #include "../src/core/json.h"
@@ -54,8 +54,8 @@ using satellite::jsonParse;
 using satellite::jsonStr;
 
 // Per-run tmp dir as HOME + XDG_CONFIG_HOME (macOS config lives under
-// ~/Library/..., Linux under $XDG_CONFIG_HOME), so route-triggered
-// saveConfig() calls land in the sandbox.
+// ~/Library/..., Linux under $XDG_CONFIG_HOME), so what the routes look for
+// beside the settings is looked for in the sandbox.
 struct TempHome {
     std::string path;
     std::filesystem::path dir;
@@ -199,7 +199,7 @@ int main() {
         }
 
         TempHome home;
-        g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
+        g_configStore = std::make_unique<ConfigStore>(Config{}, nullptr);
         g_appRunning = true;
         logWriter().start(std::make_unique<DiscardingLogSink>());
 
@@ -1265,7 +1265,7 @@ int main() {
         // ---- controller database mirror and the catalog it feeds --------------------
         {
             ControllerDbAdapter dbAdapter(std::string(WEB_DIR) + "/controllers/v1", home.path,
-                                          nullptr, atomicWriteFile);
+                                          nullptr, nullptr);
             satellite::ControllerDbService controllerDb(dbAdapter, log, *g_configStore);
             EXPECT(controllerDb.load());
             satellite::test::LoopbackServer loaded;

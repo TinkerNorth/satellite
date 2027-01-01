@@ -1,44 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "machine_id.h"
-#include "core/config_io.h"
 #include "core/hex.h"
 #include "core/tracked_mutex.h"
+#include "net/config_io.h"
+#include "net/own_files.h"
 
 #include <sodium.h>
 
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 
 namespace {
 TrackedMutex g_machineIdMtx("machine.id");
 std::string g_machineId;
 
+// What an editor leaves behind the id, a blank or other line ends, is no part of it.
+std::string idIn(const std::string& bytes) {
+    std::string id = bytes.substr(0, bytes.find('\n'));
+    while (!id.empty() && (id.back() == '\r' || id.back() == ' ')) id.pop_back();
+    return isValidMachineId(id) ? id : std::string();
+}
+
+std::string newId() {
+    uint8_t raw[16];
+    randombytes_buf(raw, sizeof(raw));
+    return hexEncode(raw, sizeof(raw));
+}
+
 } // namespace
 
 std::string machineIdIn(const std::filesystem::path& file) {
-    {
-        std::ifstream in(file);
-        std::string persisted;
-        if (in && std::getline(in, persisted)) {
-            while (!persisted.empty() && (persisted.back() == '\r' || persisted.back() == ' ')) {
-                persisted.pop_back();
-            }
-            // Regenerate on corruption rather than advertise a junk id.
-            if (isValidMachineId(persisted)) return persisted;
-        }
-    }
-
-    uint8_t raw[16];
-    randombytes_buf(raw, sizeof(raw));
-    const std::string id = hexEncode(raw, sizeof(raw));
-
-    // Best-effort persist: a failed write still leaves a valid id for this run;
-    // the dish re-learns it on the next scan.
-    std::ofstream out(file, std::ios::trunc);
-    if (out) out << id << "\n";
-    return id;
+    using satellite::OwnFiles;
+    OwnFiles files({{file, /*isSecret=*/false}});
+    const OwnFiles::Found found = files.read(
+        [](const OwnFiles::Contents& contents) { return !idIn(contents.front()).empty(); });
+    if (!found.contents.empty()) return idIn(found.contents.front());
+    const std::string id = newId();
+    return files.save({id + "\n"}) ? id : std::string();
 }
 
 std::string ensureMachineId() {

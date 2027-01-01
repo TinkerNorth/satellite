@@ -92,9 +92,8 @@ static std::wstring explorerPath() {
 }
 
 static std::wstring dashboardUrl() {
-    const int webPort = g_configStore->current()->webPort;
     wchar_t urlBuf[64];
-    StringCchPrintfW(urlBuf, 64, L"http://localhost:%d", webPort);
+    StringCchPrintfW(urlBuf, 64, L"http://localhost:%d", g_webPort.load());
     return urlBuf;
 }
 
