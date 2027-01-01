@@ -13,6 +13,7 @@
 #include "core/screen/display_topology_journal.h"
 #include "core/screen/virtual_display_port.h"
 #include "core/tracked_mutex.h"
+#include "net/journal_file.h"
 #include "platform/linux/screen/linux_vdisplay.h"
 
 #include <atomic>
@@ -35,9 +36,7 @@ std::vector<DisplayDescriptor>
 descriptorsFromLinuxOutputs(const std::vector<JournalDisplayOutput>& outputs,
                             std::string_view activeVirtualOutputName = {});
 
-// Atomic POSIX file write helper (temp file -> write -> fsync -> close -> rename -> dir fsync).
-bool atomicWritePosixFile(const std::string& path, std::string_view content);
-bool readPosixFile(const std::string& path, std::string& outContent);
+std::string linuxBootId();
 
 // Returns the per-user state journal path
 // (`~/.local/state/satellite/display_topology_journal.json`, resolved from passwd with
@@ -72,14 +71,17 @@ class LinuxDisplayTopologyPort final : public IDisplayTopologyPort {
 
   private:
     std::vector<JournalDisplayOutput> queryCurrentOutputs() const;
-    static std::string currentBootId();
+    bool recoverLocked(std::string& errorDetail);
+    // The displays are as they were again, or still: the next start has nothing to put back.
+    void markCleanLocked();
     static bool isPidAlive(uint64_t pid) noexcept;
     static bool applyDisableOutput(LinuxCompositor compositor, const JournalDisplayOutput& out);
     static bool applyRestoreOutput(LinuxCompositor compositor, const JournalDisplayOutput& out);
 
     std::shared_ptr<LinuxVirtualDisplayPort> vdisplay_;
-    std::string journalPath_;
     mutable TrackedMutex mtx_{"linux.display.topology"};
+    JournalFile<DisplayTopologyJournal> journalFile_;
+    bool isRecovered_ = false; // what an earlier run had left is known, and put back
     DisplayTopologyJournal savedJournal_{};
     LinuxCompositor blankedCompositor_ = LinuxCompositor::Unknown;
     std::atomic<bool> physicalBlanked_{false};

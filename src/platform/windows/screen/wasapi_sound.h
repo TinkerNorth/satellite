@@ -63,6 +63,7 @@ class WasapiSoundPort final : public ISoundPort {
         SoundStartResult result;
     };
 
+    void recoverJournal();
     void startNotifyWatcher();
     void stopNotifyWatcher();
     void stopCapture();

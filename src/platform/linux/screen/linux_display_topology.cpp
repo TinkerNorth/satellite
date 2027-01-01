@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/linux/screen/linux_display_topology.h"
 
-#include "net/atomic_file.h"
-
+#include "core/file_util.h"
 #include "core/json.h"
 #include "core/screen/display_strategy_policy.h"
 
@@ -235,24 +234,11 @@ descriptorsFromLinuxOutputs(const std::vector<JournalDisplayOutput>& outputs,
     return out;
 }
 
-bool atomicWritePosixFile(const std::string& path, std::string_view content) {
-    if (path.empty() || path.front() != '/' || path.find("..") != std::string::npos) return false;
-    std::error_code ec;
-    const std::filesystem::path target(path);
-    const std::filesystem::path parent = target.parent_path();
-    if (!parent.empty()) { std::filesystem::create_directories(parent, ec); }
-    return satellite::atomicWriteFilePath(target, content, true);
-}
-
-bool readPosixFile(const std::string& path, std::string& outContent) {
-    outContent.clear();
-    if (path.empty() || path.front() != '/' || path.find("..") != std::string::npos) return false;
-    std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) return false;
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    outContent = oss.str();
-    return true;
+// The kernel's file says that it is empty, so nothing can be read by its size.
+std::string linuxBootId() {
+    std::ifstream file("/proc/sys/kernel/random/boot_id");
+    std::string id;
+    return std::getline(file, id) && !id.empty() ? id : std::string("linux-boot-unknown");
 }
 
 std::string defaultLinuxTopologyJournalPath() {
@@ -262,8 +248,9 @@ std::string defaultLinuxTopologyJournalPath() {
 LinuxDisplayTopologyPort::LinuxDisplayTopologyPort(
     std::shared_ptr<LinuxVirtualDisplayPort> vdisplay, std::string journalPathOverride)
     : vdisplay_(std::move(vdisplay)),
-      journalPath_(journalPathOverride.empty() ? defaultLinuxTopologyJournalPath()
-                                               : std::move(journalPathOverride)) {}
+      journalFile_(journalPathOverride.empty() ? defaultLinuxTopologyJournalPath()
+                                               : std::move(journalPathOverride),
+                   &serializeDisplayTopologyJournal, &parseDisplayTopologyJournal) {}
 
 LinuxDisplayTopologyPort::~LinuxDisplayTopologyPort() {
     try {
@@ -275,17 +262,6 @@ LinuxDisplayTopologyPort::~LinuxDisplayTopologyPort() {
         // Destructors must not throw; clear blanked state so shutdown never stalls.
         physicalBlanked_.store(false, std::memory_order_release);
     }
-}
-
-std::string LinuxDisplayTopologyPort::currentBootId() {
-    std::string bootId;
-    if (readPosixFile("/proc/sys/kernel/random/boot_id", bootId)) {
-        while (!bootId.empty() && (bootId.back() == '\n' || bootId.back() == '\r')) {
-            bootId.pop_back();
-        }
-        if (!bootId.empty()) return bootId;
-    }
-    return "linux-boot-unknown";
 }
 
 bool LinuxDisplayTopologyPort::isPidAlive(uint64_t pid) noexcept {
@@ -411,6 +387,9 @@ bool LinuxDisplayTopologyPort::blankPhysicalMonitors(const std::string& virtualD
 
     const std::lock_guard<TrackedMutex> lock(mtx_);
     if (physicalBlanked_.load(std::memory_order_acquire)) return true;
+    // The snapshot takes the place of what an earlier run may still have to put back.
+    if (!isRecovered_) recoverLocked(errorDetail);
+    if (!isRecovered_) return false;
 
     const LinuxVirtualDisplayDecision dec =
         vdisplay_ ? vdisplay_->probeDecision(1U) : LinuxVirtualDisplayDecision{};
@@ -432,13 +411,12 @@ bool LinuxDisplayTopologyPort::blankPhysicalMonitors(const std::string& virtualD
     journal.version = TOPOLOGY_JOURNAL_VERSION;
     journal.dirty = true;
     journal.ownerPid = static_cast<uint64_t>(::getpid());
-    journal.bootId = currentBootId();
+    journal.bootId = linuxBootId();
     journal.startedAtMs = unixNowMs();
     journal.platform = "linux";
     journal.outputs = snapshot;
 
-    const std::string serialized = serializeDisplayTopologyJournal(journal);
-    if (!atomicWritePosixFile(journalPath_, serialized)) {
+    if (!journalFile_.change([&](DisplayTopologyJournal& kept) { kept = journal; })) {
         errorDetail = "Failed to persist atomic pre-blank display topology journal";
         return false;
     }
@@ -450,9 +428,7 @@ bool LinuxDisplayTopologyPort::blankPhysicalMonitors(const std::string& virtualD
     }
 
     if (!anyDisabled) {
-        journal.dirty = false;
-        static_cast<void>(
-            atomicWritePosixFile(journalPath_, serializeDisplayTopologyJournal(journal)));
+        markCleanLocked();
         errorDetail = "Compositor did not accept physical output blanking command";
         return false;
     }
@@ -469,13 +445,7 @@ bool LinuxDisplayTopologyPort::restorePhysicalMonitors(std::string& errorDetail)
 
     DisplayTopologyJournal toReplay = savedJournal_;
     if (toReplay.outputs.empty()) {
-        std::string raw;
-        if (readPosixFile(journalPath_, raw)) {
-            if (const std::optional<DisplayTopologyJournal> parsed =
-                    parseDisplayTopologyJournal(raw)) {
-                toReplay = *parsed;
-            }
-        }
+        if (const auto found = journalFile_.read(); found.journal) toReplay = *found.journal;
     }
 
     LinuxCompositor comp = blankedCompositor_;
@@ -489,11 +459,7 @@ bool LinuxDisplayTopologyPort::restorePhysicalMonitors(std::string& errorDetail)
         if (!applyRestoreOutput(comp, out)) allRestored = false;
     }
 
-    toReplay.dirty = false;
-    if (!toReplay.outputs.empty()) {
-        static_cast<void>(
-            atomicWritePosixFile(journalPath_, serializeDisplayTopologyJournal(toReplay)));
-    }
+    if (!toReplay.outputs.empty()) markCleanLocked();
     savedJournal_ = {};
     physicalBlanked_.store(false, std::memory_order_release);
     if (!allRestored) {
@@ -504,29 +470,43 @@ bool LinuxDisplayTopologyPort::restorePhysicalMonitors(std::string& errorDetail)
 
 bool LinuxDisplayTopologyPort::recoverFromDirtyJournalOnStartup(std::string& errorDetail) {
     errorDetail.clear();
-    std::string raw;
-    if (!readPosixFile(journalPath_, raw)) return true;
+    const std::lock_guard<TrackedMutex> lock(mtx_);
+    return recoverLocked(errorDetail);
+}
 
-    const std::optional<DisplayTopologyJournal> parsed = parseDisplayTopologyJournal(raw);
-    if (!parsed) return true;
+void LinuxDisplayTopologyPort::markCleanLocked() {
+    journalFile_.change([](DisplayTopologyJournal& journal) { journal.dirty = false; });
+}
+
+bool LinuxDisplayTopologyPort::recoverLocked(std::string& errorDetail) {
+    const auto found = journalFile_.read();
+    if (!found.isRead) {
+        errorDetail = "The journal of the displays cannot be read";
+        return false;
+    }
+    isRecovered_ = true;
+    if (!found.keptAs.empty()) {
+        errorDetail =
+            "The journal of the displays was damaged; it is kept: " + utf8FromPath(found.keptAs);
+        return false;
+    }
+    if (!found.journal) return true;
 
     const auto selfPid = static_cast<uint64_t>(::getpid());
-    const bool ownerAlive = isPidAlive(parsed->ownerPid);
-    const std::string bootId = currentBootId();
-    if (!shouldReplayDisplayJournal(*parsed, selfPid, ownerAlive, bootId)) return true;
+    const bool ownerAlive = isPidAlive(found.journal->ownerPid);
+    if (!shouldReplayDisplayJournal(*found.journal, selfPid, ownerAlive, linuxBootId())) {
+        return true;
+    }
 
-    const std::lock_guard<TrackedMutex> lock(mtx_);
     LinuxCompositor comp =
         vdisplay_ ? vdisplay_->probeDecision(1U).compositor : LinuxCompositor::Unknown;
     bool allOk = true;
-    for (const JournalDisplayOutput& out : parsed->outputs) {
+    for (const JournalDisplayOutput& out : found.journal->outputs) {
         if (out.isVirtual || !out.enabled) continue;
         if (!applyRestoreOutput(comp, out)) allOk = false;
     }
 
-    DisplayTopologyJournal cleared = *parsed;
-    cleared.dirty = false;
-    static_cast<void>(atomicWritePosixFile(journalPath_, serializeDisplayTopologyJournal(cleared)));
+    markCleanLocked();
     physicalBlanked_.store(false, std::memory_order_release);
     if (!allOk) {
         errorDetail = "Dirty Linux display topology journal replay reported a partial error";

@@ -350,15 +350,6 @@ void ensurePwOnce(PwNullSinkApi::InitFn initFn) {
     });
 }
 
-std::string currentLinuxBootId() {
-    std::string id;
-    if (readPosixFile("/proc/sys/kernel/random/boot_id", id)) {
-        while (!id.empty() && (id.back() == '\n' || id.back() == '\r')) id.pop_back();
-        if (!id.empty()) return id;
-    }
-    return "linux-boot-unknown";
-}
-
 bool isLinuxPidAlive(uint64_t pid) noexcept {
     if (pid == 0ULL) return false;
     const int rc = ::kill(static_cast<pid_t>(pid), 0);
@@ -441,21 +432,26 @@ struct LinuxVirtualAudioSink::Impl {
 };
 
 LinuxVirtualAudioSink::LinuxVirtualAudioSink(std::string journalPathOverride)
-    : journalPath_(journalPathOverride.empty() ? defaultLinuxAudioJournalPath()
-                                               : std::move(journalPathOverride)) {}
+    : journalFile_(journalPathOverride.empty() ? defaultLinuxAudioJournalPath()
+                                               : std::move(journalPathOverride),
+                   &serializeAudioStateJournal, &parseAudioStateJournal) {}
 
 LinuxVirtualAudioSink::~LinuxVirtualAudioSink() { deactivate(); }
 
 bool LinuxVirtualAudioSink::recoverFromDirtyJournalOnStartup(std::string& errorDetail) {
     errorDetail.clear();
-    std::string raw;
-    if (!readPosixFile(journalPath_, raw)) return true;
-    const std::optional<AudioStateJournal> parsed = parseAudioStateJournal(raw);
+    const auto found = journalFile_.read();
+    if (!found.isRead) {
+        errorDetail = "The journal of the sound cannot be read";
+        return false;
+    }
+    isRecovered_ = true;
+    const std::optional<AudioStateJournal>& parsed = found.journal;
     if (!parsed) return true;
 
     const auto selfPid = static_cast<uint64_t>(::getpid());
     if (!shouldReplayAudioJournal(*parsed, selfPid, isLinuxPidAlive(parsed->ownerPid),
-                                  currentLinuxBootId())) {
+                                  linuxBootId())) {
         return true;
     }
 
@@ -465,15 +461,16 @@ bool LinuxVirtualAudioSink::recoverFromDirtyJournalOnStartup(std::string& errorD
         ok = queryAndOptionallySetPulseDefaultSink(nullptr, &parsed->previousDefaultDeviceName);
         if (!ok) errorDetail = "Failed to restore previous default Linux audio sink from journal";
     }
-    AudioStateJournal cleared = *parsed;
-    cleared.dirty = false;
-    static_cast<void>(atomicWritePosixFile(journalPath_, serializeAudioStateJournal(cleared)));
+    journalFile_.change([](AudioStateJournal& journal) { journal.dirty = false; });
     return ok;
 }
 
 bool LinuxVirtualAudioSink::activate(std::string& errorDetail) {
     deactivate();
     errorDetail.clear();
+    // This run's journal takes the place of what an earlier one may still have to put back.
+    if (!isRecovered_) recoverFromDirtyJournalOnStartup(errorDetail);
+    if (!isRecovered_) return false;
 
     auto st = std::make_unique<Impl>();
     if (!st->pw.load()) {
@@ -542,13 +539,17 @@ bool LinuxVirtualAudioSink::activate(std::string& errorDetail) {
         journal.version = TOPOLOGY_JOURNAL_VERSION;
         journal.dirty = true;
         journal.ownerPid = static_cast<uint64_t>(::getpid());
-        journal.bootId = currentLinuxBootId();
+        journal.bootId = linuxBootId();
         journal.startedAtMs = unixTimeMs();
         journal.platform = "linux";
         journal.previousDefaultDeviceId = priorSink;
         journal.previousDefaultDeviceName = priorSink;
         journal.virtualSinkName = LINUX_VIRTUAL_SINK_NAME;
-        static_cast<void>(atomicWritePosixFile(journalPath_, serializeAudioStateJournal(journal)));
+        if (!journalFile_.change([&](AudioStateJournal& kept) { kept = journal; })) {
+            st->teardown();
+            errorDetail = "The journal of the sound cannot be written";
+            return false;
+        }
 
         const std::string targetSink(LINUX_VIRTUAL_SINK_NAME);
         if (queryAndOptionallySetPulseDefaultSink(nullptr, &targetSink)) {
@@ -567,15 +568,7 @@ void LinuxVirtualAudioSink::deactivate() noexcept {
         impl_->teardown();
         impl_.reset();
 
-        std::string raw;
-        if (readPosixFile(journalPath_, raw)) {
-            if (const std::optional<AudioStateJournal> parsed = parseAudioStateJournal(raw)) {
-                AudioStateJournal cleared = *parsed;
-                cleared.dirty = false;
-                static_cast<void>(
-                    atomicWritePosixFile(journalPath_, serializeAudioStateJournal(cleared)));
-            }
-        }
+        journalFile_.change([](AudioStateJournal& journal) { journal.dirty = false; });
     } catch (...) { impl_.reset(); }
 }
 

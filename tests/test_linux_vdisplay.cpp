@@ -9,6 +9,7 @@
 #include "platform/linux/screen/linux_virtual_audio.h"
 #include "platform/linux/screen/wayland_image_copy_capture.h"
 #include "test_util.h"
+#include "unreadable_file.h"
 
 #include <unistd.h>
 
@@ -154,14 +155,18 @@ void testTopologyJournalLayer1GateAndRecovery() {
     out.refreshHz = 60U;
     dirty.outputs.push_back(out);
 
-    EXPECT(atomicWritePosixFile(journalPath, serializeDisplayTopologyJournal(dirty)));
+    satellite::JournalFile<DisplayTopologyJournal> journal(
+        journalPath, &serializeDisplayTopologyJournal, &parseDisplayTopologyJournal);
+    EXPECT(journal.change([&](DisplayTopologyJournal& kept) { kept = dirty; }));
+    {
+        const satellite::test::Unreadable held(journalPath);
+        EXPECT(!topo.recoverFromDirtyJournalOnStartup(err));
+        EXPECT_EQ(err, std::string("The journal of the displays cannot be read"));
+    }
+    EXPECT(journal.read().journal == dirty);
     static_cast<void>(topo.recoverFromDirtyJournalOnStartup(err));
-
-    std::string afterRaw;
-    EXPECT(readPosixFile(journalPath, afterRaw));
-    const std::optional<DisplayTopologyJournal> afterParsed = parseDisplayTopologyJournal(afterRaw);
-    EXPECT(afterParsed.has_value());
-    if (afterParsed) EXPECT(!afterParsed->dirty);
+    const std::optional<DisplayTopologyJournal> after = journal.read().journal;
+    EXPECT(after && !after->dirty);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -192,16 +197,23 @@ void testPipeWireNullSinkPropertiesAndAudioJournal() {
     dirty.platform = "linux";
     dirty.previousDefaultDeviceName = "alsa_output.pci-0000_00_1f.3.analog-stereo";
     dirty.virtualSinkName = LINUX_VIRTUAL_SINK_NAME;
-    EXPECT(atomicWritePosixFile(journalPath, serializeAudioStateJournal(dirty)));
+    satellite::JournalFile<AudioStateJournal> journal(journalPath, &serializeAudioStateJournal,
+                                                      &parseAudioStateJournal);
+    EXPECT(journal.change([&](AudioStateJournal& kept) { kept = dirty; }));
 
     LinuxVirtualAudioSink sink(journalPath);
     std::string err;
+    {
+        const satellite::test::Unreadable held(journalPath);
+        EXPECT(!sink.recoverFromDirtyJournalOnStartup(err));
+        EXPECT(!sink.activate(err));
+        EXPECT_EQ(err, std::string("The journal of the sound cannot be read"));
+        EXPECT(!sink.active());
+    }
+    EXPECT(journal.read().journal == dirty);
     static_cast<void>(sink.recoverFromDirtyJournalOnStartup(err));
-    std::string afterRaw;
-    EXPECT(readPosixFile(journalPath, afterRaw));
-    const std::optional<AudioStateJournal> parsed = parseAudioStateJournal(afterRaw);
-    EXPECT(parsed.has_value());
-    if (parsed) EXPECT(!parsed->dirty);
+    const std::optional<AudioStateJournal> after = journal.read().journal;
+    EXPECT(after && !after->dirty);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -229,6 +241,7 @@ void testDmaBufFenceAndWaylandHeadlessSafety() {
 
 int main() {
     return satellite::test::runMain("test_linux_vdisplay", [] {
+        satellite::test::beNobodySpecial();
         testHyprlandAndSwayFraming();
         testMonitorJsonParsersAndPrivacySafeDescriptors();
         testGamescopeArgvAndProbe();

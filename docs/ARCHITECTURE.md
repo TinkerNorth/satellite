@@ -267,7 +267,7 @@ fails for a suite that is not in it.
 | Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `cast_session_supervisor`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `sctp_codec`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `tls`, `network_info`, `ipv4_util`, `net_compat`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_tokens_contract`, `httplib_idle` |
-| Configuration, Satellite's own files and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `own_file_policy`, `own_files`, `file_notice`, `patient_start`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
+| Configuration, Satellite's own files and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `own_file_policy`, `own_files`, `journal_file`, `file_notice`, `patient_start`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
 | Updater | `update_service`, `github_release`, `semver`, `linux_upgrade_commands`, `package_format` |
 | Controller audio | `audio_resampler`, `audio_jitter`, `audio_mix_matrix`, `pcm_convert`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
@@ -1141,7 +1141,8 @@ follows is one pure table (`core/own_file_policy.h`):
   always has what the file has. So a start from the copy brings back neither a
   device that was removed nor a switch that was turned off, and the copy can stand
   in for a file that is only locked for the moment. It does not where the file was
-  written after it, as an older version does, which makes no copy.
+  written after it, as an older version does, which makes no copy. Journals have
+  none: an old one would put back what is long in order.
 - Before a file is replaced it is compared with what was last read or written here.
   Where somebody else has written it, it is read first.
 
@@ -1151,8 +1152,10 @@ follows is one pure table (`core/own_file_policy.h`):
 | `machine-id` | How clients know this PC again | It is not announced, and clients go by the address | A new one |
 | `server-cert.pem`, `server-key.pem` | The client API's certificate | The client API stays closed until it can be | A new pair; clients report a changed identity, and the person is told |
 | `gamestream/gamestream-server-cert.pem`, `-key.pem`, `gamestream/gamestream_paired.json` | The same and who is paired, for GameStream | GameStream stays off until they can be | New ones; the person is told |
+| `display_topology_journal.json`, `audio_state_journal.json` | What to put back after a crash | Monitors, default sink and mute are not touched | Nothing is put back; the log says so |
 
-They lie beside the settings. What a person has to know
+The journals lie in `%LOCALAPPDATA%\TinkerNorth\Satellite` and in
+`~/.local/state/satellite`, the rest beside the settings. What a person has to know
 of them (`core/file_notice.h`) is in the log, on every view of the dashboard, and in
 the tray: a notification, and a row for as long as a file cannot be read.
 Logs, dumps and downloads are not among these files: Satellite does not read them

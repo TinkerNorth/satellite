@@ -15,6 +15,7 @@
 #include "core/screen/display_topology_journal.h"
 #include "core/screen/virtual_display_port.h"
 #include "core/tracked_mutex.h"
+#include "net/journal_file.h"
 #include "platform/windows/screen/win_com.h"
 #include "platform/windows/screen/win_virtual_display_pool.h"
 
@@ -65,11 +66,12 @@ class WindowsDisplayTopologyPort final : public IDisplayTopologyPort {
     void hotkeyThreadLoop();
     void handleEmergencyHotkey();
 
-    static std::wstring userJournalPath();
+    bool recoverLocked(std::string& errorDetail);
+    // The displays are as they were again, or still: the next start has nothing to put back.
+    void markCleanLocked();
+
     static std::string currentBootId();
     static bool isPidAlive(uint64_t pid) noexcept;
-    static bool atomicWriteFile(const std::wstring& path, const std::string& data);
-    static bool readFileToString(const std::wstring& path, std::string& outData);
     static size_t countActivePhysicalDisplays();
     static bool captureDisplayConfig(DisplayTopologyJournal& outJournal, bool stripVirtualPaths,
                                      std::string& errorDetail);
@@ -78,6 +80,8 @@ class WindowsDisplayTopologyPort final : public IDisplayTopologyPort {
 
     std::shared_ptr<WinVirtualDisplayPool> vdisplay_;
     mutable TrackedMutex mtx_{"win.display.topology"};
+    JournalFile<DisplayTopologyJournal> journalFile_;
+    bool isRecovered_ = false; // what an earlier run had left is known, and put back
     DisplayTopologyJournal savedJournal_{};
     std::atomic<bool> physicalBlanked_{false};
     std::atomic<uint64_t> virtualFramesDelivered_{0ULL};

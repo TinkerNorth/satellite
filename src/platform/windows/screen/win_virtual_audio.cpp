@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/windows/screen/win_virtual_audio.h"
 
-#include "net/atomic_file.h"
-
 #include "core/ascii_util.h"
-#include "core/file_util.h"
 #include "core/json.h"
 
 #include <algorithm>
@@ -139,19 +136,18 @@ std::string serializeAudioStateJournal(const AudioStateJournal& journal) {
     return satellite::jsonDumpPretty(j, 2);
 }
 
-bool parseAudioStateJournal(std::string_view jsonText, AudioStateJournal& out) {
-    out = {};
+std::optional<AudioStateJournal> parseAudioStateJournal(std::string_view jsonText) {
     satellite::Json j;
-    if (!satellite::jsonParse(jsonText, j) || !j.is_object()) return false;
-    out.version = j.value("version", 1U);
-    out.active = j.value("active", false);
-    out.ownerPid = j.value("ownerPid", 0ULL);
-    out.priorConsoleId = j.value("priorConsoleId", std::string{});
-    out.priorMultimediaId = j.value("priorMultimediaId", std::string{});
-    out.priorCommunicationsId = j.value("priorCommunicationsId", std::string{});
-    out.mutedEndpointId = j.value("mutedEndpointId", std::string{});
-    out.mutedBySatellite = j.value("mutedBySatellite", false);
-    return true;
+    if (!satellite::jsonParse(jsonText, j) || !j.is_object()) return std::nullopt;
+    AudioStateJournal out;
+    out.active = satellite::jsonBool(j, "active");
+    satellite::jsonTryU64(j, "ownerPid", out.ownerPid);
+    out.priorConsoleId = satellite::jsonStr(j, "priorConsoleId");
+    out.priorMultimediaId = satellite::jsonStr(j, "priorMultimediaId");
+    out.priorCommunicationsId = satellite::jsonStr(j, "priorCommunicationsId");
+    out.mutedEndpointId = satellite::jsonStr(j, "mutedEndpointId");
+    out.mutedBySatellite = satellite::jsonBool(j, "mutedBySatellite");
+    return out;
 }
 
 #ifdef _WIN32
@@ -307,38 +303,22 @@ class ScopedAudioJournalLock {
     HANDLE mtx_ = nullptr;
 };
 
+JournalFile<AudioStateJournal> journalFile() {
+    return {satelliteJournalPath(L"audio_state_journal.json"), &serializeAudioStateJournal,
+            &parseAudioStateJournal};
+}
+
 } // namespace
 
-std::wstring WinVirtualAudioManager::effectiveJournalPath() const {
-    return journalPathOverride_.empty() ? journalPath() : journalPathOverride_;
-}
-
-std::wstring WinVirtualAudioManager::journalPath() {
-    return satelliteJournalPath(L"audio_state_journal.json");
-}
+WinVirtualAudioManager::WinVirtualAudioManager() : journalFile_(journalFile()) {}
 
 bool WinVirtualAudioManager::isPidAlive(uint64_t pid) noexcept {
     return isWinPidAlive(static_cast<uint32_t>(pid));
 }
 
-bool WinVirtualAudioManager::writeJournalAtomic(const AudioStateJournal& journal,
-                                                const std::wstring& pathOverride) {
+bool WinVirtualAudioManager::keepJournal() {
     const ScopedAudioJournalLock lock;
-    const std::wstring path = pathOverride.empty() ? journalPath() : pathOverride;
-    const std::string data = serializeAudioStateJournal(journal);
-    return satellite::atomicWriteFilePath(std::filesystem::path(path), data, true);
-}
-
-bool WinVirtualAudioManager::readJournal(AudioStateJournal& out, const std::wstring& pathOverride) {
-    const ScopedAudioJournalLock lock;
-    out = {};
-    const std::wstring path = pathOverride.empty() ? journalPath() : pathOverride;
-    constexpr size_t MAX_AUDIO_JOURNAL_BYTES = size_t{64} * 1024U;
-    std::string raw;
-    if (!readFileBytes(std::filesystem::path(path), raw, MAX_AUDIO_JOURNAL_BYTES) || raw.empty()) {
-        return false;
-    }
-    return parseAudioStateJournal(raw, out);
+    return journalFile_.change([this](AudioStateJournal& journal) { journal = journal_; });
 }
 
 bool WinVirtualAudioManager::isEndpointKnownVirtual(IMMDeviceEnumerator* enumerator,
@@ -490,13 +470,15 @@ WinVirtualAudioManager::findVirtualRenderEndpoint(IMMDeviceEnumerator* enumerato
     return out;
 }
 
-void WinVirtualAudioManager::recoverDirtyJournalOnStartup(std::wstring_view journalPathOverride) {
-    const std::wstring overrideStr(journalPathOverride);
-    AudioStateJournal dirty;
-    if (!readJournal(dirty, overrideStr) || !dirty.active) return;
+bool WinVirtualAudioManager::recoverDirtyJournalOnStartup() {
+    const ScopedAudioJournalLock lock;
+    JournalFile<AudioStateJournal> file = journalFile();
+    const auto found = file.read();
+    if (!found.isRead || !found.journal || !found.journal->active) return found.isRead;
+    const AudioStateJournal& dirty = *found.journal;
     if (dirty.ownerPid != 0ULL && dirty.ownerPid != static_cast<uint64_t>(GetCurrentProcessId()) &&
         isPidAlive(dirty.ownerPid)) {
-        return;
+        return true;
     }
 
     pinWindowsComMta();
@@ -537,9 +519,11 @@ void WinVirtualAudioManager::recoverDirtyJournalOnStartup(std::wstring_view jour
     }
     if (comOwned) CoUninitialize();
 
-    dirty.active = false;
-    dirty.mutedBySatellite = false;
-    writeJournalAtomic(dirty, overrideStr);
+    file.change([](AudioStateJournal& journal) {
+        journal.active = false;
+        journal.mutedBySatellite = false;
+    });
+    return true;
 }
 
 bool WinVirtualAudioManager::activateVirtualSink(IMMDeviceEnumerator* enumerator,
@@ -550,12 +534,11 @@ bool WinVirtualAudioManager::activateVirtualSink(IMMDeviceEnumerator* enumerator
         return false;
     }
 
-    const std::wstring jPath = effectiveJournalPath();
-    AudioStateJournal existing;
-    const bool hasExisting = readJournal(existing, jPath);
+    const ScopedAudioJournalLock lock;
+    const AudioStateJournal existing = journalFile_.read().journal.value_or(AudioStateJournal{});
     const auto selfPid = static_cast<uint64_t>(GetCurrentProcessId());
-    if (hasExisting && existing.active && existing.ownerPid != 0ULL &&
-        existing.ownerPid != selfPid && isPidAlive(existing.ownerPid)) {
+    if (existing.active && existing.ownerPid != 0ULL && existing.ownerPid != selfPid &&
+        isPidAlive(existing.ownerPid)) {
         errorDetail = "audio_state_journal.json is actively owned by another live Satellite PID";
         return false;
     }
@@ -587,7 +570,7 @@ bool WinVirtualAudioManager::activateVirtualSink(IMMDeviceEnumerator* enumerator
 
     const std::string probeId =
         !journal_.priorConsoleId.empty() ? journal_.priorConsoleId : sink.endpointId;
-    if (!writeJournalAtomic(journal_, jPath)) {
+    if (!keepJournal()) {
         errorDetail = "failed to persist audio_state_journal.json";
         return false;
     }
@@ -643,16 +626,15 @@ bool WinVirtualAudioManager::muteEndpointWithJournal(IMMDevice* endpoint,
     journal_.ownerPid = static_cast<uint64_t>(GetCurrentProcessId());
     journal_.mutedEndpointId = endpointId;
     journal_.mutedBySatellite = true;
-    const std::wstring jPath = effectiveJournalPath();
-    writeJournalAtomic(journal_, jPath);
-
-    const HRESULT setHr = setMute(vol, TRUE, nullptr);
+    const bool isKept = keepJournal();
+    const HRESULT setHr = isKept ? setMute(vol, TRUE, nullptr) : E_FAIL;
     vol->Release();
     if (FAILED(setHr)) {
         journal_.mutedBySatellite = false;
         journal_.active = virtualSinkActive_;
-        writeJournalAtomic(journal_, jPath);
-        errorDetail = "IAudioEndpointVolume::SetMute(TRUE) failed";
+        keepJournal();
+        errorDetail = isKept ? "IAudioEndpointVolume::SetMute(TRUE) failed"
+                             : "failed to persist audio_state_journal.json";
         return false;
     }
     mutedBySatellite_ = true;
@@ -673,7 +655,7 @@ void WinVirtualAudioManager::unmuteEndpoint(IMMDeviceEnumerator* enumerator) {
     journal_.mutedBySatellite = false;
     journal_.mutedEndpointId.clear();
     journal_.active = virtualSinkActive_;
-    writeJournalAtomic(journal_, effectiveJournalPath());
+    keepJournal();
 }
 
 void WinVirtualAudioManager::restoreAll(IMMDeviceEnumerator* enumerator) {
@@ -702,7 +684,7 @@ void WinVirtualAudioManager::restoreAll(IMMDeviceEnumerator* enumerator) {
     if (journal_.active) {
         journal_.active = false;
         journal_.mutedBySatellite = false;
-        writeJournalAtomic(journal_, effectiveJournalPath());
+        keepJournal();
     }
 }
 
