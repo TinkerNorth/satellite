@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -115,6 +116,104 @@ void testTheAccount() {
 
 #endif
 
+#ifdef _WIN32
+
+// Nobody has touched it for two minutes. The standard library cannot say so of a folder here.
+void leaveAlone(const fs::path& folder) {
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER then{{now.dwLowDateTime, now.dwHighDateTime}};
+    then.QuadPart -= 2ULL * 60ULL * 10'000'000ULL;
+    const FILETIME written{then.LowPart, then.HighPart};
+    const HANDLE handle = CreateFileW(folder.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    EXPECT(SetFileTime(handle, nullptr, nullptr, &written) != FALSE);
+    CloseHandle(handle);
+}
+
+// Folders of two programs, by what Windows does with a hive's file.
+std::vector<std::string> deadFolders(const fs::path& temp) {
+    std::ofstream(temp / "satellite-test-1-1" / "hkcu.dat") << "a hive";
+    leaveAlone(temp / "satellite-test-2-2");
+    return {"satellite-test-1-1", "satellite-test-2-2"};
+}
+
+class LivingFolders {
+  public:
+    explicit LivingFolders(const fs::path& temp)
+        : hive_(CreateFileW((temp / "satellite-test-3-3" / "hkcu.dat").c_str(), GENERIC_WRITE,
+                            FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr)) {}
+    ~LivingFolders() { CloseHandle(hive_); }
+    LivingFolders(const LivingFolders&) = delete;
+    LivingFolders& operator=(const LivingFolders&) = delete;
+
+    // The second is still being made.
+    std::vector<std::string> names{"satellite-test-3-3", "satellite-test-4-4"};
+
+  private:
+    HANDLE hive_;
+};
+
+std::vector<std::string> allFolders() {
+    return {"satellite-test-1-1", "satellite-test-2-2", "satellite-test-3-3", "satellite-test-4-4"};
+}
+
+#else
+
+// The number of a program that has come to its end.
+pid_t deadProgram() {
+    static const pid_t gone = [] {
+        const pid_t child = fork();
+        if (child == 0) _exit(0);
+        int status = 0;
+        waitpid(child, &status, 0);
+        return child;
+    }();
+    return gone;
+}
+
+std::vector<std::string> deadFolders(const fs::path& /*temp*/) {
+    return {"satellite-test-" + std::to_string(deadProgram()) + "-aB3xYz"};
+}
+
+struct LivingFolders {
+    explicit LivingFolders(const fs::path& /*temp*/) {}
+
+    // The second has no program's number, as older tests made them.
+    std::vector<std::string> names{"satellite-test-" + std::to_string(getpid()) + "-aB3xYz",
+                                   "satellite-test-123456"};
+};
+
+std::vector<std::string> allFolders() {
+    std::vector<std::string> all = deadFolders({});
+    for (const std::string& living : LivingFolders({}).names) all.push_back(living);
+    return all;
+}
+
+#endif
+
+void testTheDead() {
+    TEST("what a program that was killed has left is cleared away, and nothing else is");
+    const fs::path temp = satellite::test::ownFolder() / "temp";
+    for (const std::string& name : allFolders()) {
+        fs::create_directories(temp / name / "sub");
+        std::ofstream(temp / name / "sub" / "file") << "left";
+    }
+    fs::create_directories(temp / "somebody-elses");
+    const LivingFolders living(temp);
+    const std::vector<std::string> dead = deadFolders(temp);
+    satellite::test::clearAwayTheDead(temp);
+    for (const std::string& name : dead) EXPECT_TELLING(!fs::exists(temp / name), name);
+    for (const std::string& name : living.names) {
+        EXPECT_TELLING(fs::exists(temp / name / "sub" / "file"), name);
+    }
+    EXPECT(fs::exists(temp / "somebody-elses"));
+
+    TEST("and this program's own is among the living");
+    satellite::test::clearAwayTheDead(satellite::test::ownFolder().parent_path());
+    EXPECT(isOfThisRun(satellite::test::ownFolder()));
+}
+
 void testTheEnvironment() {
     TEST("nothing of the person's environment is passed on"); // CTest puts these there
     for (const char* variable : {"DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK",
@@ -214,6 +313,7 @@ const Bystander bystander;
 int main() {
     return satellite::test::runMain("test_hermetic", [] {
         testTheAccount();
+        testTheDead();
         testTheEnvironment();
         TEST("a socket bound to every address hears this PC only");
         EXPECT(hearsThisPcOnly());

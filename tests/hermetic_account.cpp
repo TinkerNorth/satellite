@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -49,6 +51,8 @@ constexpr std::array<std::string_view, 7> KEPT_FAMILIES = {
     "SATELLITE_TEST_", "ASAN_", "LSAN_", "TSAN_", "UBSAN_", "LLVM_PROFILE_", "GCOV_"};
 
 using Text = fs::path::string_type;
+
+constexpr std::string_view FOLDER_PREFIX = "satellite-test-";
 
 int lower(int letter) { return letter >= 'A' && letter <= 'Z' ? letter + ('a' - 'A') : letter; }
 
@@ -92,6 +96,64 @@ constexpr std::array FOLDERS = {
     Folder{L"TEMP", nullptr},
 };
 
+constexpr const wchar_t* HIVE = L"hkcu.dat";
+
+// Windows holds a hive's file for as long as the program lives that loaded it, so the program is
+// gone where the file can be deleted. Its number in the name would not say so: Windows hands those
+// out again. A folder without the file is still being made, or was cleared by half, and a minute
+// tells those apart.
+bool isNobodys(const fs::path& folder) {
+    if (DeleteFileW((folder / HIVE).c_str()) != FALSE) return true;
+    if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    std::error_code error;
+    const auto touched = fs::last_write_time(folder, error);
+    return !error && fs::file_time_type::clock::now() - touched > std::chrono::minutes(1);
+}
+
+bool isMissingError(DWORD error) noexcept {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+// libstdc++'s filesystem::remove_all on Windows loops for ever where another process holds a file
+// inside a folder that is being cleared (such as a hive's log file while Windows unloads it).
+bool removeTree(const fs::path& dir) {
+    WIN32_FIND_DATAW found{};
+    const HANDLE search = FindFirstFileW((dir / L"*").c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return isMissingError(GetLastError());
+    bool isEmpty = true;
+    do {
+        const std::wstring_view name(found.cFileName);
+        if (name == L"." || name == L"..") continue;
+        const fs::path entry = dir / name;
+        const bool isDir = (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U;
+        const bool isReparse = (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U;
+        if (isDir && !isReparse) {
+            isEmpty = removeTree(entry) && isEmpty;
+        } else if (isDir) {
+            if (RemoveDirectoryW(entry.c_str()) == FALSE && !isMissingError(GetLastError())) {
+                isEmpty = false;
+            }
+        } else {
+            if ((found.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U) {
+                SetFileAttributesW(entry.c_str(),
+                                   found.dwFileAttributes & ~DWORD{FILE_ATTRIBUTE_READONLY});
+            }
+            if (DeleteFileW(entry.c_str()) == FALSE && !isMissingError(GetLastError())) {
+                isEmpty = false;
+            }
+        }
+    } while (FindNextFileW(search, &found) != FALSE);
+    FindClose(search);
+    if (!isEmpty) return false;
+    return RemoveDirectoryW(dir.c_str()) != FALSE || isMissingError(GetLastError());
+}
+
+bool tryRemoveTree(const fs::path& dir) noexcept {
+    try {
+        return removeTree(dir);
+    } catch (...) { return false; }
+}
+
 decltype(&::SHGetKnownFolderPath) realKnownFolder = nullptr;
 
 // The shell takes these from the account, whatever the environment and the registry say.
@@ -112,12 +174,14 @@ class OwnAccount {
         LARGE_INTEGER ticks{};
         QueryPerformanceCounter(&ticks);
         std::error_code error;
-        root_ = fs::temp_directory_path(error) /
-                (L"satellite-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                 std::to_wstring(ticks.QuadPart));
-        require(!error && fs::create_directory(root_, error), "folder");
-        require(RegLoadAppKeyW((root_ / L"hkcu.dat").c_str(), &hive_, KEY_ALL_ACCESS,
-                               REG_PROCESS_APPKEY, 0) == ERROR_SUCCESS &&
+        const fs::path temp = fs::temp_directory_path(error);
+        require(!error, "folder");
+        satellite::test::clearAwayTheDead(temp);
+        root_ = temp / (std::string(FOLDER_PREFIX) + std::to_string(GetCurrentProcessId()) + "-" +
+                        std::to_string(ticks.QuadPart));
+        require(fs::create_directory(root_, error), "folder");
+        require(RegLoadAppKeyW((root_ / HIVE).c_str(), &hive_, KEY_ALL_ACCESS, REG_PROCESS_APPKEY,
+                               0) == ERROR_SUCCESS &&
                     RegOverridePredefKey(HKEY_CURRENT_USER, hive_) == ERROR_SUCCESS,
                 "registry");
         for (const Text& variable : environmentNames()) {
@@ -146,10 +210,8 @@ class OwnAccount {
         if (!isNobodys) return;
         RegCloseKey(hive_);
         // Windows lets go of the hive's files a moment after the hive.
-        std::error_code error;
         for (int attempt = 0; attempt < 100; ++attempt) {
-            fs::remove_all(root_, error);
-            if (!error) return;
+            if (tryRemoveTree(root_)) return;
             Sleep(10);
         }
     }
@@ -180,13 +242,25 @@ std::vector<Text> environmentNames() {
     return names;
 }
 
+// The program's number is the first thing behind the prefix. Where another program has got the same
+// one, the folder stays until that is gone too.
+bool isNobodys(const fs::path& folder) {
+    const std::string name = folder.filename().string().substr(FOLDER_PREFIX.size());
+    char* end = nullptr;
+    const long owner = std::strtol(name.c_str(), &end, 10);
+    return *end == '-' && owner > 0 && getpgid(static_cast<pid_t>(owner)) == -1 && errno == ESRCH;
+}
+
 class OwnAccount {
   public:
     void take() {
         owner_ = getpid();
         std::error_code error;
-        std::string root = (fs::temp_directory_path(error) / "satellite-test-XXXXXX").string();
-        require(!error && mkdtemp(root.data()) != nullptr, "folder");
+        const fs::path temp = fs::temp_directory_path(error);
+        require(!error, "folder");
+        satellite::test::clearAwayTheDead(temp);
+        std::string root = temp / (std::string(FOLDER_PREFIX) + std::to_string(owner_) + "-XXXXXX");
+        require(mkdtemp(root.data()) != nullptr, "folder");
         root_ = root;
         for (const char* folder : {"tmp", "run"}) {
             require(fs::create_directory(root_ / folder, error), "folder");
@@ -240,6 +314,31 @@ void takeTheAccount() {
 SATELLITE_BEFORE_STATIC_OBJECTS(takeTheAccount)
 
 const std::filesystem::path& satellite::test::ownFolder() { return ownAccount().folder(); }
+
+void satellite::test::clearAwayTheDead(const fs::path& temp) {
+#ifdef _WIN32
+    WIN32_FIND_DATAW found{};
+    const HANDLE search = FindFirstFileW((temp / L"satellite-test-*").c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U) continue;
+        const fs::path folder = temp / found.cFileName;
+        if (isNobodys(folder)) (void)removeTree(folder);
+    } while (FindNextFileW(search, &found) != FALSE);
+    FindClose(search);
+#else
+    std::error_code error; // somebody else may clear away the same
+    const fs::directory_iterator end;
+    for (fs::directory_iterator at(temp, error); !error && at != end; at.increment(error)) {
+        const fs::path& folder = at->path();
+        const fs::path prefix(FOLDER_PREFIX);
+        std::error_code ignored;
+        if (folder.filename().native().starts_with(prefix.native()) && isNobodys(folder)) {
+            fs::remove_all(folder, ignored);
+        }
+    }
+#endif
+}
 
 #ifdef __linux__
 // Some of Satellite's Linux code asks the password file where home is, whatever HOME says.

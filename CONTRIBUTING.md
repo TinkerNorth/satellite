@@ -273,7 +273,8 @@ work at all.
   environment, takes the input it injects, and ends a run that would change a
   monitor, touch a sound device or the clipboard, start a program, end
   another's, or talk to anything but its own ports on loopback, with the test's
-  name. It is there before the first static object is made. The end of
+  name. It is there before the first static object is made, and clears away the
+  folders of test programs that were killed. The end of
   `CMakeLists.txt` links it into every program, wherever one is added, and says
   which few go without and why. `test_hermetic_refusals` tries every single
   thing that is refused, and law A8 (below) adds what `src/` learns to do to the
