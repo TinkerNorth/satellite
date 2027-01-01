@@ -5,6 +5,7 @@
 #include "config.h"
 #include "resource.h"
 #include "shell_integration.h"
+#include "core/config_effects.h"
 #include "core/gamepad_backend.h"
 #include "core/session_service.h"
 #include "core/tray_status.h"
@@ -477,7 +478,7 @@ static void onMenuCommand(HWND hwnd, UINT cmd) {
             cfg.autoStart = !cfg.autoStart;
             return true;
         });
-        setAutoStart(next->autoStart);
+        trayServices(hwnd).effects.apply(*g_configStore);
         logMsg(LogLevel::INFO, "tray",
                std::string("Start with Windows set to ") + (next->autoStart ? "on" : "off"));
         break;

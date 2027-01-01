@@ -84,6 +84,12 @@ Config configWith(bool autoStart, bool crashReporting) {
     return cfg;
 }
 
+// What is so at the start, where nothing was changed since.
+AppliedConfigEffects inEffect(const ConfigStore& store) {
+    const std::shared_ptr<const Config> cfg = store.current();
+    return {cfg->autoStart, cfg->crashReporting};
+}
+
 ConfigStore::Persist acceptingPersist() {
     return [](const Config&) { return true; };
 }
@@ -95,27 +101,34 @@ bool setPort(Config& cfg) {
     return true;
 }
 
-void testFirstSightAppliesBothEffects() {
-    TEST("pure: nothing is assumed about the state the process started in, so the first snapshot "
-         "applies both effects with its own values");
-    RecordingSinks rec;
-    AppliedConfigEffects applied;
-    applyConfigEffects(configWith(true, false), applied, rec.sinks());
-    const std::vector<Call> expected{{Effect::AutoStart, true}, {Effect::CrashReporting, false}};
-    EXPECT(rec.calls() == expected);
-    EXPECT(applied.autoStart.has_value() && *applied.autoStart);
-    EXPECT(applied.crashReporting.has_value() && !*applied.crashReporting);
+void testWhatIsInEffectAlreadyIsLeftAlone() {
+    for (const bool autoStart : {false, true}) {
+        for (const bool crashReporting : {false, true}) {
+            TEST(std::string("store: with autostart ") + (autoStart ? "on" : "off") +
+                 " and crash reports " + (crashReporting ? "on" : "off") +
+                 " at the start, a change of another setting applies neither");
+            ConfigStore store(configWith(autoStart, crashReporting), acceptingPersist());
+            RecordingSinks rec;
+            ConfigEffects effects(rec.sinks(), inEffect(store));
+            effects.apply(store);
+            store.update(setPort);
+            effects.apply(store);
+            EXPECT_EQ(rec.count(), size_t{0});
+        }
+    }
 }
 
 void testUnchangedSnapshotAppliesNothing() {
     TEST("pure: a snapshot that matches what was applied applies nothing");
     RecordingSinks rec;
     AppliedConfigEffects applied;
-    applyConfigEffects(configWith(true, false), applied, rec.sinks());
-    const size_t before = rec.count();
-    applyConfigEffects(configWith(true, false), applied, rec.sinks());
-    applyConfigEffects(configWith(true, false), applied, rec.sinks());
-    EXPECT_EQ(rec.count(), before);
+    applyConfigEffects(configWith(true, true), applied, rec.sinks());
+    const std::vector<Call> expected{{Effect::AutoStart, true}, {Effect::CrashReporting, true}};
+    EXPECT(rec.calls() == expected);
+    EXPECT(applied.autoStart && applied.crashReporting);
+    applyConfigEffects(configWith(true, true), applied, rec.sinks());
+    applyConfigEffects(configWith(true, true), applied, rec.sinks());
+    EXPECT(rec.calls() == expected);
 }
 
 void testOnlyTheDifferingEffectIsApplied() {
@@ -152,44 +165,34 @@ void testFlippingBackIsAppliedAgain() {
     TEST("pure: a value flipped and flipped back is applied each time it differs");
     RecordingSinks rec;
     AppliedConfigEffects applied;
-    applyConfigEffects(configWith(false, true), applied, rec.sinks());
-    applyConfigEffects(configWith(true, true), applied, rec.sinks());
-    applyConfigEffects(configWith(false, true), applied, rec.sinks());
+    applyConfigEffects(configWith(true, false), applied, rec.sinks());
+    applyConfigEffects(configWith(false, false), applied, rec.sinks());
+    applyConfigEffects(configWith(true, false), applied, rec.sinks());
     std::vector<bool> autoStart;
     for (const Call& call : rec.calls()) {
         if (call.effect == Effect::AutoStart) autoStart.push_back(call.value);
     }
-    const std::vector<bool> expected{false, true, false};
+    const std::vector<bool> expected{true, false, true};
     EXPECT(autoStart == expected);
 }
 
 void testNoOpUpdateAppliesNothing() {
-    TEST("store: an update that changes nothing applies nothing, and neither does one that "
-         "changes a setting without a side effect");
+    TEST("store: an update that changes nothing applies nothing, and a changed setting is "
+         "applied once");
     ConfigStore store(configWith(false, true), acceptingPersist());
     RecordingSinks rec;
-    ConfigEffects effects(rec.sinks());
-    effects.apply(store);
-    EXPECT_EQ(rec.count(), size_t{2});
-
+    ConfigEffects effects(rec.sinks(), inEffect(store));
     store.update(unchanged);
     effects.apply(store);
-    EXPECT_EQ(rec.count(), size_t{2});
-
-    store.update(setPort);
-    effects.apply(store);
-    EXPECT_EQ(rec.count(), size_t{2});
+    EXPECT_EQ(rec.count(), size_t{0});
 
     store.update([](Config& cfg) {
         cfg.autoStart = true;
         return true;
     });
     effects.apply(store);
-    EXPECT_EQ(rec.count(), size_t{3});
-    EXPECT(rec.calls().back() == (Call{Effect::AutoStart, true}));
-
     effects.apply(store);
-    EXPECT_EQ(rec.count(), size_t{3});
+    EXPECT(rec.calls() == (std::vector<Call>{{Effect::AutoStart, true}}));
 }
 
 class GatedSink {
@@ -231,7 +234,7 @@ void testLatestSnapshotWinsOverASlowerEarlierWriter() {
     TEST("store: a writer that applies late cannot undo a newer snapshot");
     ConfigStore store(configWith(false, true), acceptingPersist());
     GatedSink gate;
-    ConfigEffects effects(ConfigEffectSinks{[&gate](bool on) { gate.call(on); }, [](bool) {}});
+    ConfigEffects effects({[&gate](bool on) { gate.call(on); }, [](bool) {}}, inEffect(store));
 
     std::thread first([&] {
         store.update([](Config& cfg) {
@@ -297,8 +300,7 @@ void testRacingFlipsEndWithTheFinalSnapshotApplied() {
          "to the final snapshot, one application at a time");
     ConfigStore store(configWith(false, true), acceptingPersist());
     ExclusiveSinks sinks;
-    ConfigEffects effects(sinks.sinks());
-    effects.apply(store);
+    ConfigEffects effects(sinks.sinks(), inEffect(store));
 
     std::vector<std::thread> threads;
     threads.reserve(RACING_THREADS);
@@ -351,15 +353,14 @@ void testSinksRunHoldingOnlyTheEffectsLock() {
          "returns holding nothing");
     ConfigStore store(configWith(false, true), acceptingPersist());
     HeldProbe probe;
-    ConfigEffects effects(probe.sinks());
-    effects.apply(store);
+    ConfigEffects effects(probe.sinks(), inEffect(store));
     store.update([](Config& cfg) {
         cfg.autoStart = true;
         cfg.crashReporting = false;
         return true;
     });
     effects.apply(store);
-    EXPECT_EQ(probe.probes(), 4);
+    EXPECT_EQ(probe.probes(), 2);
     EXPECT_EQ(probe.wrongHolds(), 0);
     EXPECT(lockstats::heldByThisThread().empty());
 }
@@ -370,7 +371,7 @@ void testTheEffectsLockNestsOnlyAboveTheSnapshotLock() {
     lockstats::reset();
     ConfigStore store(configWith(false, true), acceptingPersist());
     RecordingSinks rec;
-    ConfigEffects effects(rec.sinks());
+    ConfigEffects effects(rec.sinks(), {true, false});
     effects.apply(store);
     const lockstats::Snapshot snap = lockstats::snapshot();
 
@@ -399,7 +400,7 @@ void testTheEffectsLockNestsOnlyAboveTheSnapshotLock() {
 
 int main() {
     return satellite::test::runMain("test_config_effects", [] {
-        testFirstSightAppliesBothEffects();
+        testWhatIsInEffectAlreadyIsLeftAlone();
         testUnchangedSnapshotAppliesNothing();
         testOnlyTheDifferingEffectIsApplied();
         testSettingsWithoutEffectsApplyNothing();

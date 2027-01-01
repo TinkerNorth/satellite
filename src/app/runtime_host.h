@@ -22,6 +22,10 @@ class SessionService;
 class UpdateService;
 struct UpdateStatusSnapshot;
 
+namespace satellite {
+class ConfigEffects;
+} // namespace satellite
+
 namespace satellite::screen {
 class ICastPort;
 class ScreenHostPorts;
@@ -63,6 +67,8 @@ class RuntimeHost {
     satellite::screen::ScreenService& screen() noexcept;
     UpdateService& updates() noexcept;
     HttpServers& httpServers() noexcept;
+    // For whoever changes the settings elsewhere than on the page.
+    ConfigEffects& effects() noexcept;
 
     // Starts the updater, controller DB, screen service, optional GameStream
     // host, client HTTPS server, and the 5 common worker threads (receiver,

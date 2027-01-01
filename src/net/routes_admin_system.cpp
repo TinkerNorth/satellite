@@ -36,8 +36,6 @@
 #include <set>
 #include <string>
 
-using satellite::ConfigEffects;
-using satellite::ConfigEffectSinks;
 using satellite::ConfigPatchOutcome;
 using satellite::Json;
 using satellite::JsonOut;
@@ -85,7 +83,7 @@ void statusRoute(const RouteServices& services, const Request&, Response& res) {
     f.backendAvailable = services.svc.isBackendAvailable();
     readConfigStatus(f);
     f.screenSupported = services.svc.hostMediaSupport().screenSupported;
-    f.crashReportingActive = services.crash.active != nullptr && services.crash.active();
+    f.crashReportingActive = services.crashReporting != nullptr && services.crashReporting();
     readReceiverStatus(f);
     f.mdnsResponderActive = g_mdnsResponderActive.load();
     replyJson(res, buildStatusJson(f));
@@ -154,8 +152,7 @@ void echoPort(JsonOut& reply, const std::string& key, int port,
     if (refusal) reply[key + "Reason"] = refusalName(refusal);
 }
 
-void configRoute(const RouteServices& services, ConfigEffects& effects, const Request& req,
-                 Response& res) {
+void configRoute(const RouteServices& services, const Request& req, Response& res) {
     const Json body = parseBody(req.body);
     const std::set<long> held = portsOfOtherPrograms(services, body);
     const bool wasBlanking = g_configStore->screenBlankPhysicalMonitors();
@@ -191,7 +188,7 @@ void configRoute(const RouteServices& services, ConfigEffects& effects, const Re
         }
         services.screen->settingsChanged();
     }
-    effects.apply(*g_configStore);
+    if (services.effects != nullptr) services.effects->apply(*g_configStore);
     logMsg(LogLevel::INFO, "web", configPatchLogLine(*cfg, patch));
     JsonOut resp;
     resp["ok"] = true;
@@ -406,13 +403,6 @@ void registerAdminSystemRoutes(httplib::Server& server, const RouteServices& ser
                                const httplib::Server* clientApi) {
     SessionService& svc = services.svc;
     satellite::ControllerDbService* const controllerDb = services.controllerDb;
-    const auto effects =
-        std::make_shared<ConfigEffects>(ConfigEffectSinks{[](bool on) { setAutoStart(on); },
-                                                          [crash = services.crash](bool on) {
-                                                              if (crash.setEnabled != nullptr) {
-                                                                  crash.setEnabled(on);
-                                                              }
-                                                          }});
 
     server.Get("/api/backend/status", backendStatusRoute);
     server.Post("/api/backend/install-driver", installDriverRoute);
@@ -420,9 +410,8 @@ void registerAdminSystemRoutes(httplib::Server& server, const RouteServices& ser
                [services](const Request& req, Response& res) { statusRoute(services, req, res); });
     server.Get("/api/netinfo", netinfoRoute);
     server.Post("/api/network/allow-public", allowPublicRoute);
-    server.Post("/api/config", [services, effects](const Request& req, Response& res) {
-        configRoute(services, *effects, req, res);
-    });
+    server.Post("/api/config",
+                [services](const Request& req, Response& res) { configRoute(services, req, res); });
     server.Get("/api/server/capabilities", [services](const Request& req, Response& res) {
         capabilitiesRoute(services, req, res);
     });

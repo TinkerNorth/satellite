@@ -310,7 +310,7 @@ ONE_HOME = (
     ),
     OneHome(
         re.compile(r"CurrentVersion\\\\Run\b"),
-        "setAutoStart, getAutoStart and reconcileAutoStart have the entry that starts Satellite",
+        "autoStartOwner, setAutoStart and repairAutoStart have the entry that starts Satellite",
         {"src/platform/windows/run_entry.cpp": "is where they are"},
         in_strings=True,
     ),

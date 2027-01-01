@@ -11,6 +11,8 @@
 #include "app/screen_host.h"
 #include "app/screen_service.h"
 #include "app/screen_settings.h"
+#include "config.h"
+#include "core/config_effects.h"
 #include "core/config_io.h"
 #include "core/config_store.h"
 #include "core/controller_db_service.h"
@@ -95,6 +97,7 @@ struct RuntimeHost::Impl {
     satellite::ControllerDbService controllerDb;
     satellite::gamestream::GameStreamSatelliteAdapter gamestream;
     PinRotation pins;
+    satellite::ConfigEffects effects;
     RouteServices routeServices;
     HttpServers servers;
 
@@ -124,6 +127,8 @@ struct RuntimeHost::Impl {
                               }),
           controllerDb(controllerDbAdapter, *cfg.log, configStore),
           gamestream(buildGameStreamOptions(), sessions, &screen, cfg.log),
+          effects({&setAutoStart, &satellite::crash::setEnabled},
+                  {satellite::startsAtLogin(false, autoStartOwner()), satellite::crash::active()}),
           routeServices{
               sessions,
               pins,
@@ -133,8 +138,8 @@ struct RuntimeHost::Impl {
               cfg.openScreenPermission,
               &gamestream,
               &serverCertSha256Hex,
-              satellite::crash::CrashControl{&satellite::crash::active,
-                                             &satellite::crash::setEnabled},
+              &satellite::crash::active,
+              &effects,
               &triggerSystemSleep,
           } {
         satellite::setSha256Provider(&satellite::net::sha256Chunks);
@@ -199,6 +204,7 @@ SessionService& RuntimeHost::sessions() noexcept { return impl_->sessions; }
 satellite::screen::ScreenService& RuntimeHost::screen() noexcept { return impl_->screen; }
 UpdateService& RuntimeHost::updates() noexcept { return impl_->updates; }
 HttpServers& RuntimeHost::httpServers() noexcept { return impl_->servers; }
+ConfigEffects& RuntimeHost::effects() noexcept { return impl_->effects; }
 
 void RuntimeHost::start() {
     if (impl_->started) return;

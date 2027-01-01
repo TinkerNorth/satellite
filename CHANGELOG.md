@@ -151,6 +151,11 @@ settled at protocol 1 to 5 are unchanged.
   and its pairing link and the entries of its jump list start it.
 - A server certificate that is damaged, or that has lost its key, is replaced at the next
   start. Before, no device could connect until somebody deleted the files.
+- **Start with Windows** and **Start at login** leave another Satellite's entry alone. The
+  first change of any setting made an entry point to the Satellite that was running, a
+  development build for example, and switching it off removed whichever there was. Now an
+  entry is written when you change that setting, or when this Satellite's own has to follow
+  a program that was moved.
 - Linux: Satellite starts at login from a folder with a quote, a backslash, a `%` or a `$`
   in its path, in a desktop's session and in Gaming Mode.
 

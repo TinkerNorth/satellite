@@ -272,7 +272,7 @@ fails for a suite that is not in it.
 | Updater | `update_service`, `github_release`, `semver`, `linux_upgrade_commands`, `package_format` |
 | Controller audio | `audio_resampler`, `audio_jitter`, `audio_mix_matrix`, `pcm_convert`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
 | Backends | `backend_registry`, `backend_probe_cache`, `vigem_adapter`, `hidmaestro_adapter`, `hidmaestro_helper_client`, `hidmaestro_report`, `hidmaestro_version`, `hidmaestro_wire`, `hidmaestro_audio_wire`, `hidmaestro_device_watch`, `driver_inf`, `driver_install`, `windows_devnode_probe`, `macos_ds4_report`, `mac_hid_lockfree`, `mac_hid_smoke`, `uinput_smoke` |
-| Platforms | `windows_platform`, `win_registry`, `run_entry`, `autostart_entry`, `linux_platform`, `macos_platform`, `tray_indicator`, `tray_status` |
+| Platforms | `windows_platform`, `win_registry`, `autostart_policy`, `run_entry`, `autostart_entry`, `linux_platform`, `macos_platform`, `tray_indicator`, `tray_status` |
 | Tools | `pause_detector` |
 | The tests themselves | `hermetic`, `hermetic_refusals`, `watch`, `stuck_on_purpose` |
 
@@ -1085,9 +1085,10 @@ POSTs racing each other could apply their snapshots in the wrong order and
 leave the registry saying what the older one chose. The applier takes
 `config.effects`, reads `current()` inside it and applies only the values that
 differ from what it applied last, so a settings POST ends with the effects of
-the latest snapshot and an update that changes nothing applies nothing.
-Nothing is assumed about the state the process started in, so the first apply
-applies both. `config.effects` serializes the side effects and nothing else:
+the latest snapshot and an update that changes nothing applies nothing. It
+begins with what is in effect as Satellite starts, so a change of another setting
+leaves the autostart entry to whoever wrote it. The trays use the same applier.
+`config.effects` serializes the side effects and nothing else:
 the receive thread never takes it, nothing else is held when it is taken, and
 it is held across the registry write and the crash toggle by design, because
 both can wait on the OS. A mutation that changes nothing, such as
@@ -1111,9 +1112,20 @@ Where the file lives: `%APPDATA%\satellite\config.json` on Windows,
 `$XDG_CONFIG_HOME/satellite/config.json` (else `~/.config/satellite/`) on
 Linux and `~/Library/Application Support/satellite/config.json` on macOS. It
 holds the pairing keys, so it is the owner's alone (mode `0600`) on Linux and
-macOS. "Start with login" is the HKCU Run key on Windows, an XDG autostart
-entry (`$XDG_CONFIG_HOME/autostart/satellite.desktop`) on Linux and a
-LaunchAgent (`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`) on macOS.
+macOS.
+
+### Starting at login
+
+An account has one entry that starts Satellite, and it belongs to the Satellite that
+it starts: `HKCU\...\Run` on Windows, `$XDG_CONFIG_HOME/autostart/satellite.desktop`
+and the user unit `satellite.service` on Linux, the system's login item or
+`~/Library/LaunchAgents/com.tinkernorth.satellite.plist` on macOS. So an installed
+Satellite and a development build can share an account. The entry is written or
+removed when the person turns the setting on or off, and a start writes only this
+Satellite's own anew: where its program has moved, or an older version wrote it in
+another way (`core/autostart_policy.h`). Whether the setting is on is what the entry
+says, for a person can change it without Satellite.
+
 ### Backend locking
 
 The service gives every adapter behind the port four guarantees, and the

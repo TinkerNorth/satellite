@@ -821,9 +821,7 @@ class ReceiveDriver {
 
 class SettingsProbe {
   public:
-    SettingsProbe()
-        : effects_(
-              satellite::ConfigEffectSinks{[this](bool) { check(); }, [this](bool) { check(); }}) {}
+    SettingsProbe() : effects_({[this](bool) { check(); }, [this](bool) { check(); }}, {}) {}
 
     void post() {
         g_configStore->update([](Config& cfg) {

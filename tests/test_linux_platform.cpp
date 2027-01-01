@@ -18,7 +18,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -277,123 +276,11 @@ static void testLoadConfigMissingFile() {
     EXPECT_EQ(c.discoveryBroadcastEnabled, true);
 }
 
-// What systemctl is to be told, a line each. Nothing on a PC that has none.
-static std::string toSystemctl(std::initializer_list<const char*> orders) {
-    const std::string program =
-        access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
-    std::string lines;
-    if (access(program.c_str(), X_OK) != 0) return lines;
-    for (const char* const order : orders) lines += program + " --user " + order + "\n";
-    return lines;
-}
-
-static std::string linesOf(const satellite::test::StartedPrograms& started) {
-    std::string lines;
-    for (const std::string& line : started.lines) lines += line + "\n";
-    return lines;
-}
-
-static void testAutoStartEnable() {
-    TempXdg tmp;
-    const satellite::test::StartedPrograms started;
-    std::string desktop = tmp.path + "/autostart/satellite.desktop";
-
-    TEST("getAutoStart: false on a clean profile");
-    EXPECT_EQ(getAutoStart(), false);
-
-    setAutoStart(true);
-
-    TEST("setAutoStart(true): creates the .desktop file");
-    EXPECT(fileExists(desktop));
-
-    TEST("getAutoStart: true after enable");
-    EXPECT_EQ(getAutoStart(), true);
-
-    std::string body = slurp(desktop);
-    TEST("setAutoStart(true): file is a Desktop Entry");
-    EXPECT(body.find("[Desktop Entry]") != std::string::npos);
-    EXPECT(body.find("Type=Application") != std::string::npos);
-
-    TEST("setAutoStart(true): Exec line points at the satellite binary");
-    EXPECT(body.find("Exec=") != std::string::npos);
-    EXPECT(body.find("/satellite") != std::string::npos);
-
-    TEST("setAutoStart(true): Name is APP_TITLE");
-    EXPECT(body.find(std::string("Name=") + APP_TITLE) != std::string::npos);
-
-    TEST("setAutoStart(true): opts into GNOME autostart");
-    EXPECT(body.find("X-GNOME-Autostart-enabled=true") != std::string::npos);
-
-    TEST("setAutoStart(true): a session without a desktop gets a unit, and systemd is told of it");
-    const std::string unit = slurp(tmp.path + "/systemd/user/satellite.service");
-    EXPECT(unit.find("\nExecStart=\"" + getExeDir() + "/satellite\"\n") != std::string::npos);
-    EXPECT(unit.find("\nWantedBy=default.target\n") != std::string::npos);
-    EXPECT_EQ(linesOf(started), toSystemctl({"daemon-reload", "enable satellite.service"}));
-}
-
-static void testAutoStartAppImage() {
-    TempXdg tmp;
-    const satellite::test::StartedPrograms started;
-    const std::string desktop = tmp.path + "/autostart/satellite.desktop";
-    const char* prior = getenv("APPIMAGE");
-    const std::optional<std::string> saved =
-        prior != nullptr ? std::optional<std::string>(prior) : std::nullopt;
-
-    setenv("APPIMAGE", "/home/user/My Apps/Satellite 2.5.0.AppImage", 1);
-    setAutoStart(true);
-    const std::string body = slurp(desktop);
-    setAutoStart(false);
-
-    if (saved.has_value()) {
-        setenv("APPIMAGE", saved->c_str(), 1);
-    } else {
-        unsetenv("APPIMAGE");
-    }
-
-    TEST("setAutoStart(true): prefers $APPIMAGE and quotes spaced paths");
-    EXPECT(body.find("Exec=\"/home/user/My Apps/Satellite 2.5.0.AppImage\"\n") !=
-           std::string::npos);
-}
-
-static void testAutoStartDisable() {
-    TempXdg tmp;
-    std::string desktop = tmp.path + "/autostart/satellite.desktop";
-    {
-        const satellite::test::StartedPrograms started;
-        setAutoStart(true);
-    }
-    EXPECT(fileExists(desktop));
-
-    const satellite::test::StartedPrograms started;
-    setAutoStart(false);
-
-    TEST("setAutoStart(false): removes the .desktop file and the unit, and systemd is told");
-    EXPECT(!fileExists(desktop));
-    EXPECT(!fileExists(tmp.path + "/systemd/user/satellite.service"));
-    EXPECT_EQ(linesOf(started), toSystemctl({"disable satellite.service", "daemon-reload"}));
-
-    TEST("getAutoStart: false after disable");
-    EXPECT_EQ(getAutoStart(), false);
-}
-
-static void testAutoStartIdempotent() {
-    TempXdg tmp;
-    const satellite::test::StartedPrograms started;
-    TEST("setAutoStart(false): no-op when not previously enabled");
-    setAutoStart(false);
-    EXPECT_EQ(getAutoStart(), false);
-
-    TEST("setAutoStart(true) twice: still enabled");
-    setAutoStart(true);
-    setAutoStart(true);
-    EXPECT_EQ(getAutoStart(), true);
-}
-
 static void testSleep() {
     satellite::test::StartedPrograms started;
     TEST("triggerSystemSleep: systemctl is told to suspend, and its answer is passed on");
     EXPECT(triggerSystemSleep());
-    EXPECT_EQ(linesOf(started), std::string("systemctl suspend\n"));
+    EXPECT(started.lines == std::vector<std::string>{"systemctl suspend"});
     started.instead = "false";
     EXPECT(!triggerSystemSleep());
 }
@@ -917,10 +804,6 @@ int main() {
         testConfigRoundTrip();
         testDiscoveryBroadcastConfig();
         testLoadConfigMissingFile();
-        testAutoStartEnable();
-        testAutoStartAppImage();
-        testAutoStartDisable();
-        testAutoStartIdempotent();
         testSleep();
         testGetExeDir();
         testGetCurrentDate();

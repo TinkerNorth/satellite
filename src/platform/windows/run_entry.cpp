@@ -9,47 +9,61 @@
 #include <filesystem>
 #include <system_error>
 
+using satellite::EntryOwner;
+using satellite::EntryStep;
+
 namespace {
 
 constexpr const wchar_t* RUN_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 // The literal Inno Setup writes ({#MyAppName}); keep its casing consistent across writes.
 constexpr const wchar_t* ENTRY = L"Satellite";
 
-std::wstring readEntry() {
-    return satellite::win::registryString(HKEY_CURRENT_USER, RUN_KEY, ENTRY);
-}
-
 // Always the quoted absolute path: an unquoted Run-key value into
 // "C:\Program Files\..." is a binary-planting vector.
-void writeEntry(const std::wstring& exe) {
-    const std::wstring quoted = L"\"" + exe + L"\"";
-    RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, ENTRY, REG_SZ, quoted.c_str(),
-                    static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
-}
+std::wstring quoted(const std::wstring& exe) { return L"\"" + exe + L"\""; }
 
 // Windows does not tell the cases of a letter in a path apart.
 bool isSamePath(const std::wstring& a, const std::wstring& b) {
     return _wcsicmp(a.c_str(), b.c_str()) == 0;
 }
 
-} // namespace
-
-void setAutoStart(bool enable) {
-    if (!enable) {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, ENTRY);
-        return;
-    }
-    const std::wstring exe = satellite::win::ownExePath();
-    if (!exe.empty()) writeEntry(exe);
+// A program and nothing after it, as every version of Satellite has written it.
+bool isProgramAlone(const std::wstring& target) {
+    constexpr size_t SUFFIX = 4;
+    return target.size() > SUFFIX && target.find(L'"') == std::wstring::npos &&
+           isSamePath(target.substr(target.size() - SUFFIX), L".exe");
 }
 
-bool getAutoStart() {
-    const std::wstring entry = readEntry();
+void take(EntryStep step) {
+    switch (step) {
+    case EntryStep::Leave:
+        return;
+    case EntryStep::Remove:
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, ENTRY);
+        return;
+    case EntryStep::Write:
+        break;
+    }
     const std::wstring exe = satellite::win::ownExePath();
-    if (exe.empty()) return !entry.empty();
-    // An entry pointing at a different exe (stale/side-loaded) reads as disabled
-    // so the UI doesn't lie.
-    return isSamePath(lifecycle::stripQuotes(entry), exe);
+    if (exe.empty()) return;
+    const std::wstring entry = quoted(exe);
+    RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, ENTRY, REG_SZ, entry.c_str(),
+                    static_cast<DWORD>((entry.size() + 1) * sizeof(wchar_t)));
+}
+
+} // namespace
+
+EntryOwner autoStartOwner() {
+    const std::wstring entry = satellite::win::registryString(HKEY_CURRENT_USER, RUN_KEY, ENTRY);
+    std::error_code error; // of a drive that is not to be had, for one: nobody knows then
+    const bool isGone = !std::filesystem::exists(lifecycle::stripQuotes(entry), error) && !error;
+    return lifecycle::ownerOfRunEntry(entry, satellite::win::ownExePath(), !isGone);
+}
+
+void setAutoStart(bool enable) { take(satellite::entryStepOnSwitch(enable, autoStartOwner())); }
+
+void repairAutoStart(bool isWanted) {
+    take(satellite::entryStepAtStart(isWanted, autoStartOwner()));
 }
 
 namespace lifecycle {
@@ -59,17 +73,11 @@ std::wstring stripQuotes(const std::wstring& entry) {
     return isQuoted ? entry.substr(1, entry.size() - 2) : entry;
 }
 
-bool runEntryNeedsWrite(const std::wstring& entry, const std::wstring& exe, bool targetExists) {
-    return entry.empty() || isSamePath(stripQuotes(entry), exe) || !targetExists;
-}
-
-void reconcileAutoStart(bool isWanted) {
-    const std::wstring exe = satellite::win::ownExePath();
-    if (!isWanted || exe.empty()) return;
-    const std::wstring entry = readEntry();
-    std::error_code ec;
-    const bool targetExists = std::filesystem::exists(stripQuotes(entry), ec);
-    if (runEntryNeedsWrite(entry, exe, targetExists)) writeEntry(exe);
+EntryOwner ownerOfRunEntry(const std::wstring& entry, const std::wstring& exe, bool isThere) {
+    if (entry.empty()) return EntryOwner::Nobody;
+    if (!exe.empty() && isSamePath(entry, quoted(exe))) return EntryOwner::Ours;
+    if (!exe.empty() && isSamePath(entry, exe)) return EntryOwner::OursOldForm;
+    return isThere || !isProgramAlone(stripQuotes(entry)) ? EntryOwner::Another : EntryOwner::Gone;
 }
 
 } // namespace lifecycle

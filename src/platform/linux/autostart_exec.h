@@ -68,4 +68,47 @@ inline std::string systemdExec(std::string_view program) {
     return out + '"';
 }
 
+// The last argument of `command`, without its quotes and the backslashes before its letters. Empty
+// where it has none, or something that is in no quotes comes after it.
+inline std::string lastQuoted(std::string_view command) {
+    std::string out;
+    bool isInside = false;
+    bool isAfterBackslash = false;
+    for (const char c : command) {
+        if (isAfterBackslash) {
+            out += c;
+            isAfterBackslash = false;
+        } else if (c == '"') {
+            isInside = !isInside;
+            if (isInside) out.clear();
+        } else if (!isInside) {
+            if (c != ' ') out.clear();
+        } else if (c == '\\') {
+            isAfterBackslash = true;
+        } else {
+            out += c;
+        }
+    }
+    return isInside ? std::string() : out;
+}
+
+inline std::string withOneOfTwo(std::string text, char c) {
+    for (size_t at = text.find(c); at != std::string::npos; at = text.find(c, at + 1)) {
+        if (at + 1 < text.size() && text[at + 1] == c) text.erase(at, 1);
+    }
+    return text;
+}
+
+// The program that `value` starts, as desktopExec or an earlier version has written it. Empty for a
+// command with something after the program.
+inline std::string programOfDesktopExec(std::string_view value) {
+    return withOneOfTwo(lastQuoted(withOneOfTwo(std::string(value), '\\')), '%');
+}
+
+// The same for systemdExec.
+inline std::string programOfSystemdExec(std::string_view value) {
+    const std::string program = withOneOfTwo(lastQuoted(value), '%');
+    return value.starts_with('"') ? program : withOneOfTwo(program, '$');
+}
+
 } // namespace satellite::linuxos

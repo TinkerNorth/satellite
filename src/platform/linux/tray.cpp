@@ -5,7 +5,9 @@
 
 #ifdef SATELLITE_HAS_TRAY
 
+#include "app/runtime_host.h"
 #include "app/tray_screen.h"
+#include "core/config_effects.h"
 #include "config.h"
 #include "core/checked_io.h"
 #include "core/session_service.h"
@@ -40,6 +42,7 @@
 struct TrayContext {
     UpdateService* updates = nullptr;
     SessionService* sessions = nullptr;
+    satellite::ConfigEffects* effects = nullptr;
     std::unique_ptr<satellite::tray::TrayScreen> screen;
 };
 
@@ -211,7 +214,7 @@ static void onToggleAutoStart(GtkCheckMenuItem* item, gpointer) {
         cfg.autoStart = enable;
         return true;
     });
-    setAutoStart(enable);
+    g_trayCtx.effects->apply(*g_configStore);
     logMsg(LogLevel::INFO, "tray", std::string("Start at login set to ") + (enable ? "on" : "off"));
 }
 
@@ -704,8 +707,7 @@ static GtkWidget* newHiddenItem(GtkMenuShell* shell) {
     return item;
 }
 
-bool addTrayIcon(UpdateService& updates, SessionService& sessions,
-                 satellite::screen::ScreenService& screen) {
+bool addTrayIcon(satellite::app::RuntimeHost& runtime) {
     if (getenv("DISPLAY") == nullptr && getenv("WAYLAND_DISPLAY") == nullptr) { return false; }
     int argc = 0;
     char** argv = nullptr;
@@ -714,8 +716,11 @@ bool addTrayIcon(UpdateService& updates, SessionService& sessions,
     notify_init(APP_TITLE);
 #endif
 
-    g_trayCtx = TrayContext{&updates, &sessions,
-                            std::make_unique<satellite::tray::TrayScreen>(screen, screenWords())};
+    UpdateService& updates = runtime.updates();
+    SessionService& sessions = runtime.sessions();
+    g_trayCtx = TrayContext{
+        &updates, &sessions, &runtime.effects(),
+        std::make_unique<satellite::tray::TrayScreen>(runtime.screen(), screenWords())};
 
     g_indicator = newStatusIndicator("satellite", "input-gaming");
     if (g_indicator == nullptr) {
@@ -859,9 +864,7 @@ void removeTrayIcon() {
 
 #else // SATELLITE_HAS_TRAY
 
-bool addTrayIcon(UpdateService&, SessionService&, satellite::screen::ScreenService&) {
-    return false;
-}
+bool addTrayIcon(satellite::app::RuntimeHost&) { return false; }
 void removeTrayIcon() {}
 void requestTrayRefresh() {}
 void notifyPairRequestLinux(const std::string&) {}

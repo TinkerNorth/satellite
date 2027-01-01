@@ -189,9 +189,11 @@ static void logPrivateFiles(const std::vector<PrivateFileReport>& reports) {
     }
 }
 
-static Config loadConfigSeedingAutostart() {
+// The settings, with what was chosen outside of them: whether Satellite starts at login, which the
+// entry for it says.
+static Config loadSettings() {
     Config cfg = loadConfig();
-    cfg.autoStart = getAutoStart();
+    cfg.autoStart = satellite::startsAtLogin(cfg.autoStart, autoStartOwner());
     return cfg;
 }
 
@@ -210,11 +212,10 @@ static std::string resolveWebDir() {
     return exeDir + "/web";
 }
 
-static bool runTrayLoop(UpdateService& updates, SessionService& sessions,
-                        satellite::screen::ScreenService& screen,
+static bool runTrayLoop(satellite::app::RuntimeHost& runtime,
                         satellite::screen::linuxos::LinuxScreenSign& screenSign) {
     static_cast<void>(screenSign);
-    if (!addTrayIcon(updates, sessions, screen)) return false;
+    if (!addTrayIcon(runtime)) return false;
 #ifdef SATELLITE_HAS_TRAY
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
         satellite::io::stderrWritten(std::fprintf(
@@ -247,8 +248,8 @@ int main() {
     if (!startNetwork() || !startCrypto()) return 1;
     LogAdapter logAdapter;
     const std::vector<PrivateFileReport> privateFiles = narrowPrivateFiles(configFolder().string());
-    g_configStore =
-        std::make_unique<ConfigStore>(loadConfigSeedingAutostart(), saveConfig, &logAdapter);
+    g_configStore = std::make_unique<ConfigStore>(loadSettings(), saveConfig, &logAdapter);
+    repairAutoStart(g_configStore->current()->autoStart);
 
     crash::init(g_configStore->current()->crashReporting, (configFolder() / "sentry").string());
     lifecycle::startFileLogger(lifecycle::logDir());
@@ -316,8 +317,7 @@ int main() {
     satellite::io::stderrWritten(std::fprintf(stderr, "%s running; web UI at http://localhost:%d\n",
                                               APP_TITLE, g_configStore->current()->webPort));
 
-    if (!runTrayLoop(runtime.updates(), runtime.sessions(), runtime.screen(), screenSign) ||
-        g_appRunning) {
+    if (!runTrayLoop(runtime, screenSign) || g_appRunning) {
         if (g_appRunning) runHeadlessLoop();
     }
 

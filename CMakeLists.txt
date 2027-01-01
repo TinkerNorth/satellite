@@ -532,6 +532,7 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/linux/main.cpp
     src/platform/linux/globals.cpp
     src/platform/linux/config.cpp
+    src/platform/linux/autostart_entry.cpp
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
     src/core/config_io.cpp
@@ -1793,6 +1794,7 @@ else()
     target_sources(test_linux_pixel_convert PRIVATE src/platform/linux/screen/linux_pixel_convert.cpp)
 endif()
 satellite_add_pure_test(test_atomic_file tests/test_atomic_file.cpp)
+satellite_add_pure_test(test_autostart_policy tests/test_autostart_policy.cpp)
 satellite_add_pure_test(test_proven_address tests/test_proven_address.cpp)
 satellite_add_pure_test(test_frame_pace tests/test_frame_pace.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp)
@@ -2488,6 +2490,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     else()
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
             src/platform/linux/config.cpp
+            src/platform/linux/autostart_entry.cpp
             src/platform/posix/config_posix.cpp
             src/platform/linux/globals.cpp
             src/platform/linux/gamepad_backend.cpp

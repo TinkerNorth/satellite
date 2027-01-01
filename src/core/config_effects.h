@@ -8,7 +8,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <utility>
 
 namespace satellite {
@@ -19,8 +18,8 @@ struct ConfigEffectSinks {
 };
 
 struct AppliedConfigEffects {
-    std::optional<bool> autoStart;
-    std::optional<bool> crashReporting;
+    bool autoStart = false;
+    bool crashReporting = false;
 };
 
 inline void applyConfigEffects(const Config& snapshot, AppliedConfigEffects& applied,
@@ -39,7 +38,8 @@ inline void applyConfigEffects(const Config& snapshot, AppliedConfigEffects& app
 
 class ConfigEffects {
   public:
-    explicit ConfigEffects(ConfigEffectSinks sinks) : sinks_(std::move(sinks)) {}
+    ConfigEffects(ConfigEffectSinks sinks, AppliedConfigEffects inEffect)
+        : sinks_(std::move(sinks)), applied_(inEffect) {}
 
     void apply(const ConfigStore& store) {
         std::lock_guard<TrackedMutex> lk(mtx_);

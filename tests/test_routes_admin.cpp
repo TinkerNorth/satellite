@@ -12,6 +12,7 @@
 // Hermeticity: HOME and XDG_CONFIG_HOME point into a per-run tmpdir (config
 // writes + autostart artifacts live there); g_webDir points at a tmp web root.
 #include "../src/adapters/controller_db_adapter.h"
+#include "../src/core/config_effects.h"
 #include "../src/core/controller_db_service.h"
 #include "../src/core/gamestream_hook.h"
 #include "../src/core/json.h"
@@ -214,8 +215,7 @@ int main() {
         }
 
         TempHome home;
-        // The first change of any setting switches autostart as well (core/config_effects.h), which
-        // would tell the PC's systemd or launchd.
+        // Switching autostart would tell the PC's systemd or launchd.
         const satellite::test::StartedPrograms started;
         g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
         g_appRunning = true;
@@ -237,8 +237,10 @@ int main() {
         // No updater, no controller database and no client API: the routes
         // that need one say so, and the blocks below wire their own.
         PinRotation pins;
+        satellite::ConfigEffects effects({&setAutoStart, [](bool) {}}, {});
         satellite::test::LoopbackServer bare;
-        registerAdminRoutes(bare.server, RouteServices{svc, pins}, nullptr);
+        registerAdminRoutes(bare.server,
+                            RouteServices{.svc = svc, .pins = pins, .effects = &effects}, nullptr);
         if (!bare.start()) {
             std::cerr << "failed to bind loopback port\n";
             return 1;
@@ -760,10 +762,10 @@ int main() {
             TEST("POST /api/config: autoStart round-trips through the platform hook");
             auto on = cli.Post("/api/config", R"({"autoStart":true})", "application/json");
             EXPECT(on && on->status == 200);
-            EXPECT_EQ(getAutoStart(), true);
+            EXPECT(autoStartOwner() == satellite::EntryOwner::Ours);
             auto off = cli.Post("/api/config", R"({"autoStart":false})", "application/json");
             EXPECT(off && off->status == 200);
-            EXPECT_EQ(getAutoStart(), false);
+            EXPECT(autoStartOwner() == satellite::EntryOwner::Nobody);
         }
         {
             TEST("POST /api/network/allow-public: honest ok:false on POSIX (no-op)");

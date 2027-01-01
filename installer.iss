@@ -187,12 +187,10 @@ SetupLogging=yes
 
 ; PrivilegesRequired=admin combined with the HKCU autostart entry would
 ; normally trigger a "you're writing to HKCU as an elevated user"
-; warning. We suppress it because:
-;   (a) we ALSO self-heal at app launch via lifecycle::reconcileAutoStart,
-;       which runs asInvoker and so always lands in the right hive; and
-;   (b) the common case (user elevates themselves via UAC consent) puts
-;       HKCU in the right place anyway. The OTS-elevation edge case is
-;       covered by (a).
+; warning. We suppress it because the common case (user elevates themselves
+; via UAC consent) puts HKCU in the right place. Where somebody else's account
+; elevates, the entry is theirs, and the switch in Satellite, which runs
+; asInvoker, makes this user's own.
 UsedUserAreasWarning=no
 
 ; Code signing (Authenticode). Activated only when iscc is invoked with
