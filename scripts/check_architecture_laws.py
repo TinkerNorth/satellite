@@ -396,6 +396,11 @@ ONE_HOME = (
         {"src/net/own_exe_path.h": "is where it is"},
     ),
     OneHome(
+        re.compile(r"\bSHGet(?:Special)?Folder(?:Path|Location)\w*"),
+        "SHGetKnownFolderPath names a folder of the person's, and a test answers it with one of its own",
+        {},
+    ),
+    OneHome(
         re.compile(r"CurrentVersion\\\\Run\b"),
         "autoStartOwner, setAutoStart and repairAutoStart have the entry that starts Satellite",
         {"src/platform/windows/run_entry.cpp": "is where they are"},

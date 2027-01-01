@@ -410,12 +410,15 @@ bool WindowsUpdaterAdapter::downloadArtifact(
     const UpdateInfo& info, const std::function<void(uint64_t, uint64_t)>& onProgress,
     const std::atomic<bool>* cancel, std::string& outLocalPath, std::string& outError) {
     // Stage under %LOCALAPPDATA% so a Program Files install downloads without elevation.
-    wchar_t localAppData[MAX_PATH] = {};
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
+    PWSTR localAppData = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) ||
+        localAppData == nullptr) {
+        CoTaskMemFree(localAppData);
         outError = "Cannot resolve %LOCALAPPDATA%";
         return false;
     }
-    std::wstring stagingDir = std::wstring(localAppData) + L"\\satellite\\updates";
+    const std::wstring stagingDir = std::wstring(localAppData) + L"\\satellite\\updates";
+    CoTaskMemFree(localAppData);
     SHCreateDirectoryExW(nullptr, stagingDir.c_str(), nullptr);
     std::wstring dst = stagingDir + L"\\" + toWide(info.assetName);
 
