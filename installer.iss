@@ -262,8 +262,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: 
 
 [Registry]
 ; Autostart entry. Quoted path mitigates the classic C:\Program.exe
-; planting attack. Value name "Satellite" matches the constant in
-; src/platform/windows/config.cpp::kRunValueName: if you change one,
+; planting attack. Value name "Satellite" matches ENTRY in
+; src/platform/windows/run_entry.cpp: if you change one,
 ; change the other (and add a migration). uninsdeletevalue cleans it
 ; up on uninstall; the app's setAutoStart(false) cleans it up on
 ; user opt-out.

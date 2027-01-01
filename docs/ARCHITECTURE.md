@@ -1490,8 +1490,8 @@ quiet, so the adapter gives that pad up and the maintenance tick unplugs it
 through the helper. The pointer's moves end at a stand-in for `SendInput`,
 `WasapiSoundPort` captures from stand-in sound devices, whose virtual speakers
 it makes the default meanwhile, and the display hub from a stand-in screen,
-whose pictures are scaled and encoded for real (`tests/hermetic.h`,
-`tests/fake_sound_devices.h`, `tests/fake_win_capture.h`). The config lives in a
+whose pictures are scaled for real and go to a stand-in for the encoder
+(`tests/hermetic.h`, `tests/fake_sound_devices.h`, `tests/fake_win_capture.h`). The config lives in a
 profile of the test's own.
 On Windows a last run puts the real tray unit
 on a thread with the Gui role, over a stand-in for the shell call that counts
