@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 namespace satellite::cast {
@@ -92,18 +93,21 @@ std::optional<CastMessage> decodeCastMessage(ByteView body) {
 Bytes encodeFrame(const CastMessage& message) {
     const Bytes body = encodeCastMessage(message);
     if (body.size() > MAX_MESSAGE_SIZE) return {};
-    Bytes frame(FRAME_HEADER_SIZE);
+    Bytes frame(FRAME_HEADER_SIZE + body.size());
     bits::storeBe32(frame.data(), static_cast<uint32_t>(body.size()));
-    frame.insert(frame.end(), body.begin(), body.end());
+    if (!body.empty()) std::memcpy(frame.data() + FRAME_HEADER_SIZE, body.data(), body.size());
     return frame;
 }
 
 // Whether `held_` has the `size` bytes it is to have.
 bool FrameReader::fill(size_t size, ByteView& received) {
     const size_t taken = std::min(size - held_.size(), received.size());
-    const ByteView part = received.first(taken);
-    held_.insert(held_.end(), part.begin(), part.end());
-    received = received.subspan(taken);
+    if (taken > 0U) {
+        const size_t oldSize = held_.size();
+        held_.resize(oldSize + taken);
+        std::memcpy(held_.data() + oldSize, received.data(), taken);
+        received = received.subspan(taken);
+    }
     return held_.size() == size;
 }
 
