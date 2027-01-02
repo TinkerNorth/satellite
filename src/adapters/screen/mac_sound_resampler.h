@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -83,9 +84,8 @@ class MacSoundResampler {
   private:
     Clock::duration durationOfInputFrames(size_t frames) const noexcept;
     static float clampUnit(float value) noexcept {
-        if (value > 1.0F) return 1.0F;
-        if (value < -1.0F) return -1.0F;
-        return value;
+        if (!std::isfinite(value)) return 0.0F;
+        return std::clamp(value, -1.0F, 1.0F);
     }
 
     template <typename EmitFn>

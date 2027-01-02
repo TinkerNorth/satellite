@@ -272,8 +272,12 @@ class FixedBitWriter {
 
     void writeFlag(bool value) noexcept { writeBit(value); }
 
-    void writeUe(uint32_t value) noexcept {
-        const uint64_t codeNum = bits::u64(value) + 1ULL;
+    void writeUe(uint64_t value) noexcept {
+        if (value == UINT64_MAX) {
+            overflow_ = true;
+            return;
+        }
+        const uint64_t codeNum = value + 1ULL;
         const auto bitLen = static_cast<uint32_t>(std::bit_width(codeNum));
         const uint32_t leadingZeros = bitLen - 1U;
         for (uint32_t i = 0U; i < leadingZeros; ++i) writeBit(false);
@@ -281,9 +285,9 @@ class FixedBitWriter {
     }
 
     void writeSe(int32_t value) noexcept {
-        const uint32_t mapped = (value > 0)
-                                    ? (static_cast<uint32_t>(value) * 2U - 1U)
-                                    : (static_cast<uint32_t>(-static_cast<int64_t>(value)) * 2U);
+        const uint64_t mapped = (value > 0)
+                                    ? (static_cast<uint64_t>(value) * 2ULL - 1ULL)
+                                    : (static_cast<uint64_t>(-static_cast<int64_t>(value)) * 2ULL);
         writeUe(mapped);
     }
 

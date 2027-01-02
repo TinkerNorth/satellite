@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <numbers>
 #include <utility>
@@ -123,16 +124,19 @@ void testRatesAndMultichannelSeparation() {
         size_t channels;
         bool expectInterp;
     };
-    constexpr std::array<RateCase, 9> CASES{{
+    constexpr std::array<RateCase, 12> CASES{{
         {48'000U, 48'000U, 2U, false},
         {44'100U, 48'000U, 2U, false},
         {88'200U, 48'000U, 2U, false},
+        {48'000U, 44'100U, 4U, false}, // exercises dynamic channel path (StaticCh == 0)
         {96'000U, 48'000U, 6U, false},
         {192'000U, 48'000U, 8U, false},
         {44'101U, 48'000U, 2U, true},
         {32'000U, 48'000U, 2U, false},
         {48'000U, 16'000U, 1U, false},
         {16'000U, 48'000U, 1U, false},
+        {8'000U, 384'000U, 1U, false}, // extreme upsample ratio (48x)
+        {384'000U, 8'000U, 1U, false}, // extreme decimation ratio (48x)
     }};
 
     constexpr float AMP = 0.7F;
@@ -386,6 +390,61 @@ void testChunkingSilenceFastPathAndZeroAllocs() {
     EXPECT_EQ(bad.process(in.data(), 100U, out.data(), 100U), size_t{0});
 }
 
+void testUndersizedOutCapAndNonFiniteClamp() {
+    TEST("undersized outCapFrames clamps cursor floors safely across exact, interpolated, and "
+         "silence fast-path modes");
+    for (const uint32_t rate : {44'100U, 44'101U}) {
+        // 1. Undersized capacity on non-silent single-slice and multi-slice calls, then normal call
+        PolyphaseResampler rs;
+        EXPECT(rs.configure(rate, 48'000U, 2U, 960U));
+        std::vector<float> sig(size_t{2000} * 2U, 0.25F);
+        std::vector<float> smallOut(size_t{10} * 2U, -9.0F);
+        EXPECT_EQ(rs.process(sig.data(), 960U, smallOut.data(), 10U, false, true), size_t{10});
+        for (const float s : smallOut) EXPECT(std::isfinite(s) && s >= -1.0F && s <= 1.0F);
+
+        std::vector<float> midOut(size_t{1500} * 2U, -9.0F);
+        const size_t midN = rs.process(sig.data(), 2000U, midOut.data(), 1500U, false, true);
+        EXPECT_EQ(midN, size_t{1500});
+        for (const float s : midOut) EXPECT(std::isfinite(s) && s >= -1.0F && s <= 1.0F);
+
+        const size_t fullCap = rs.maxOutputFrames(960U);
+        std::vector<float> fullOut(fullCap * 2U, -9.0F);
+        const size_t fullN = rs.process(sig.data(), 960U, fullOut.data(), fullCap, false, true);
+        EXPECT(fullN > 900U && fullN <= fullCap);
+        for (size_t i = 0U; i < fullN * 2U; ++i) {
+            EXPECT(std::isfinite(fullOut[i]) && fullOut[i] >= -1.0F && fullOut[i] <= 1.0F);
+        }
+
+        // 2. Undersized capacity on silence fast-path, followed by non-silent normal call
+        PolyphaseResampler silentRs;
+        EXPECT(silentRs.configure(rate, 48'000U, 2U, 960U));
+        std::fill(smallOut.begin(), smallOut.end(), 1.0F);
+        EXPECT_EQ(silentRs.process(nullptr, 960U, smallOut.data(), 10U, true, true), size_t{10});
+        for (const float s : smallOut) EXPECT_EQ(s, 0.0F);
+        EXPECT(silentRs.historyAllZero());
+
+        const size_t afterN =
+            silentRs.process(sig.data(), 960U, fullOut.data(), fullCap, false, true);
+        EXPECT(afterN > 900U && afterN <= fullCap);
+        for (size_t i = 0U; i < afterN * 2U; ++i) {
+            EXPECT(std::isfinite(fullOut[i]) && fullOut[i] >= -1.0F && fullOut[i] <= 1.0F);
+        }
+    }
+
+    TEST("clampUnitOutput sanitizes NaN and Inf to 0.0F");
+    PolyphaseResampler id;
+    EXPECT(id.configure(48'000U, 48'000U, 2U, 64U));
+    const std::array<float, 4> badIn{std::numeric_limits<float>::quiet_NaN(),
+                                     std::numeric_limits<float>::infinity(),
+                                     -std::numeric_limits<float>::infinity(), 1.5F};
+    std::array<float, 4> clamped{};
+    EXPECT_EQ(id.process(badIn.data(), 2U, clamped.data(), 2U, false, true), size_t{2});
+    EXPECT_EQ(clamped[0], 0.0F);
+    EXPECT_EQ(clamped[1], 0.0F);
+    EXPECT_EQ(clamped[2], 0.0F);
+    EXPECT_EQ(clamped[3], 1.0F);
+}
+
 } // namespace
 
 int main() {
@@ -394,5 +453,6 @@ int main() {
         testBlackmanHarrisStopbandRejection();
         testDcImpulseAndGroupDelay();
         testChunkingSilenceFastPathAndZeroAllocs();
+        testUndersizedOutCapAndNonFiniteClamp();
     });
 }

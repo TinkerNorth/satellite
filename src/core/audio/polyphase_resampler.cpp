@@ -19,9 +19,8 @@ constexpr size_t INTERP_PHASES = 256U;
 constexpr double CUTOFF_FRACTION = 0.90;
 
 float clampUnit(float v) noexcept {
-    if (v > 1.0F) return 1.0F;
-    if (v < -1.0F) return -1.0F;
-    return v;
+    if (!std::isfinite(v)) return 0.0F;
+    return std::clamp(v, -1.0F, 1.0F);
 }
 
 bool spanAllZero(const float* samples, size_t count) noexcept {
@@ -290,13 +289,15 @@ size_t PolyphaseResampler::processSlice(const float* inPcm, size_t sliceFrames, 
                     std::min(static_cast<size_t>((limit - 1 - exactPos_) / m + 1), outCapFrames);
                 exactPos_ += static_cast<int64_t>(produced) * m;
             }
-            exactPos_ -= static_cast<int64_t>(sliceFrames) * l;
+            exactPos_ = std::max(exactPos_ - static_cast<int64_t>(sliceFrames) * l,
+                                 static_cast<int64_t>(histFrames) * l);
         } else {
             while (static_cast<int64_t>(fracPos_) < avail && produced < outCapFrames) {
                 ++produced;
                 fracPos_ += fracStep_;
             }
-            fracPos_ -= static_cast<double>(sliceFrames);
+            fracPos_ = std::max(fracPos_ - static_cast<double>(sliceFrames),
+                                static_cast<double>(histFrames));
         }
         std::fill_n(outPcm, produced * channels_, 0.0F);
         return produced;
@@ -322,14 +323,16 @@ size_t PolyphaseResampler::processSlice(const float* inPcm, size_t sliceFrames, 
                                                         channels_, l, m, limit, exactPos_, outPcm,
                                                         outCapFrames, clampUnitOutput);
         });
-        exactPos_ -= static_cast<int64_t>(sliceFrames) * l;
+        exactPos_ = std::max(exactPos_ - static_cast<int64_t>(sliceFrames) * l,
+                             static_cast<int64_t>(histFrames) * l);
     } else {
         produced = dispatchChannels(channels_, [&](auto chTag) noexcept {
             return runInterpLoop<decltype(chTag)::value>(
                 work_.data(), taps_.data(), tapsPerPhase_, tablePhases_, channels_, avail,
                 fracStep_, fracPos_, outPcm, outCapFrames, clampUnitOutput);
         });
-        fracPos_ -= static_cast<double>(sliceFrames);
+        fracPos_ =
+            std::max(fracPos_ - static_cast<double>(sliceFrames), static_cast<double>(histFrames));
     }
 
     if (histFrames > 0U) {
@@ -341,21 +344,6 @@ size_t PolyphaseResampler::processSlice(const float* inPcm, size_t sliceFrames, 
         historyAllZero_ = true;
     }
     return produced;
-}
-
-template <typename Fn> size_t dispatchChannels(size_t ch, Fn&& fn) noexcept {
-    switch (ch) {
-    case 1U:
-        return fn(std::integral_constant<size_t, 1U>{});
-    case 2U:
-        return fn(std::integral_constant<size_t, 2U>{});
-    case 6U:
-        return fn(std::integral_constant<size_t, 6U>{});
-    case 8U:
-        return fn(std::integral_constant<size_t, 8U>{});
-    default:
-        return fn(std::integral_constant<size_t, 0U>{});
-    }
 }
 
 } // namespace satellite::audio

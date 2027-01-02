@@ -47,10 +47,13 @@ class PolyphaseResampler {
     size_t maxOutputFrames(size_t inFrames) const noexcept;
 
     // Resamples `inFrames` interleaved frames from `inPcm` into `outPcm`
-    // (capacity `outCapFrames * channels()`). When `inputAllZero` is true,
+    // (capacity `outCapFrames * channels()`). Callers should supply
+    // `outCapFrames >= maxOutputFrames(inFrames)` to avoid dropping truncated
+    // slice tails; smaller capacities remain memory-safe and clamp internal
+    // phase cursors to valid history floors. When `inputAllZero` is true,
     // `inPcm` may be nullptr and exact-zero history skips FIR convolution.
-    // When `clampUnitOutput` is true, output samples are clamped to [-1, 1].
-    // Returns the number of output frames written. Never allocates.
+    // When `clampUnitOutput` is true, non-finite outputs become 0 and values
+    // are clamped to [-1, 1]. Returns output frames written. Never allocates.
     size_t process(const float* inPcm, size_t inFrames, float* outPcm, size_t outCapFrames,
                    bool inputAllZero = false, bool clampUnitOutput = false) noexcept;
 
