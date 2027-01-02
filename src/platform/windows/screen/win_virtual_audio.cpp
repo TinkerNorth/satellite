@@ -535,7 +535,12 @@ bool WinVirtualAudioManager::activateVirtualSink(IMMDeviceEnumerator* enumerator
     }
 
     const ScopedAudioJournalLock lock;
-    const AudioStateJournal existing = journalFile_.read().journal.value_or(AudioStateJournal{});
+    const auto found = journalFile_.read();
+    if (!found.isRead) {
+        errorDetail = "The journal of the sound cannot be read";
+        return false;
+    }
+    const AudioStateJournal existing = found.journal.value_or(AudioStateJournal{});
     const auto selfPid = static_cast<uint64_t>(GetCurrentProcessId());
     if (existing.active && existing.ownerPid != 0ULL && existing.ownerPid != selfPid &&
         isPidAlive(existing.ownerPid)) {

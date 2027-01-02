@@ -43,12 +43,18 @@ bool makeOwnerDirs(const std::string& dir) {
 
 static constexpr const char* PRIVATE_FILES[] = {
     "config.json",
+    "config.json.bak",
     "config.json.tmp",
     "server-key.pem",
+    "server-key.pem.bak",
     "gamestream/gamestream-server-key.pem",
+    "gamestream/gamestream-server-key.pem.bak",
     "gamestream/gamestream_paired.json",
+    "gamestream/gamestream_paired.json.bak",
     "gamestream-server-key.pem",
+    "gamestream-server-key.pem.bak",
     "gamestream_paired.json",
+    "gamestream_paired.json.bak",
 };
 static constexpr mode_t OTHERS_BITS = S_IRWXG | S_IRWXO;
 

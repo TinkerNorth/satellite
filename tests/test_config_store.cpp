@@ -777,6 +777,20 @@ void test_aFileThatTurnsOutDamaged() {
     EXPECT(comesTrue([&] { return heard.changes > 0; }));
     EXPECT(tells(store, {FileTrouble::SettingsFromCopy}));
     EXPECT_EQ(heard.takeOvers.load(), 0);
+    TEST("where the file becomes damaged after a clean start, whoever listens still hears of it");
+    StandInFile clean(readFile(counterConfig(FIRST_VALUE)));
+    ConfigStore running(clean.load(), clean.save());
+    CallbackLog heardLater;
+    heardLater.listenTo(running);
+    EXPECT(running.notices().empty());
+    LoadedConfig midRunDamage = readFile(counterConfig(FIRST_VALUE));
+    midRunDamage.from = StartFrom::Copy;
+    midRunDamage.file = FileState::Damaged;
+    clean.finds(midRunDamage);
+    running.update(SetCounter{FIRST_VALUE + 1});
+    EXPECT(running.flush(SETTLE_LIMIT));
+    EXPECT(tells(running, {FileTrouble::SettingsFromCopy}));
+    EXPECT(heardLater.changes > 0);
 }
 
 void test_aFileThatSomebodyElseWrites() {

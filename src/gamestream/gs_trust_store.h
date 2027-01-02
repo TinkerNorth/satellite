@@ -94,6 +94,7 @@ class GameStreamTrustStore {
     net::CertificateWithKey serverIdentity_;
     std::vector<PairedClient> clients_;
     bool isLoaded_ = false;
+    std::optional<FileNotice> lostNotice_;
     std::optional<FileNotice> notice_;
 };
 

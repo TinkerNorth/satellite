@@ -41,17 +41,23 @@ inline void run(const std::string& base) {
     const std::string dir = base + "/private";
     EXPECT(mkdir(dir.c_str(), 0700) == 0);
     const std::string config = dir + "/config.json";
+    const std::string configBak = dir + "/config.json.bak";
     const std::string key = dir + "/server-key.pem";
+    const std::string keyBak = dir + "/server-key.pem.bak";
     const std::string paired = dir + "/gamestream_paired.json";
     EXPECT(writeWithMode(config, 0644));
+    EXPECT(writeWithMode(configBak, 0644));
     EXPECT(writeWithMode(key, 0644));
+    EXPECT(writeWithMode(keyBak, 0640));
     EXPECT(writeWithMode(paired, 0640));
 
     TEST("narrowPrivateFiles: config.json, the TLS key and GameStream's pairings left wider become "
          "0600");
     const std::vector<PrivateFileReport> first = narrowPrivateFiles(dir);
     EXPECT_EQ(modeAt(config), 0600U);
+    EXPECT_EQ(modeAt(configBak), 0600U);
     EXPECT_EQ(modeAt(key), 0600U);
+    EXPECT_EQ(modeAt(keyBak), 0600U);
     EXPECT_EQ(modeAt(paired), 0600U);
 
     TEST("narrowPrivateFiles: each narrowed file is reported with the mode it had");

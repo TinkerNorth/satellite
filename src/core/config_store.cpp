@@ -356,7 +356,8 @@ bool ConfigStore::takeOver(Writer& writer) {
         ++generation_;
     }
     const std::optional<FileNotice> notice = found.notice();
-    const bool isNews = notice && !wasReadBefore && tell(notice);
+    const bool isNews =
+        notice && (!wasReadBefore || !satellite::rowOf(notice->trouble).lasts) && tell(notice);
     const bool isTakenOver = !isInUse || !wasKnown;
     if (isTakenOver || isNews) callBack(writer, isTakenOver ? before : nullptr);
     return isSettled_;

@@ -236,9 +236,10 @@ GameStreamTrustStore::GameStreamTrustStore(std::filesystem::path storageDir)
 bool GameStreamTrustStore::initialize() {
     std::lock_guard<TrackedMutex> lock(mutex_);
     if (isLoaded_) { return true; }
-    notice_.reset();
     isLoaded_ = loadClientsLocked() && loadIdentityLocked();
-    if (!isLoaded_) {
+    if (isLoaded_) {
+        notice_ = lostNotice_;
+    } else {
         notice_ = FileNotice{FileTrouble::GameStreamUnread, utf8FromPath(storageDir_)};
     }
     return isLoaded_;
@@ -266,8 +267,8 @@ bool GameStreamTrustStore::loadIdentityLocked() {
     serverIdentity_ = std::move(*own.pair);
     // On a first start there is nobody yet who has to pair again.
     if (own.isNew && !clients_.empty()) {
-        notice_ = FileNotice{FileTrouble::GameStreamLost,
-                             utf8FromPath(own.keptAs.empty() ? storageDir_ : own.keptAs)};
+        lostNotice_ = FileNotice{FileTrouble::GameStreamLost,
+                                 utf8FromPath(own.keptAs.empty() ? storageDir_ : own.keptAs)};
     }
     return true;
 }
@@ -283,7 +284,7 @@ bool GameStreamTrustStore::loadClientsLocked() {
     const std::vector<PairedClient> nobody;
     clients_ = isLost ? nobody : clientsIn(found.contents.front()).value_or(nobody);
     if (isLost && found.file == FileState::Damaged) {
-        notice_ = FileNotice{FileTrouble::GameStreamLost, utf8FromPath(found.keptAs)};
+        lostNotice_ = FileNotice{FileTrouble::GameStreamLost, utf8FromPath(found.keptAs)};
     }
     return true;
 }

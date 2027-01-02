@@ -266,6 +266,22 @@ void testDamage() {
     EXPECT(without.initialize());
     EXPECT(without.notice() == (satellite::FileNotice{FileTrouble::GameStreamLost,
                                                       satellite::utf8FromPath(gone.folder)}));
+
+    TEST("pairings damaged while the key cannot be read: the loss is still told once the key can");
+    const Left both(/*withCopies=*/false);
+    put(both.folder / PAIRINGS, "broken");
+    GameStreamTrustStore retrying(both.folder);
+    {
+        const Unreadable held(both.folder / KEY);
+        EXPECT(!retrying.initialize());
+        EXPECT(troubleOf(retrying) == FileTrouble::GameStreamUnread);
+    }
+    EXPECT(retrying.initialize());
+    EXPECT_EQ(retrying.clientCount(), size_t{0});
+    EXPECT(retrying.notice() ==
+           (satellite::FileNotice{
+               FileTrouble::GameStreamLost,
+               satellite::utf8FromPath(both.folder / (std::string(PAIRINGS) + ".damaged-1"))}));
 }
 
 void testInMemory() {

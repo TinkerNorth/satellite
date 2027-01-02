@@ -267,23 +267,28 @@ bool WindowsDisplayTopologyPort::recoverLocked(std::string& errorDetail) {
         errorDetail = "The journal of the displays cannot be read";
         return false;
     }
-    isRecovered_ = true;
     if (!found.keptAs.empty()) {
+        isRecovered_ = true;
         errorDetail =
             "The journal of the displays was damaged; it is kept: " + utf8FromPath(found.keptAs);
         return false;
     }
-    if (!found.journal) return true;
+    if (!found.journal) {
+        isRecovered_ = true;
+        return true;
+    }
 
     const bool alive = isPidAlive(found.journal->ownerPid);
     if (!shouldReplayDisplayJournal(*found.journal, GetCurrentProcessId(), alive,
                                     currentBootId())) {
+        isRecovered_ = true;
         return true;
     }
 
     const bool ok =
         replayDisplayConfig(*found.journal, /*keepActiveVirtualDisplays=*/false, errorDetail);
     if (ok) {
+        isRecovered_ = true;
         markCleanLocked();
         physicalBlanked_.store(false, std::memory_order_release);
     }
