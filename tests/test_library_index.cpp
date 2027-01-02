@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "core/byte_order.h"
+#include "core/file_util.h"
 #include "core/screen/library_index.h"
 #include "core/sha256_provider.h"
 #include "net/sha256_util.h"
@@ -469,6 +470,153 @@ void testDebouncedBackgroundAndConcurrentReads(const std::filesystem::path& tmpR
     EXPECT(!failed.load(std::memory_order_acquire));
 }
 
+void testNonAsciiUtf8Paths(const std::filesystem::path& tmpRoot) {
+    TEST("SAT-13: offline scanners and art loader handle non-ASCII UTF-8 paths (Latin, CJK, "
+         "Cyrillic) without relying on a Windows UTF-8 process code page");
+    // UTF-8: "José-日本-Игры" — no single Windows ANSI code page can encode all three scripts.
+    const std::string utf8Tag = "Jos\xC3\xA9-\xE6\x97\xA5\xE6\x9C\xAC-\xD0\x98\xD0\xB3\xD1\x80\xD1\x8B";
+    const std::filesystem::path base = tmpRoot / pathFromUtf8(utf8Tag);
+
+    // 1. Steam root + secondary UTF-8 library via libraryfolders.vdf + UTF-8 shortcut exe/icon.
+    const std::filesystem::path steamRoot = base / pathFromUtf8("Steam-\xD0\x9F\xD0\xB0\xD0\xBF\xD0\xBA\xD0\xB0");
+    const std::filesystem::path extraLib = base / pathFromUtf8("\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0Lib");
+    const std::string extraLibUtf8 = utf8FromPath(extraLib);
+    auto escapeForVdf = [](std::string_view s) {
+        std::string out;
+        for (char c : s) {
+            if (c == '\\' || c == '"') out.push_back('\\');
+            out.push_back(c);
+        }
+        return out;
+    };
+    writeFile(steamRoot / "steamapps" / "libraryfolders.vdf",
+              "\"libraryfolders\"\n{\n  \"0\" { \"path\" \"" + escapeForVdf(extraLibUtf8) +
+                  "\" }\n}\n");
+    const std::string steamGameDirName = "\xE9\xAD\x94\xE6\xB3\x95-\xD0\x98\xD0\xB3\xD1\x80\xD0\xB0";
+    writeFile(extraLib / "steamapps" / "appmanifest_4242.acf",
+              "\"AppState\"\n{\n  \"appid\" \"4242\"\n  \"name\" \"UTF8 Quest\"\n"
+              "  \"StateFlags\" \"4\"\n  \"installdir\" \"" +
+                  steamGameDirName + "\"\n}\n");
+    std::filesystem::create_directories(extraLib / "steamapps" / "common" /
+                                        pathFromUtf8(steamGameDirName));
+    writeFile(steamRoot / "userdata" / "77" / "config" / "grid" / "4242p.png", makeFakePng(64));
+
+    const std::filesystem::path scDir = base / pathFromUtf8("Shortcut-\xE6\x97\xA5\xE6\x9C\xAC");
+    const std::filesystem::path scExe = scDir / pathFromUtf8("launch-\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82.exe");
+    const std::filesystem::path scIcon = scDir / pathFromUtf8("icon-\xC3\xA9.png");
+    writeFile(scExe, "MZ");
+    writeFile(scIcon, makeFakePng(64));
+    // Build minimal binary shortcuts.vdf with 1 entry referencing scExe, scDir, and scIcon.
+    std::string scVdf;
+    auto pushStr = [&](std::string_view key, std::string_view val) {
+        scVdf.push_back('\x01');
+        scVdf.append(key);
+        scVdf.push_back('\0');
+        scVdf.append(val);
+        scVdf.push_back('\0');
+    };
+    scVdf.push_back('\x00');
+    scVdf.append("shortcuts");
+    scVdf.push_back('\0');
+    scVdf.push_back('\x00');
+    scVdf.append("0");
+    scVdf.push_back('\0');
+    scVdf.push_back('\x02');
+    scVdf.append("appid");
+    scVdf.push_back('\0');
+    const uint32_t scAppId = 0x80001234U;
+    scVdf.append(reinterpret_cast<const char*>(&scAppId), sizeof(scAppId));
+    pushStr("AppName", "Shortcut UTF8");
+    pushStr("Exe", "\"" + utf8FromPath(scExe) + "\"");
+    pushStr("StartDir", "\"" + utf8FromPath(scDir) + "\"");
+    pushStr("icon", utf8FromPath(scIcon));
+    scVdf.push_back('\x08');
+    scVdf.push_back('\x08');
+    scVdf.push_back('\x08');
+    writeFile(steamRoot / "userdata" / "77" / "config" / "shortcuts.vdf", scVdf);
+
+    // 2. Heroic sideload with UTF-8 executable & cover art.
+    const std::filesystem::path heroicRoot = base / pathFromUtf8("Heroic-\xD0\x94\xD0\xBE\xD0\xBC");
+    const std::filesystem::path sideDir = base / pathFromUtf8("Sideload-\xE6\x97\xA5");
+    const std::filesystem::path sideExe = sideDir / "game.exe";
+    const std::filesystem::path sideArt = sideDir / pathFromUtf8("cover-\xD0\x90.png");
+    writeFile(sideExe, "MZ");
+    writeFile(sideArt, makeFakePng(64));
+    writeFile(heroicRoot / "sideload_apps" / "library.json",
+              "{\"games\":[{\"app_name\":\"side1\",\"title\":\"Side UTF8\",\"is_installed\":true,"
+              "\"folder_name\":\"" +
+                  escapeForVdf(utf8FromPath(sideDir)) + "\",\"install\":{\"executable\":\"" +
+                  escapeForVdf(utf8FromPath(sideExe)) + "\"},\"art_cover\":\"" +
+                  escapeForVdf(utf8FromPath(sideArt)) + "\"}]}");
+
+    // 3. Epic manifest with UTF-8 install location & relative launch executable.
+    const std::filesystem::path epicDir = base / "epic";
+    const std::filesystem::path epicInstall = base / pathFromUtf8("Epic-\xD0\x98\xD0\xB3\xD1\x80\xD0\xB0");
+    const std::string epicRelExe = "bin/play-\xC3\xA9.exe";
+    writeFile(epicInstall / pathFromUtf8(epicRelExe), "MZ");
+    writeFile(epicDir / "u8.item",
+              "{\"AppName\":\"U8Epic\",\"DisplayName\":\"Epic UTF8\",\"InstallLocation\":\"" +
+                  escapeForVdf(utf8FromPath(epicInstall)) + "\",\"LaunchExecutable\":\"" +
+                  epicRelExe +
+                  "\",\"CatalogNamespace\":\"ns\",\"CatalogItemId\":\"cid\","
+                  "\"InstallSize\":100,\"bIsIncompleteInstall\":false,\"AppCategories\":[\"games\"]}");
+
+    // 4. GOG install + webcache under UTF-8 directories.
+    const std::filesystem::path gogDir = base / pathFromUtf8("GOG-\xE6\x97\xA5\xE6\x9C\xAC");
+    const std::filesystem::path gogWeb = base / pathFromUtf8("GOGWeb-\xD0\x9A\xD1\x8D\xD1\x88");
+    writeFile(gogDir / "goggame-777.info",
+              "{\"gameId\":\"777\",\"name\":\"GOG UTF8\",\"playTasks\":[{\"type\":\"FileTask\","
+              "\"isPrimary\":true,\"path\":\"run-\xC3\xA9.exe\"}]}");
+    writeFile(gogDir / pathFromUtf8("run-\xC3\xA9.exe"), "MZ");
+    writeFile(gogWeb / "u1" / "gog_777" / "vertical_cover.jpg", makeFakeJpeg(64));
+
+    // 5. Xbox GDK package under UTF-8 directory with UTF-8 asset filename.
+    const std::filesystem::path xboxDir = base / pathFromUtf8("Xbox-\xD0\x9F\xD0\xB0\xD0\xBA");
+    writeFile(xboxDir / "MicrosoftGame.config",
+              "<Game><ExecutableList><Executable Name=\"x.exe\" Id=\"App\"/></ExecutableList>"
+              "<ShellVisuals DefaultDisplayName=\"Xbox UTF8\" "
+              "Square480x480Logo=\"Assets\\logo-\xE6\x97\xA5.png\"/></Game>");
+    writeFile(xboxDir / "Assets" / pathFromUtf8("logo-\xE6\x97\xA5.png"), makeFakePng(64));
+
+    LauncherScanContext capturedCtx;
+    LibraryIndexService svc([&]() {
+        LauncherScanContext ctx;
+        scanSteamRootDirectory(steamRoot, ctx);
+        scanHeroicConfigDirectory(heroicRoot, ctx);
+        scanEpicManifestsDirectory(epicDir, ctx);
+        scanGogInstallDirectory(gogDir, gogWeb, ctx);
+        scanXboxPackageRoot(xboxDir, "Contoso.Utf8Game_8wekyb3d8bbwe", ctx);
+        capturedCtx.installDirs = ctx.installDirs;
+        capturedCtx.launchExes = ctx.launchExes;
+        LibraryScanResult res;
+        res.entries = std::move(ctx.entries);
+        return res;
+    });
+
+    const auto snap = svc.scanNow();
+    EXPECT_EQ(snap->apps.size(), size_t{6});
+    EXPECT(svc.getArt("steam:4242", AppArtVariant::Capsule).status == ArtLookupStatus::Found);
+    EXPECT(std::filesystem::is_directory(pathFromUtf8(capturedCtx.installDirs["steam:4242"])));
+
+    // Verify shortcut icon & install dir round-trip cleanly through UTF-8.
+    std::string shortcutId;
+    for (const FoundApp& app : snap->apps) {
+        if (app.name == "Shortcut UTF8") shortcutId = app.id;
+    }
+    EXPECT(!shortcutId.empty());
+    EXPECT(svc.getArt(shortcutId, AppArtVariant::Icon).status == ArtLookupStatus::Found);
+    EXPECT(std::filesystem::is_directory(pathFromUtf8(capturedCtx.installDirs[shortcutId])));
+
+    EXPECT(svc.getArt("heroic:side1", AppArtVariant::Capsule).status == ArtLookupStatus::Found);
+    EXPECT(std::filesystem::is_regular_file(pathFromUtf8(capturedCtx.launchExes["epic:U8Epic"])));
+    EXPECT(svc.getArt("gog:777", AppArtVariant::Capsule).status == ArtLookupStatus::Found);
+    EXPECT(std::filesystem::is_regular_file(pathFromUtf8(capturedCtx.launchExes["gog:777"])));
+    EXPECT(svc.getArt("xbox:Contoso.Utf8Game_8wekyb3d8bbwe", AppArtVariant::Capsule).status ==
+           ArtLookupStatus::Found);
+    EXPECT(std::filesystem::is_directory(
+        pathFromUtf8(capturedCtx.installDirs["xbox:Contoso.Utf8Game_8wekyb3d8bbwe"])));
+}
+
 } // namespace
 
 int main() {
@@ -491,6 +639,7 @@ int main() {
         testSecurityInvariants(tmpRoot);
         testLruCacheEvictionAndEtag304(tmpRoot);
         testAllLauncherScannersAndPriority(tmpRoot);
+        testNonAsciiUtf8Paths(tmpRoot);
         testDebouncedBackgroundAndConcurrentReads(tmpRoot);
 
 #ifdef SATELLITE_LOCK_STATS

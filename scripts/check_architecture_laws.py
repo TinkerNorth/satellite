@@ -290,7 +290,7 @@ OTHER_FILES = {
         "src/adapters/controller_db_adapter.cpp: "
         "if (!satellite::readFileBytes(pathOf(entry.first, entry.second), bytes)) return false;",
         "src/adapters/controller_db_adapter.cpp: "
-        "std::filesystem::remove(cacheDir_ / name, stays);",
+        "std::filesystem::remove(cacheDir_ / satellite::pathFromUtf8(name), stays);",
         "src/app/runtime_host.cpp: return satellite::atomicWriteFilePath(path, bytes);",
         "src/net/sha256_util.h",
         "src/platform/linux/updater_adapter.cpp",
@@ -422,6 +422,27 @@ ONE_HOME = (
         {
             "src/core/audio/polyphase_resampler.h": "declares it",
             "src/core/audio/polyphase_resampler.cpp": "implements it",
+        },
+    ),
+    OneHome(
+        re.compile(r"\b(?:ShellExecute(?:Ex)?A|CreateProcess(?:AsUser)?A)\b"),
+        "use the wide (*W) Win32 launch API with utf8ToWide so non-ASCII UTF-8 paths never depend "
+        "on the ANSI code page",
+        {},
+    ),
+    OneHome(
+        re.compile(r"\.string\s*\(\s*\)"),
+        "utf8FromPath (core/file_util.h) converts std::filesystem::path to UTF-8 without depending "
+        "on the Windows ANSI code page",
+        {
+            "src/net/atomic_file.cpp: const std::string baseName = path.filename().string();":
+            "POSIX-only branch where native path encoding is UTF-8",
+            "src/platform/linux/main.cpp": "Linux native paths are UTF-8",
+            "src/platform/linux/screen/linux_apps.cpp": "Linux native paths are UTF-8",
+            "src/platform/linux/screen/linux_display_topology.cpp": "Linux native paths are UTF-8",
+            "src/platform/linux/screen/portal_pipewire_capture.cpp": "Linux native paths are UTF-8",
+            "src/platform/macos/main.mm": "macOS native paths are UTF-8",
+            "src/platform/posix/file_log.cpp": "POSIX native paths are UTF-8",
         },
     ),
 )
@@ -1304,14 +1325,20 @@ def run_self_test() -> int:
         assert [c for c in by_hand if not ONE_HOME[2].pattern.search(c)] == []
         assert [o for o in others if ONE_HOME[2].pattern.search(o)] == []
         # Duplicate RBSP bitstream readers/writers outside bitstream_vui_internal.h are caught.
-        assert ONE_HOME[-2].pattern.search("class RbspWriter {") is not None
-        assert ONE_HOME[-2].pattern.search("struct BitReader {") is not None
-        assert ONE_HOME[-2].pattern.search("FixedBitWriter w;") is None
+        assert ONE_HOME[-4].pattern.search("class RbspWriter {") is not None
+        assert ONE_HOME[-4].pattern.search("struct BitReader {") is not None
+        assert ONE_HOME[-4].pattern.search("FixedBitWriter w;") is None
         # Duplicate polyphase/Blackman resamplers outside polyphase_resampler.{h,cpp} are caught.
-        assert ONE_HOME[-1].pattern.search("void buildFilter() {") is not None
-        assert ONE_HOME[-1].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
-        assert ONE_HOME[-1].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
-        assert ONE_HOME[-1].pattern.search("PolyphaseResampler resampler_;") is None
+        assert ONE_HOME[-3].pattern.search("void buildFilter() {") is not None
+        assert ONE_HOME[-3].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
+        assert ONE_HOME[-3].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
+        assert ONE_HOME[-3].pattern.search("PolyphaseResampler resampler_;") is None
+        # Narrow ANSI Windows launch APIs and raw path .string() conversions are caught.
+        assert ONE_HOME[-2].pattern.search("ShellExecuteExA(&sei)") is not None
+        assert ONE_HOME[-2].pattern.search("CreateProcessA(a, b)") is not None
+        assert ONE_HOME[-2].pattern.search("ShellExecuteExW(&sei)") is None
+        assert ONE_HOME[-1].pattern.search("entry.path().filename().string()") is not None
+        assert ONE_HOME[-1].pattern.search("utf8FromPath(entry.path().filename())") is None
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"

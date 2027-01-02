@@ -91,9 +91,11 @@ bool ControllerDbAdapter::readBundled(ControllerDbFiles& out) {
     out = ControllerDbFiles{};
     return satellite::readFileBytes(bundledDir_ / satellite::CONTROLLER_DB_MANIFEST,
                                     out.manifest) &&
-           readListed([this](const std::string& p,
-                             const satellite::ManifestFile&) { return bundledDir_ / p; },
-                      out);
+           readListed(
+               [this](const std::string& p, const satellite::ManifestFile&) {
+                   return bundledDir_ / satellite::pathFromUtf8(p);
+               },
+               out);
 }
 
 bool ControllerDbAdapter::readCache(ControllerDbFiles& out) {
@@ -102,7 +104,7 @@ bool ControllerDbAdapter::readCache(ControllerDbFiles& out) {
     if (!found.contents.empty()) out.manifest = found.contents.front();
     return readListed(
         [this](const std::string& p, const satellite::ManifestFile& f) {
-            return cacheDir_ / controllerDbCacheFileName(p, f.sha256);
+            return cacheDir_ / satellite::pathFromUtf8(controllerDbCacheFileName(p, f.sha256));
         },
         out);
 }
@@ -124,7 +126,8 @@ bool ControllerDbAdapter::writeCache(const ControllerDbFiles& files) {
         const auto bytes = files.files.find(entry.first);
         if (bytes == files.files.end()) return false;
         const std::filesystem::path path =
-            cacheDir_ / controllerDbCacheFileName(entry.first, entry.second.sha256);
+            cacheDir_ /
+            satellite::pathFromUtf8(controllerDbCacheFileName(entry.first, entry.second.sha256));
         if (!write_(path, bytes->second)) return false;
     }
     if (!cacheManifest_.save({files.manifest})) return false;
@@ -145,7 +148,7 @@ void ControllerDbAdapter::removeUnnamed(const std::vector<std::string>& before,
         const bool stillNamed = std::find(now.begin(), now.end(), name) != now.end();
         if (stillNamed) continue;
         std::error_code stays;
-        std::filesystem::remove(cacheDir_ / name, stays);
+        std::filesystem::remove(cacheDir_ / satellite::pathFromUtf8(name), stays);
     }
 }
 

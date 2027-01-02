@@ -4,6 +4,7 @@
 // held to its own manifest, and the flat-file cache written and read back.
 #include "../src/adapters/controller_db_adapter.h"
 #include "../src/core/controller_db.h"
+#include "../src/core/file_util.h"
 #include "../src/net/atomic_file.h"
 #include "unreadable_file.h"
 
@@ -194,6 +195,36 @@ static void test_fetch_without_transport() {
            DbFetch::Failed);
 }
 
+static void test_non_ascii_bundled_and_cache_paths() {
+    TEST("SAT-13: ControllerDbAdapter reads bundled and cache files under non-ASCII UTF-8 folders");
+    TempDir dir;
+    const std::filesystem::path bundled = dir.path / pathFromUtf8("bundled-\xD0\x98\xD0\xB3\xD1\x80\xD1\x8B");
+    const std::filesystem::path cache = dir.path / pathFromUtf8("cache-\xE6\x97\xA5\xE6\x9C\xAC");
+    std::filesystem::create_directories(bundled / "strings");
+    std::filesystem::create_directories(cache);
+
+    ControllerDbAdapter src(bundledDir(), "", nullptr, nullptr);
+    ControllerDbFiles shipped;
+    EXPECT(src.readBundled(shipped));
+    EXPECT(writeBesideAndRename(bundled / satellite::CONTROLLER_DB_MANIFEST, shipped.manifest));
+    for (const auto& [rel, bytes] : shipped.files) {
+        const std::filesystem::path target = bundled / pathFromUtf8(rel);
+        std::filesystem::create_directories(target.parent_path());
+        EXPECT(writeBesideAndRename(target, bytes));
+    }
+
+    ControllerDbAdapter dst(bundled, cache, nullptr, writeBesideAndRename);
+    ControllerDbFiles loaded;
+    EXPECT(dst.readBundled(loaded));
+    EXPECT(loaded.manifest == shipped.manifest);
+    EXPECT(loaded.files == shipped.files);
+    EXPECT(dst.writeCache(loaded));
+    ControllerDbFiles cached;
+    EXPECT(dst.readCache(cached));
+    EXPECT(cached.manifest == shipped.manifest);
+    EXPECT(cached.files == shipped.files);
+}
+
 int main() {
     return satellite::test::runMain("controller_db_adapter", []() -> int {
         if (sodium_init() < 0) return 1;
@@ -204,6 +235,7 @@ int main() {
         test_cache_swap_is_atomic();
         test_damaged_manifest();
         test_fetch_without_transport();
+        test_non_ascii_bundled_and_cache_paths();
         return 0;
     });
 }

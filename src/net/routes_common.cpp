@@ -197,7 +197,9 @@ std::string buildCapabilitiesJson(const HostMediaSupport& media,
     return jsonDump(buildCapabilitiesJsonObj(media, mediaCaps));
 }
 
-std::string readFile(const std::string& path) { return satellite::readFileString(path); }
+std::string readFile(const std::string& path) {
+    return satellite::readFileString(satellite::pathFromUtf8(path));
+}
 
 std::shared_ptr<const satellite::ControllerDbSnapshot>
 activeControllerDb(const satellite::ControllerDbService* controllerDb) {

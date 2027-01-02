@@ -5,8 +5,12 @@
 // nothing.
 #include "app/screen_host.h"
 #include "app/tray_screen.h"
+#include "core/file_util.h"
 #include "net/screen_json.h"
 #include "screen_host_fixture.h"
+
+#include <filesystem>
+#include <fstream>
 
 using namespace satellite::screen;
 using namespace satellite::screen::test;
@@ -524,6 +528,23 @@ void testCastOwner() {
 }
 
 void testTheTray() {
+    TEST("SAT-13: loadScreenWords loads locale strings from a non-ASCII UTF-8 web directory");
+    {
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() / satellite::test::foreignName();
+        const std::filesystem::path webDir = root / "tray_web";
+        const std::filesystem::path langDir = webDir / "lang";
+        std::filesystem::create_directories(langDir);
+        {
+            std::ofstream out(langDir / "de.json", std::ios::binary | std::ios::trunc);
+            out << R"({"settings.screen.label":"Bildschirm und Ton erlauben"})";
+        }
+        const satellite::tray::ScreenWords words = satellite::tray::loadScreenWords(
+            satellite::utf8FromPath(webDir), {"de-DE"}, satellite::tray::MenuCase::Sentence);
+        EXPECT_EQ(words.allow, std::string("Bildschirm und Ton erlauben"));
+        satellite::test::removeTestDir(root);
+    }
+
     TEST("a device that shows the screen is in the tray as soon as it asked, and is said once");
     std::atomic<int> told{0};
     ScreenHostFixture host;

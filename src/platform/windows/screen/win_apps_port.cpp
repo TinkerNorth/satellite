@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "platform/windows/screen/win_apps_port.h"
 
+#include "core/file_util.h"
 #include "core/screen/steam_vdf.h"
 
 #include <filesystem>
@@ -581,18 +582,18 @@ std::filesystem::path resolveWinPlayniteDbDir(const std::string& playniteExeDir,
         if (text.empty()) return {};
         const auto dbPathStr = parsePlayniteConfigDatabasePath(text);
         if (!dbPathStr || dbPathStr->empty()) return {};
-        std::filesystem::path p(*dbPathStr);
+        std::filesystem::path p = satellite::pathFromUtf8(*dbPathStr);
         if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
         std::error_code ec;
         return std::filesystem::is_directory(p, ec) ? p : std::filesystem::path();
     };
 
     if (!playniteExeDir.empty()) {
-        const std::filesystem::path exeDir(playniteExeDir);
+        const std::filesystem::path exeDir = satellite::pathFromUtf8(playniteExeDir);
         if (auto p = tryConfigFile(exeDir / "config.json", exeDir); !p.empty()) return p;
     }
     if (!roamingAppData.empty()) {
-        const std::filesystem::path roamDir = std::filesystem::path(roamingAppData) / "Playnite";
+        const std::filesystem::path roamDir = satellite::pathFromUtf8(roamingAppData) / "Playnite";
         if (auto p = tryConfigFile(roamDir / "config.json", roamDir); !p.empty()) return p;
         const std::filesystem::path defLib = roamDir / "library";
         std::error_code ec;
@@ -605,7 +606,7 @@ void scanWinGogRegistryGames(LauncherScanContext& ctx, const std::string& progra
     const std::filesystem::path webcache =
         programData.empty()
             ? std::filesystem::path()
-            : (std::filesystem::path(programData) / "GOG.com" / "Galaxy" / "webcache");
+            : (satellite::pathFromUtf8(programData) / "GOG.com" / "Galaxy" / "webcache");
     constexpr std::array<const wchar_t*, 2> GOG_KEYS = {
         L"SOFTWARE\\WOW6432Node\\GOG.com\\Games",
         L"SOFTWARE\\GOG.com\\Games",
@@ -627,7 +628,7 @@ void scanWinGogRegistryGames(LauncherScanContext& ctx, const std::string& progra
             const std::string gamePath =
                 readRegistryString(HKEY_LOCAL_MACHINE, fullSub.c_str(), L"path");
             if (!gamePath.empty() && directoryExists(gamePath)) {
-                scanGogInstallDirectory(gamePath, webcache, ctx);
+                scanGogInstallDirectory(satellite::pathFromUtf8(gamePath), webcache, ctx);
             }
         }
         RegCloseKey(parent);
@@ -669,7 +670,7 @@ void scanWinXboxGdkPackages(LauncherScanContext& ctx) {
                 familyName = fullName;
             }
         }
-        scanXboxPackageRoot(root, familyName, ctx);
+        scanXboxPackageRoot(satellite::pathFromUtf8(root), familyName, ctx);
     }
     RegCloseKey(parent);
 }
@@ -692,7 +693,7 @@ LibraryScanResult WinAppsPort::scanLocalGamesCatalog() {
 
     // 1. Steam (store manifests + localconfig.vdf + shortcuts.vdf + custom grids + hashed cache).
     const std::string steamDir = resolveSteamDir();
-    if (!steamDir.empty()) scanSteamRootDirectory(steamDir, ctx);
+    if (!steamDir.empty()) scanSteamRootDirectory(satellite::pathFromUtf8(steamDir), ctx);
 
     const std::string roamingAppData = queryRoamingAppData();
     const std::string programData = queryProgramData();
@@ -716,12 +717,12 @@ LibraryScanResult WinAppsPort::scanLocalGamesCatalog() {
 
     // 3. Heroic Games Launcher (`%APPDATA%\heroic`).
     if (!roamingAppData.empty()) {
-        scanHeroicConfigDirectory(std::filesystem::path(roamingAppData) / "heroic", ctx);
+        scanHeroicConfigDirectory(satellite::pathFromUtf8(roamingAppData) / "heroic", ctx);
     }
 
     // 4. Native Epic Games Launcher (`%PROGRAMDATA%\Epic\EpicGamesLauncher\Data\Manifests`).
     if (!programData.empty()) {
-        scanEpicManifestsDirectory(std::filesystem::path(programData) / "Epic" /
+        scanEpicManifestsDirectory(satellite::pathFromUtf8(programData) / "Epic" /
                                        "EpicGamesLauncher" / "Data" / "Manifests",
                                    ctx);
     }
