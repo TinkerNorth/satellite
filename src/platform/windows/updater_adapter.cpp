@@ -260,10 +260,9 @@ bool httpGetToFile(const std::wstring& url, const std::wstring& dstPath,
         }
     }
 
-    // MinGW UCRT's libstdc++ lacks std::wstring ofstream overloads; go through
-    // fromWide(). Our %LOCALAPPDATA%\satellite\updates\ paths are ASCII, so the
-    // narrow conversion is lossless.
-    std::ofstream out(fromWide(dstPath), std::ios::binary | std::ios::trunc);
+    // Open via std::filesystem::path(std::wstring) so non-ASCII %LOCALAPPDATA%
+    // profile names work on Windows builds without a UTF-8 activeCodePage manifest.
+    std::ofstream out(std::filesystem::path(dstPath), std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         err = "Cannot open output file";
         return false;
@@ -507,16 +506,17 @@ bool WindowsUpdaterAdapter::applyUpdate(const std::string& localPath, const Upda
     // so the .exe isn't locked during the write. /SUPPRESSMSGBOXES keeps a
     // silent update silent: without it Inno can block on a modal dialog with
     // no operator in front of it.
-    SHELLEXECUTEINFOA sei{};
+    const std::wstring wPath = toWide(localPath);
+    SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOASYNC;
-    sei.lpVerb = "open";
-    sei.lpFile = localPath.c_str();
-    sei.lpParameters = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /OTA /CLOSEAPPLICATIONS "
-                       "/RESTARTAPPLICATIONS";
+    sei.lpVerb = L"open";
+    sei.lpFile = wPath.c_str();
+    sei.lpParameters = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /OTA /CLOSEAPPLICATIONS "
+                       L"/RESTARTAPPLICATIONS";
     sei.nShow = SW_SHOWNORMAL;
 
-    if (ShellExecuteExA(&sei) == 0) {
+    if (ShellExecuteExW(&sei) == 0) {
         const DWORD lastError = GetLastError();
         outError = satellite::updater::installerLaunchError(lastError);
         return false;

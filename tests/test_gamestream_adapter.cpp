@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -1366,7 +1367,320 @@ int main() {
                 // Destroy cycAdapter directly while live media is running (tests ~Adapter).
             }
 
+            // X-18: forgetting a GameStream client via host.unpairClient() AND via mTLS HTTPS
+            // /unpair terminates its active session, stops external media, wipes riKey, and
+            // purges trust store + pending pairing.
+            for (const bool viaHttpsUnpair : {false, true}) {
+                TEST(viaHttpsUnpair
+                         ? "X-18: mTLS HTTPS /unpair closes active GameStream session, stops "
+                           "media, and wipes riKey"
+                         : "X-18: GameStreamHost::unpairClient closes active session, stops "
+                           "media, and wipes riKey");
+                GameStreamSatelliteOptions uOpts;
+                uOpts.bindHost = "127.0.0.1";
+                uOpts.hostName = "Satellite-Unpair";
+                uOpts.uniqueId = "abcdef0123456789abcdef0123456789";
+                uOpts.macAddress = "11:22:33:44:55:70";
+                uOpts.localIp = "127.0.0.1";
+                uOpts.enableMdns = false;
+                uOpts.useEphemeralPortsForTest = true;
+                auto uAdapter = std::make_unique<GameStreamSatelliteAdapter>(
+                    std::move(uOpts), sessions, &stressScreen, &log);
+                EXPECT(uAdapter->start(0U, true));
+                const std::string targetUuid = "client-uuid-forget";
+                if (cliId) {
+                    EXPECT(uAdapter->host()
+                               .trustStore()
+                               .addOrUpdateClient(targetUuid, "Deck", cliId->certPem)
+                               .has_value());
+                }
+                const auto ust = uAdapter->status();
+                httplib::SSLClient uHttps("127.0.0.1", static_cast<int>(ust.httpsPort),
+                                          cliCertPath.string(), cliKeyPath.string());
+                uHttps.enable_server_certificate_verification(false);
+                const auto ul = uHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=" + riKeyHex +
+                                           "&rikeyid=5&surroundAudioInfo=196610");
+                EXPECT(ul && ul->status == 200);
+                EXPECT(uAdapter->host()
+                           .rtspHandler()
+                           .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
+                                          "Content-type: application/sdp\r\n\r\n"
+                                          "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                          "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                          "a=x-nv-video[0].maxFPS:60\r\n"
+                                          "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                          "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                          "a=x-nv-audio.surround.numChannels:2\r\n"
+                                          "a=x-ss-general.encryptionEnabled:1\r\n")
+                           .find("200 OK") != std::string::npos);
+                EXPECT(uAdapter->host()
+                           .rtspHandler()
+                           .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                           .find("200 OK") != std::string::npos);
+                EXPECT(uAdapter->host().hasActiveSession());
+                EXPECT(waitUntil([&] { return stressScreen.hasActiveMedia(); }, 3000));
+
+                if (viaHttpsUnpair) {
+                    const auto uRes = uHttps.Get("/unpair?uniqueid=" + targetUuid);
+                    EXPECT(uRes && uRes->status == 200);
+                    EXPECT(uRes->body.find("<unpaired>1</unpaired>") != std::string::npos);
+                } else {
+                    EXPECT(uAdapter->host().unpairClient(targetUuid));
+                }
+
+                EXPECT(!uAdapter->host().hasActiveSession());
+                EXPECT(!uAdapter->host().trustStore().findByUuid(targetUuid).has_value());
+                EXPECT(waitUntil([&] { return !stressScreen.hasActiveMedia(); }, 3000));
+                const auto clearedKey = uAdapter->host().rtspHandler().activeRiKey();
+                bool allZero = true;
+                for (const uint8_t b : clearedKey) {
+                    if (b != 0U) { allZero = false; }
+                }
+                EXPECT(allZero);
+                uAdapter->stop();
+            }
+
             stressScreen.stop();
+        }
+
+        TEST("X-18 B4: GameStreamHost::onClientUnpaired() generation & lock-order serialization "
+             "against concurrent Client B /launch, in-flight onStreamReady(), and in-flight "
+             "/launch");
+        {
+            struct BarrierGate {
+                std::mutex mtx;
+                std::condition_variable cv;
+                bool armed = false;
+                bool entered = false;
+                bool released = false;
+
+                void arm() {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    armed = true;
+                    entered = false;
+                    released = false;
+                }
+                void pauseIfArmed() {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    if (!armed) return;
+                    entered = true;
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(5), [this] { return released; });
+                    armed = false;
+                }
+                bool waitEntered() {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    return cv.wait_for(lk, std::chrono::seconds(5), [this] { return entered; });
+                }
+                void release() {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    released = true;
+                    cv.notify_all();
+                }
+            };
+
+            struct ControlledMediaBridge final : IGameStreamMediaBridge {
+                BarrierGate startGate;
+                BarrierGate stopMediaGate;
+                BarrierGate stopCaptureGate;
+                std::atomic<int> startCalls{0};
+                std::atomic<int> beginStreamingCalls{0};
+                std::atomic<int> stopMediaCalls{0};
+                std::atomic<int> releaseInputsCalls{0};
+                std::atomic<bool> mediaActive{false};
+                std::atomic<uint32_t> appId{0};
+
+                bool startSession(const LaunchRequest& req) override {
+                    startCalls.fetch_add(1, std::memory_order_acq_rel);
+                    startGate.pauseIfArmed();
+                    appId.store(req.appId, std::memory_order_release);
+                    mediaActive.store(true, std::memory_order_release);
+                    return true;
+                }
+                bool applyStreamParams(const RtspSessionParams&) override { return true; }
+                void stopMediaCapture() override { stopCaptureGate.pauseIfArmed(); }
+                bool beginStreaming(const RtspSessionParams&) override {
+                    beginStreamingCalls.fetch_add(1, std::memory_order_acq_rel);
+                    mediaActive.store(true, std::memory_order_release);
+                    return true;
+                }
+                void stopSessionMedia() override {
+                    stopMediaCalls.fetch_add(1, std::memory_order_acq_rel);
+                    stopMediaGate.pauseIfArmed();
+                    mediaActive.store(false, std::memory_order_release);
+                    appId.store(0U, std::memory_order_release);
+                }
+                void releaseSessionInputs() override {
+                    releaseInputsCalls.fetch_add(1, std::memory_order_acq_rel);
+                }
+                void stopSession() override {
+                    stopSessionMedia();
+                    releaseSessionInputs();
+                }
+                uint32_t currentAppId() const override {
+                    return appId.load(std::memory_order_acquire);
+                }
+                void onVideoFeedback(const VideoFeedbackEvent&) noexcept override {}
+            };
+
+            const auto makeKeyHex = [](char ch) { return std::string(32U, ch); };
+            const auto makeLaunchReq = [](const std::string& hex) {
+                GsHttpRequest r;
+                r.path = "/launch";
+                r.remoteIp = "127.0.0.1";
+                r.query["appid"] = "1";
+                r.query["mode"] = "1280x720x60";
+                r.query["rikey"] = hex;
+                r.query["rikeyid"] = "7";
+                return r;
+            };
+            const auto certA = satellite::net::makeCertificate("b4-client-a");
+            const auto certB = satellite::net::makeCertificate("b4-client-b");
+            EXPECT(certA.has_value() && certB.has_value());
+            if (certA && certB) {
+                const std::string fpA = satellite::net::certSha256Hex(certA->certPem);
+                const std::string fpB = satellite::net::certSha256Hex(certB->certPem);
+                const std::string keyHexA = makeKeyHex('1');
+                const std::string keyHexB = makeKeyHex('2');
+
+                // (a) Client A unpair racing Client B /launch must NOT kill Client B's session
+                //     or wipe Client B's riKey or release Client B's inputs.
+                {
+                    ControlledMediaBridge bridge;
+                    GameStreamHostOptions hOpts;
+                    hOpts.identity.hostName = "B4-RaceA";
+                    hOpts.identity.uniqueId = "11111111111111111111111111111111";
+                    hOpts.identity.localIp = "127.0.0.1";
+                    hOpts.enableMdns = false;
+                    auto host = std::make_unique<GameStreamHost>(hOpts, nullptr, &bridge, nullptr);
+                    EXPECT(host->start());
+                    EXPECT(host->trustStore()
+                               .addOrUpdateClient("uuid-a", "ClientA", certA->certPem)
+                               .has_value());
+                    EXPECT(host->trustStore()
+                               .addOrUpdateClient("uuid-b", "ClientB", certB->certPem)
+                               .has_value());
+                    EXPECT(host->trustStore().setClientPermissions("uuid-b", PERM_ALL));
+
+                    const auto la = host->httpRouter().handleHttps(makeLaunchReq(keyHexA), fpA);
+                    EXPECT_EQ(la.statusCode, 200);
+                    EXPECT(host->hasActiveSession());
+
+                    // Hold Client A's unpair inside stopSessionMedia() while Client B launches.
+                    bridge.stopMediaGate.arm();
+                    std::thread unpairA([&] { EXPECT(host->unpairClient("uuid-a")); });
+                    EXPECT(bridge.stopMediaGate.waitEntered());
+
+                    GsHttpResponse lb;
+                    std::thread launchB(
+                        [&] { lb = host->httpRouter().handleHttps(makeLaunchReq(keyHexB), fpB); });
+                    // Wait until Client B's Step 1 advances sessionGen_ & updates RTSP key to 0x22.
+                    EXPECT(waitUntil(
+                        [&] { return host->rtspHandler().activeRiKey()[0] == uint8_t{0x22}; },
+                        2000));
+                    bridge.stopMediaGate.release();
+                    unpairA.join();
+                    launchB.join();
+
+                    EXPECT_EQ(lb.statusCode, 200);
+                    EXPECT(host->hasActiveSession());
+                    EXPECT(bridge.mediaActive.load(std::memory_order_acquire));
+                    EXPECT_EQ(bridge.releaseInputsCalls.load(std::memory_order_acquire), 0);
+                    const auto liveKey = host->rtspHandler().activeRiKey();
+                    for (const uint8_t b : liveKey) { EXPECT_EQ(b, uint8_t{0x22}); }
+                    host->stop();
+                }
+
+                // (b) In-flight Client A onStreamReady() racing unpairClient("uuid-a") must NOT
+                //     resurrect streaming after unpair.
+                {
+                    ControlledMediaBridge bridge;
+                    GameStreamHostOptions hOpts;
+                    hOpts.identity.hostName = "B4-RaceB";
+                    hOpts.identity.uniqueId = "22222222222222222222222222222222";
+                    hOpts.identity.localIp = "127.0.0.1";
+                    hOpts.enableMdns = false;
+                    auto host = std::make_unique<GameStreamHost>(hOpts, nullptr, &bridge, nullptr);
+                    EXPECT(host->start());
+                    EXPECT(host->trustStore()
+                               .addOrUpdateClient("uuid-a", "ClientA", certA->certPem)
+                               .has_value());
+
+                    const auto la = host->httpRouter().handleHttps(makeLaunchReq(keyHexA), fpA);
+                    EXPECT_EQ(la.statusCode, 200);
+                    EXPECT(
+                        host->rtspHandler()
+                            .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
+                                           "Content-type: application/sdp\r\n\r\n"
+                                           "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                           "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                           "a=x-nv-video[0].maxFPS:60\r\n"
+                                           "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                           "a=x-nv-audio.surround.numChannels:2\r\n")
+                            .find("200 OK") != std::string::npos);
+
+                    bridge.stopCaptureGate.arm();
+                    std::thread playThread([&] {
+                        (void)host->rtspHandler().handleRequest(
+                            "PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+                    });
+                    EXPECT(bridge.stopCaptureGate.waitEntered());
+
+                    // While PLAY's onStreamReady() holds mediaConfigMutex_ inside stopMediaCapture,
+                    // unpair Client A on another thread (advances sessionGen_ and waits on
+                    // mediaConfigMutex_).
+                    std::thread unpairA([&] { EXPECT(host->unpairClient("uuid-a")); });
+                    EXPECT(waitUntil([&] { return !host->hasActiveSession(); }, 2000));
+                    bridge.stopCaptureGate.release();
+                    playThread.join();
+                    unpairA.join();
+
+                    EXPECT(!host->hasActiveSession());
+                    EXPECT_EQ(bridge.beginStreamingCalls.load(std::memory_order_acquire), 0);
+                    EXPECT(!bridge.mediaActive.load(std::memory_order_acquire));
+                    host->stop();
+                }
+
+                // (c) In-flight Client A /launch racing unpairClient("uuid-a") returns 401 and
+                //     leaves no active session or non-zero RTSP riKey.
+                {
+                    ControlledMediaBridge bridge;
+                    GameStreamHostOptions hOpts;
+                    hOpts.identity.hostName = "B4-RaceC";
+                    hOpts.identity.uniqueId = "33333333333333333333333333333333";
+                    hOpts.identity.localIp = "127.0.0.1";
+                    hOpts.enableMdns = false;
+                    auto host = std::make_unique<GameStreamHost>(hOpts, nullptr, &bridge, nullptr);
+                    EXPECT(host->start());
+                    EXPECT(host->trustStore()
+                               .addOrUpdateClient("uuid-a", "ClientA", certA->certPem)
+                               .has_value());
+
+                    bridge.startGate.arm();
+                    GsHttpResponse la;
+                    std::thread launchA(
+                        [&] { la = host->httpRouter().handleHttps(makeLaunchReq(keyHexA), fpA); });
+                    EXPECT(bridge.startGate.waitEntered());
+
+                    std::thread unpairA([&] { EXPECT(host->unpairClient("uuid-a")); });
+                    EXPECT(waitUntil([&] { return !host->hasActiveSession(); }, 2000));
+                    bridge.startGate.release();
+                    launchA.join();
+                    unpairA.join();
+
+                    EXPECT_EQ(la.statusCode, 401);
+                    EXPECT(!host->hasActiveSession());
+                    EXPECT(!bridge.mediaActive.load(std::memory_order_acquire));
+                    const auto clearedKey = host->rtspHandler().activeRiKey();
+                    for (const uint8_t b : clearedKey) { EXPECT_EQ(b, uint8_t{0}); }
+
+                    // Subsequent /launch after unpair is immediately rejected with 401.
+                    const auto rejected =
+                        host->httpRouter().handleHttps(makeLaunchReq(keyHexA), fpA);
+                    EXPECT_EQ(rejected.statusCode, 401);
+                    host->stop();
+                }
+            }
         }
 
         satellite::test::removeTestDir(tmpDir);

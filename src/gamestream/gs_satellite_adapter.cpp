@@ -728,7 +728,7 @@ bool GameStreamSatelliteAdapter::beginStreaming(const RtspSessionParams& params)
     return true;
 }
 
-void GameStreamSatelliteAdapter::stopSession() {
+void GameStreamSatelliteAdapter::stopSessionMedia() {
     stopMediaCapture();
     pendingHdrPush_.store(0U, std::memory_order_release);
     if (lastHdrEnabled_.exchange(false, std::memory_order_acq_rel)) {
@@ -737,9 +737,17 @@ void GameStreamSatelliteAdapter::stopSession() {
     externalMediaStarted_.store(false, std::memory_order_release);
     activeAppId_.store(0U, std::memory_order_release);
     if (screen_ != nullptr) { screen_->stopExternalMedia(); }
+}
+
+void GameStreamSatelliteAdapter::releaseSessionInputs() {
     releaseAllVirtualControllers();
     sessions_.gamepadBackend().releaseAllKeys();
     mouseButtonsMask_.store(0U, std::memory_order_release);
+}
+
+void GameStreamSatelliteAdapter::stopSession() {
+    stopSessionMedia();
+    releaseSessionInputs();
 }
 
 uint32_t GameStreamSatelliteAdapter::currentAppId() const {

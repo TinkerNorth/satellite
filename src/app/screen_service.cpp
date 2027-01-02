@@ -15,7 +15,6 @@ namespace satellite::screen {
 using namespace std::chrono_literals;
 
 namespace {
-constexpr auto LOOK_EVERY = 250ms;
 constexpr auto ROOM_WAIT = 1s;
 constexpr auto ROOM_LOOK_EVERY = 5ms;
 constexpr auto CHECK_LOOK_EVERY = 50ms;
@@ -120,7 +119,7 @@ CapabilityResolverInputs ScreenService::capabilityInputsLocked() const {
     in.displays = displays_;
     in.hdr10Supported = hdr10Supported_;
     in.blankPhysicalSupported = blankPhysicalSupported_;
-    in.physicalMonitorsBlanked = physicalMonitorsBlanked_;
+    in.physicalMonitorsBlanked = domain_.read().capabilities().physicalMonitorsBlanked;
     in.soundVirtualSinkSupported = soundVirtualSinkSupported_;
     in.soundVirtualSinkAvailable = soundVirtualSinkAvailable_;
     in.soundMuteBreaksLoopback = soundMuteBreaksLoopback_;
@@ -167,7 +166,7 @@ void ScreenService::start() {
 void ScreenService::stop() {
     if (!worker_.joinable()) { return; }
     stopExternalMedia();
-    change([this] { return domain_.cmdStopEverywhere(EndReason::Shutdown); });
+    change([](ScreenDomain& dom) { return dom.cmdStopEverywhere(EndReason::Shutdown); });
     joinWorker();
 }
 
@@ -212,17 +211,18 @@ HostMediaCapabilities ScreenService::hostCapabilities() {
     return buildHostMediaCapabilities(in, d, s);
 }
 
-void ScreenService::change(const std::function<DomainEffects()>& make) {
+bool ScreenService::change(const std::function<DomainEffects(ScreenDomain&)>& make,
+                           ChangeNotify notify) {
     bool moved = false;
     bool work = false;
-    bool stopExt = false;
     std::vector<PendingSessionPolicySync> policySyncs;
     std::function<void()> onChange;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         const uint32_t before = epoch_.current();
-        const DomainEffects effects = make();
+        const DomainEffects effects = domain_.mutateLocked(make);
         applyDomainEffectsLocked(effects);
+        bool stopExt = false;
         for (const DomainEffect& eff : effects) {
             if (eff.kind == DomainEffectKind::SyncSessionInputPolicies) {
                 collectSessionPolicySyncsLocked(policySyncs);
@@ -231,16 +231,20 @@ void ScreenService::change(const std::function<DomainEffects()>& make) {
             }
         }
         moved = epoch_.current() != before;
+        if (stopExt && notify == ChangeNotify::Immediate) { external_.requestStopFromDomain(); }
+        if (moved && notify == ChangeNotify::DeferEpochToWorker) { external_.markEpochMoved(); }
         work = moved || !effects.empty() || stopExt;
         if (moved) { onChange = changeCallback_; }
     }
-    if (stopExt) { external_.requestStopFromDomain(); }
-    if (!policySyncs.empty()) { syncSessionPoliciesUnlocked(policySyncs); }
+    if (!policySyncs.empty() && notify == ChangeNotify::Immediate) {
+        syncSessionPoliciesUnlocked(policySyncs);
+    }
     if (work) { wake_->notify(); }
     if (moved) {
-        sessions_.notifyScreenEpochMoved();
+        if (notify == ChangeNotify::Immediate) { sessions_.notifyScreenEpochMoved(); }
         if (onChange) { onChange(); }
     }
+    return moved;
 }
 
 void ScreenService::setChangeCallback(std::function<void()> callback) {
@@ -257,14 +261,14 @@ void ScreenService::notifyChanged() {
     if (onChange) { onChange(); }
 }
 
-bool ScreenService::waitForLaneRoomAndCommit(bool needsRoom,
-                                             const std::function<DomainEffects(bool&)>& fn) {
+bool ScreenService::waitForLaneRoomAndCommit(
+    bool needsRoom, const std::function<DomainEffects(ScreenDomain&, bool&)>& fn) {
     const auto giveUpAt = Clock::now() + ROOM_WAIT;
     bool written = false;
-    const auto attempt = [&]() -> DomainEffects {
+    const auto attempt = [&](ScreenDomain& dom) -> DomainEffects {
         if (needsRoom && !laneCoord_.hasRoomLocked()) { return {}; }
         written = true;
-        return fn(written);
+        return fn(dom, written);
     };
     change(attempt);
     while (!written) {
@@ -290,7 +294,7 @@ ScreenDocument ScreenService::view(const std::string& deviceId, DeviceRole calle
     const DeviceRef callerRef = known != devices_.end() ? known->second.ref : 0U;
     const CapabilityResolverInputs capInputs = capabilityInputsLocked();
     return buildScreenDocument(ScreenDocumentContext{
-        callerRef, callerRole, domain_, catalog_, laneCoord_, castKnown_, capInputs,
+        callerRef, callerRole, domain_.read(), catalog_, laneCoord_, castKnown_, capInputs,
         captureStrategy_, sessionModeOverride_, settingsSessionMode, onGameExitOverride_,
         settingsOnGameExit, refreshMult, hdrMode, Clock::now()});
 }
@@ -330,66 +334,68 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
                                request.audio == SoundTarget::Self;
     PutResult result = PutResult::Ok;
     bool soundIsBack = false;
-    const bool committed = waitForLaneRoomAndCommit(mayMakeStream, [&](bool&) -> DomainEffects {
-        bool metaMoved = false;
-        if (request.sessionMode && sessionModeOverride_ != request.sessionMode) {
-            sessionModeOverride_ = request.sessionMode;
-            metaMoved = true;
-        }
-        if (request.onGameExit && onGameExitOverride_ != request.onGameExit) {
-            onGameExitOverride_ = request.onGameExit;
-            domain_.setOnGameExit(*request.onGameExit);
-            metaMoved = true;
-        }
-        if (request.app) { catalog_.promoteLibraryAppLocked(*request.app, domain_); }
-
-        const DeviceRef ref = refOfLocked(caller.deviceId);
-        Device& device = devices_[caller.deviceId];
-        device.name = caller.name;
-        device.laneInfo.pairingKey = caller.pairingKey;
-        device.laneInfo.ipv4 = caller.ipv4;
-
-        const ScreenPut resolvedPut = resolveLocked(request);
-        const uint32_t freshNativeId = laneCoord_.freshStreamIdLocked(domain_);
-        uint32_t freshCastId = 0U;
-        if (request.video == PictureTarget::Cast) {
-            freshCastId = laneCoord_.freshStreamIdLocked(domain_);
-            while (freshCastId == freshNativeId) {
-                freshCastId = laneCoord_.freshStreamIdLocked(domain_);
+    const bool committed =
+        waitForLaneRoomAndCommit(mayMakeStream, [&](ScreenDomain& dom, bool&) -> DomainEffects {
+            bool metaMoved = false;
+            if (request.sessionMode && sessionModeOverride_ != request.sessionMode) {
+                sessionModeOverride_ = request.sessionMode;
+                metaMoved = true;
             }
-        }
-        const std::optional<SoundStrategy> prevSoundStrat = [&]() -> std::optional<SoundStrategy> {
-            if (const uint32_t prevSid = domain_.activeStreamOf(ref); prevSid != 0U) {
-                if (const auto qs = domain_.streamQuickSettings(prevSid)) {
-                    return qs->soundStrategy;
+            if (request.onGameExit && onGameExitOverride_ != request.onGameExit) {
+                onGameExitOverride_ = request.onGameExit;
+                dom.setOnGameExit(*request.onGameExit);
+                metaMoved = true;
+            }
+            if (request.app) { catalog_.promoteLibraryAppLocked(*request.app, dom); }
+
+            const DeviceRef ref = refOfLocked(caller.deviceId);
+            Device& device = devices_[caller.deviceId];
+            device.name = caller.name;
+            device.laneInfo.pairingKey = caller.pairingKey;
+            device.laneInfo.ipv4 = caller.ipv4;
+
+            const ScreenPut resolvedPut = resolveLocked(request);
+            const uint32_t freshNativeId = laneCoord_.freshStreamIdLocked(dom);
+            uint32_t freshCastId = 0U;
+            if (request.video == PictureTarget::Cast) {
+                freshCastId = laneCoord_.freshStreamIdLocked(dom);
+                while (freshCastId == freshNativeId) {
+                    freshCastId = laneCoord_.freshStreamIdLocked(dom);
                 }
             }
-            return std::nullopt;
-        }();
-        const DomainLegacyPutOutcome outcome =
-            domain_.cmdLegacyPut(ref, caller.deviceId, caller.name, caller.role, resolvedPut,
+            const std::optional<SoundStrategy> prevSoundStrat =
+                [&]() -> std::optional<SoundStrategy> {
+                if (const uint32_t prevSid = dom.activeStreamOf(ref); prevSid != 0U) {
+                    if (const auto qs = dom.streamQuickSettings(prevSid)) {
+                        return qs->soundStrategy;
+                    }
+                }
+                return std::nullopt;
+            }();
+            const DomainLegacyPutOutcome outcome =
+                dom.cmdLegacyPut(ref, caller.deviceId, caller.name, caller.role, resolvedPut,
                                  freshNativeId, nowUs(), freshCastId);
-        result = outcome.result;
-        if (result == PutResult::Ok) {
-            device.grant = grant;
-            if (const uint32_t sid = domain_.activeStreamOf(ref); sid != 0U) {
-                const QuickSettings activeQs =
-                    domain_.streamQuickSettings(sid).value_or(QuickSettings{});
-                if (prevSoundStrat != activeQs.soundStrategy) { metaMoved = true; }
-                laneCoord_.setRateTuningLocked(sid, activeQs);
+            result = outcome.result;
+            if (result == PutResult::Ok) {
+                device.grant = grant;
+                if (const uint32_t sid = dom.activeStreamOf(ref); sid != 0U) {
+                    const QuickSettings activeQs =
+                        dom.streamQuickSettings(sid).value_or(QuickSettings{});
+                    if (prevSoundStrat != activeQs.soundStrategy) { metaMoved = true; }
+                    laneCoord_.setRateTuningLocked(sid, activeQs);
+                }
+                if (metaMoved) { epoch_.move(); }
+                if (outcome.asksForSound &&
+                    soundFailure_.exchange(SoundReason::None, std::memory_order_seq_cst) !=
+                        SoundReason::None) {
+                    soundUnavailable_.clear();
+                    dom.setHostSoundAvailable(soundReason_.load(std::memory_order_seq_cst) ==
+                                              SoundReason::None);
+                    soundIsBack = true;
+                }
             }
-            if (metaMoved) { epoch_.move(); }
-            if (outcome.asksForSound &&
-                soundFailure_.exchange(SoundReason::None, std::memory_order_seq_cst) !=
-                    SoundReason::None) {
-                soundUnavailable_.clear();
-                domain_.capabilitiesMut().hostSoundAvailable =
-                    soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
-                soundIsBack = true;
-            }
-        }
-        return outcome.effects;
-    });
+            return outcome.effects;
+        });
     if (!committed) { return ScreenAnswer::NotReady; }
     if (!sessions_.holdsScreenGrant(caller.deviceId)) {
         const bool sentToTv = request.video == PictureTarget::Cast;
@@ -417,7 +423,7 @@ DomainCloseResult ScreenService::closeAppV8(const std::string& deviceId, DeviceR
                                             const std::string& appId, bool force) {
     if (isAppIdDenylisted(appId)) { return DomainCloseResult::NotClosable; }
     DomainCloseResult result = DomainCloseResult::Ok;
-    change([&]() -> DomainEffects {
+    change([&](ScreenDomain& dom) -> DomainEffects {
         const std::optional<AppRef> found = catalog_.findLocked(appId);
         if (found) {
             const FoundApp& entry = catalog_.entryLocked(*found);
@@ -429,8 +435,7 @@ DomainCloseResult ScreenService::closeAppV8(const std::string& deviceId, DeviceR
         }
         const auto known = devices_.find(deviceId);
         const DeviceRef caller = known != devices_.end() ? known->second.ref : 0U;
-        const DomainCloseAppOutcome outcome =
-            domain_.cmdCloseApp(caller, role, found, nowUs(), force);
+        const DomainCloseAppOutcome outcome = dom.cmdCloseApp(caller, role, found, nowUs(), force);
         result = outcome.result;
         return outcome.effects;
     });
@@ -456,7 +461,7 @@ bool ScreenService::setCastOverlay(cast::StreamOverlayMode overlay) {
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         castOverlay_ = overlay;
-        if (const StreamEntry* castStream = domain_.findAnyCastStream()) {
+        if (const StreamEntry* castStream = domain_.read().findAnyCastStream()) {
             Job job;
             job.kind = Job::Kind::SetCastOverlay;
             job.cast = castStream->castRef;
@@ -473,7 +478,7 @@ bool ScreenService::startCastAdmin(const std::string& targetId, bool sound,
                                    cast::StreamOverlayMode overlay) {
     if (!settings_.allowed()) { return false; }
     bool ok = false;
-    change([&]() -> DomainEffects {
+    change([&](ScreenDomain& dom) -> DomainEffects {
         CastRef targetRef = 0U;
         for (const auto& [ref, dev] : castKnown_) {
             if (dev.target == targetId) {
@@ -483,8 +488,8 @@ bool ScreenService::startCastAdmin(const std::string& targetId, bool sound,
         }
         if (targetRef == 0U) { return {}; }
         castOverlay_ = overlay;
-        const DomainCreateStreamOutcome outcome = domain_.cmdStartCastAdmin(
-            targetRef, sound, laneCoord_.freshStreamIdLocked(domain_), nowUs());
+        const DomainCreateStreamOutcome outcome =
+            dom.cmdStartCastAdmin(targetRef, sound, laneCoord_.freshStreamIdLocked(dom), nowUs());
         ok = (outcome.error == DomainError::None);
         return outcome.effects;
     });
@@ -492,36 +497,35 @@ bool ScreenService::startCastAdmin(const std::string& targetId, bool sound,
 }
 
 void ScreenService::stopShowing() {
-    bool hasExt = false;
-    change([this, &hasExt] {
-        hasExt = external_.hasActiveLocked();
-        return domain_.cmdStopEverywhere(EndReason::AdminStopped);
+    change([this](ScreenDomain& dom) {
+        DomainEffects effects = dom.cmdStopEverywhere(EndReason::AdminStopped);
+        if (external_.hasActiveLocked()) {
+            DomainEffect stopExt;
+            stopExt.kind = DomainEffectKind::NotifyExternalStop;
+            effects.push_back(stopExt);
+        }
+        return effects;
     });
-    if (hasExt) {
-        external_.requestStopFromDomain();
-        wake_->notify();
-    }
 }
 
 ScreenOverview ScreenService::restorePhysicalDisplays() {
     if (!worker_.joinable()) {
         const auto res =
             PhysicalBlankingCoordinator::runRestoreOffLock(ports_.picture, topologyPort(), {});
-        {
-            const std::lock_guard<TrackedMutex> lock(mutex_);
+        const bool moved = change([&](ScreenDomain& dom) -> DomainEffects {
             blanking_.cancelLocked();
-            physicalMonitorsBlanked_ = res.stillBlanked;
-            domain_.onPhysicalMonitorsBlankedChanged(physicalMonitorsBlanked_);
-        }
-        notifyChanged();
+            dom.onPhysicalMonitorsBlankedChanged(res.stillBlanked);
+            return {};
+        });
+        if (!moved) { notifyChanged(); }
         return overview();
     }
     uint64_t targetGen = 0U;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         targetGen = blanking_.nextRestoreGenLocked();
+        blanking_.requestRestoreLocked();
     }
-    blanking_.requestRestore();
     wake_->notify();
     blanking_.waitForRestore(mutex_, targetGen, 5s);
     return overview();
@@ -531,8 +535,8 @@ void ScreenService::restorePhysicalDisplaysAsync() noexcept {
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
         blanking_.cancelLocked();
+        blanking_.requestRestoreLocked();
     }
-    blanking_.requestRestore();
     wake_->notify();
 }
 
@@ -588,7 +592,7 @@ size_t ScreenService::streamCount() {
 
 bool ScreenService::hasActiveMedia() {
     const std::lock_guard<TrackedMutex> lock(mutex_);
-    return domain_.hasAnyActiveMedia() || external_.hasActiveLocked();
+    return domain_.read().hasAnyActiveMedia() || external_.hasActiveLocked();
 }
 
 ScreenOverview ScreenService::overview() {
@@ -624,12 +628,13 @@ ScreenOverview ScreenService::overview() {
                               soundUnavailable_,
                               soundOutput_,
                               capInputs,
-                              physicalMonitorsBlanked_ || topologyPort().physicalMonitorsBlanked(),
+                              domain_.read().capabilities().physicalMonitorsBlanked ||
+                                  topologyPort().physicalMonitorsBlanked(),
                               blanking_.pendingLocked(),
                               blanking_.remainingMsLocked(nowMs),
                               physDisplayId,
                               sendBufferBytes(),
-                              domain_,
+                              domain_.read(),
                               catalog_,
                               laneCoord_,
                               castKnown_,
@@ -696,7 +701,7 @@ ScreenCheck ScreenService::check() {
 
 void ScreenService::onSessionsEnded(const std::vector<EndedSession>& ended, SessionEnding how) {
     for (const EndedSession& session : ended) {
-        change([&] { return endSessionLocked(session, how); });
+        change([&](ScreenDomain& dom) { return endSessionLocked(dom, session, how); });
     }
 }
 
@@ -706,9 +711,9 @@ void ScreenService::onScreenGrantLost(const EndedSession& session) {
 
 void ScreenService::onScreenPolicyChanged() {
     if (!settings_.allowed()) {
-        change([this] { return domain_.cmdStopEverywhere(EndReason::DisabledByHost); });
+        change([](ScreenDomain& dom) { return dom.cmdStopEverywhere(EndReason::DisabledByHost); });
     } else if (!mediaSupport().screenAvailable) {
-        change([this] { return domain_.cmdStopEverywhere(EndReason::EncoderFailed); });
+        change([](ScreenDomain& dom) { return dom.cmdStopEverywhere(EndReason::EncoderFailed); });
     }
     wake_->notify();
 }
@@ -734,25 +739,22 @@ void ScreenService::launchExternalApp(const std::string& appId) {
 bool ScreenService::startExternalMedia(const ExternalMediaRequest& req, IExternalMediaSink* sink) {
     if (sink == nullptr) { return false; }
     const std::string physDisplayId = configuredPhysicalDisplayId();
-    bool moved = false;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        const uint32_t before = epoch_.current();
-        const DomainEffects effects =
-            external_.startLocked(req, sink, physDisplayId, nowUs(), domain_);
-        if (req.launchApp && !req.appId.empty() && req.appId != DESKTOP_APP_ID) {
-            Job job;
-            job.kind = Job::Kind::StartApp;
-            job.app = DESKTOP_APP;
-            job.appId = req.appId;
-            jobs_.push_back(std::move(job));
-        }
-        applyDomainEffectsLocked(effects);
-        moved = (epoch_.current() != before);
-    }
-    if (moved) { external_.markEpochMoved(); }
+    const bool moved = change(
+        [&](ScreenDomain& dom) -> DomainEffects {
+            const DomainEffects effects =
+                external_.startLocked(req, sink, physDisplayId, nowUs(), dom);
+            if (req.launchApp && !req.appId.empty() && req.appId != DESKTOP_APP_ID) {
+                Job job;
+                job.kind = Job::Kind::StartApp;
+                job.app = DESKTOP_APP;
+                job.appId = req.appId;
+                jobs_.push_back(std::move(job));
+            }
+            return effects;
+        },
+        ChangeNotify::DeferEpochToWorker);
     wake_->notify();
-    notifyChanged();
+    if (!moved) { notifyChanged(); }
     return true;
 }
 
@@ -770,20 +772,16 @@ bool ScreenService::updateExternalMedia(const ExternalMediaRequest& req) {
 
 void ScreenService::stopExternalMedia() {
     external_.detachSinksOffLock();
-    bool moved = false;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        const uint32_t before = epoch_.current();
-        const DomainEffects effects = external_.stopLocked(domain_);
-        applyDomainEffectsLocked(effects);
-        moved = (epoch_.current() != before);
-    }
-    if (moved) { external_.markEpochMoved(); }
-    if (worker_.joinable()) {
+    const bool moved = change([this](ScreenDomain& dom) { return external_.stopLocked(dom); },
+                              ChangeNotify::DeferEpochToWorker);
+    const bool onWorkerThread =
+        activeRound() != nullptr ||
+        (worker_.joinable() && std::this_thread::get_id() == worker_.get_id());
+    if (worker_.joinable() && !onWorkerThread) {
         wake_->notify();
         external_.waitUntilDetached(mutex_, 2s);
     }
-    notifyChanged();
+    if (!moved) { notifyChanged(); }
 }
 
 void ScreenService::setExternalStopCallback(std::function<void()> cb) {
@@ -816,45 +814,46 @@ DomainCreateStreamOutcome ScreenService::createStreamV8(const ScreenCaller& call
     }
     const bool needsNativeLane =
         (req.transport == StreamTransport::NativeUdp && req.castTarget.empty());
-    const bool committed = waitForLaneRoomAndCommit(needsNativeLane, [&](bool&) -> DomainEffects {
-        const DeviceRef ref = refOfLocked(caller.deviceId);
-        Device& dev = devices_[caller.deviceId];
-        dev.name = caller.name;
-        dev.laneInfo.pairingKey = caller.pairingKey;
-        dev.laneInfo.ipv4 = caller.ipv4;
+    const bool committed =
+        waitForLaneRoomAndCommit(needsNativeLane, [&](ScreenDomain& dom, bool&) -> DomainEffects {
+            const DeviceRef ref = refOfLocked(caller.deviceId);
+            Device& dev = devices_[caller.deviceId];
+            dev.name = caller.name;
+            dev.laneInfo.pairingKey = caller.pairingKey;
+            dev.laneInfo.ipv4 = caller.ipv4;
 
-        CreateStreamRequest resolvedReq = req;
-        if (!resolvedReq.appId.empty()) {
-            catalog_.promoteLibraryAppLocked(resolvedReq.appId, domain_);
-            const std::optional<AppRef> appRef = catalog_.findLocked(resolvedReq.appId);
-            if (!appRef) {
-                outcome.error = DomainError::UnknownApp;
-                return {};
-            }
-            resolvedReq.app = appRef;
-        }
-        if (!resolvedReq.castTarget.empty()) {
-            CastRef matched = 0U;
-            for (const auto& [cref, cdev] : castKnown_) {
-                if (cdev.target == resolvedReq.castTarget) {
-                    matched = cref;
-                    break;
+            CreateStreamRequest resolvedReq = req;
+            if (!resolvedReq.appId.empty()) {
+                catalog_.promoteLibraryAppLocked(resolvedReq.appId, dom);
+                const std::optional<AppRef> appRef = catalog_.findLocked(resolvedReq.appId);
+                if (!appRef) {
+                    outcome.error = DomainError::UnknownApp;
+                    return {};
                 }
+                resolvedReq.app = appRef;
             }
-            if (matched == 0U) {
-                outcome.error = DomainError::UnknownTarget;
-                return {};
+            if (!resolvedReq.castTarget.empty()) {
+                CastRef matched = 0U;
+                for (const auto& [cref, cdev] : castKnown_) {
+                    if (cdev.target == resolvedReq.castTarget) {
+                        matched = cref;
+                        break;
+                    }
+                }
+                if (matched == 0U) {
+                    outcome.error = DomainError::UnknownTarget;
+                    return {};
+                }
+                resolvedReq.castRef = matched;
+                resolvedReq.transport = StreamTransport::CastWebRtc;
             }
-            resolvedReq.castRef = matched;
-            resolvedReq.transport = StreamTransport::CastWebRtc;
-        }
 
-        const uint32_t freshId = laneCoord_.freshStreamIdLocked(domain_);
-        outcome = domain_.cmdCreateStream(ref, caller.deviceId, caller.name, role, resolvedReq,
+            const uint32_t freshId = laneCoord_.freshStreamIdLocked(dom);
+            outcome = dom.cmdCreateStream(ref, caller.deviceId, caller.name, role, resolvedReq,
                                           freshId, nowUs());
-        if (outcome.error == DomainError::None) { dev.grant = grant; }
-        return outcome.effects;
-    });
+            if (outcome.error == DomainError::None) { dev.grant = grant; }
+            return outcome.effects;
+        });
     if (!committed) {
         outcome.error = DomainError::StreamLimitReached;
         return outcome;
@@ -869,7 +868,7 @@ DomainCreateStreamOutcome ScreenService::createStreamV8(const ScreenCaller& call
     }
     if (outcome.error == DomainError::None) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (const StreamEntry* entry = domain_.findStream(outcome.streamId)) {
+        if (const StreamEntry* entry = domain_.read().findStream(outcome.streamId)) {
             if (outStream != nullptr) { *outStream = *entry; }
         }
         if (const StreamCredentials* cred = laneCoord_.findCredentialsLocked(outcome.streamId)) {
@@ -887,11 +886,11 @@ DomainPatchStreamOutcome ScreenService::patchStreamV8(const std::string& callerD
                                                       StreamEntry* outStream, StreamSalt* outSalt,
                                                       ViewerTag* outViewerTag, uint16_t* outPort) {
     DomainPatchStreamOutcome outcome;
-    change([&]() -> DomainEffects {
+    change([&](ScreenDomain& dom) -> DomainEffects {
         const auto devIt = devices_.find(callerDeviceId);
         const DeviceRef callerRef = devIt != devices_.end() ? devIt->second.ref : 0U;
-        outcome = domain_.cmdPatchStream(callerRef, role, streamId, patch,
-                                         laneCoord_.freshStreamIdLocked(domain_), nowUs());
+        outcome = dom.cmdPatchStream(callerRef, role, streamId, patch,
+                                     laneCoord_.freshStreamIdLocked(dom), nowUs());
         if (outcome.error == DomainError::None && patch.sessionMode.has_value() &&
             sessionModeOverride_ != patch.sessionMode) {
             sessionModeOverride_ = patch.sessionMode;
@@ -901,7 +900,7 @@ DomainPatchStreamOutcome ScreenService::patchStreamV8(const std::string& callerD
     });
     if (outcome.error == DomainError::None) {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (const StreamEntry* entry = domain_.findStream(outcome.streamId)) {
+        if (const StreamEntry* entry = domain_.read().findStream(outcome.streamId)) {
             if (outStream != nullptr) { *outStream = *entry; }
         }
         if (const StreamCredentials* cred = laneCoord_.findCredentialsLocked(outcome.streamId)) {
@@ -917,11 +916,11 @@ DomainDeleteStreamOutcome ScreenService::deleteStreamV8(const std::string& calle
                                                         DeviceRole role, uint32_t streamId,
                                                         bool stopApp) {
     DomainDeleteStreamOutcome outcome;
-    change([&]() -> DomainEffects {
+    change([&](ScreenDomain& dom) -> DomainEffects {
         const auto devIt = devices_.find(callerDeviceId);
         const DeviceRef callerRef =
             callerDeviceId.empty() ? 0U : (devIt != devices_.end() ? devIt->second.ref : 0U);
-        outcome = domain_.cmdDeleteStream(callerRef, role, streamId, stopApp, nowUs());
+        outcome = dom.cmdDeleteStream(callerRef, role, streamId, stopApp, nowUs());
         return outcome.effects;
     });
     return outcome;
@@ -930,12 +929,12 @@ DomainDeleteStreamOutcome ScreenService::deleteStreamV8(const std::string& calle
 DomainError ScreenService::setStreamInputPolicy(const std::string& callerDeviceId, DeviceRole role,
                                                 uint32_t streamId, InputControlMode mode) {
     DomainError err = DomainError::None;
-    change([&]() -> DomainEffects {
+    change([&](ScreenDomain& dom) -> DomainEffects {
         const auto devIt = devices_.find(callerDeviceId);
         const DeviceRef callerRef =
             callerDeviceId.empty() ? 0U : (devIt != devices_.end() ? devIt->second.ref : 0U);
         DomainEffects effects;
-        err = domain_.cmdSetInputPolicy(callerRef, role, streamId, mode, effects);
+        err = dom.cmdSetInputPolicy(callerRef, role, streamId, mode, effects);
         return effects;
     });
     return err;
@@ -943,9 +942,9 @@ DomainError ScreenService::setStreamInputPolicy(const std::string& callerDeviceI
 
 DomainError ScreenService::setPanicMuteGuests(DeviceRole role, bool muted) {
     DomainError err = DomainError::None;
-    change([&]() -> DomainEffects {
+    change([&](ScreenDomain& dom) -> DomainEffects {
         DomainEffects effects;
-        err = domain_.cmdSetPanicMute(role, muted, effects);
+        err = dom.cmdSetPanicMute(role, muted, effects);
         return effects;
     });
     return err;
@@ -956,7 +955,7 @@ DomainMultiStreamView ScreenService::streamsRoster(const std::string& callerDevi
     const std::lock_guard<TrackedMutex> lock(mutex_);
     const auto devIt = devices_.find(callerDeviceId);
     const DeviceRef callerRef = devIt != devices_.end() ? devIt->second.ref : 0U;
-    DomainMultiStreamView out = projectStreamsRoster(domain_, callerRef, role);
+    DomainMultiStreamView out = projectStreamsRoster(domain_.read(), callerRef, role);
     enrichMultiStreamView(out, catalog_, castKnown_);
     return out;
 }
@@ -972,114 +971,6 @@ void ScreenService::setSessionModeFromClient(SessionModeKind mode) {
     wake_->notify();
 }
 
-void ScreenService::endCast(const CastEnding& ending) {
-    bool isThere = false;
-    change([&]() -> DomainEffects {
-        isThere = ending.play == castPlay_;
-        if (!isThere) { return {}; }
-        castOverlay_ = cast::StreamOverlayMode::Off;
-        castFailure_ = {castKnown_[ending.device].name, ending.reason, ending.trouble, ending.why};
-        castFailedAt_ = Clock::now();
-        return domain_.onCastFailed(ending.device, ending.reason);
-    });
-    if (!isThere) { return; }
-    const bool isProof = ending.trouble == cast::CastTrouble::NotProven;
-    note(ending.reason == EndReason::Stopped ? LogLevel::INFO : LogLevel::WARN,
-         (isProof ? "The Cast device did not prove that it is one: "
-                  : "The picture on the Cast device ended: ") +
-             ending.why);
-}
-
-// ---- Worker Loop ----
-
-void ScreenService::run() {
-    while (true) {
-        const bool stopping = stopping_.load(std::memory_order_seq_cst);
-        const Questions asked = askedSoFar();
-        const bool needSupport = supportChanged_.exchange(false, std::memory_order_seq_cst);
-        const bool needConfig = configChanged_.exchange(false, std::memory_order_seq_cst);
-        if (needSupport || needConfig) { refreshSupport(); }
-        if (appsChanged_.exchange(false, std::memory_order_seq_cst)) { refreshApps(); }
-        tickBlankConfirm();
-        pictureSupervisor_.get().convergeRestoreDisplays(*this);
-        if (const uint8_t reqMode =
-                clientSessionModeRequested_.exchange(0U, std::memory_order_acq_rel);
-            reqMode != 0U) {
-            const SessionModeKind nextMode =
-                reqMode == 2U ? SessionModeKind::Game
-                              : (reqMode == 3U ? SessionModeKind::Desktop : SessionModeKind::Auto);
-            bool moved = false;
-            {
-                const std::lock_guard<TrackedMutex> lock(mutex_);
-                if (sessionModeOverride_ != nextMode) {
-                    sessionModeOverride_ = nextMode;
-                    epoch_.move();
-                    moved = true;
-                }
-            }
-            if (moved) {
-                sessions_.notifyScreenEpochMoved();
-                notifyChanged();
-            }
-        }
-        if (external_.takeEpochMoved()) { sessions_.notifyScreenEpochMoved(); }
-        if (external_.takeStopRequested()) {
-            std::function<void()> stopExt;
-            {
-                const std::lock_guard<TrackedMutex> lock(mutex_);
-                stopExt = external_.stopCallbackLocked();
-            }
-            if (stopExt) {
-                stopExt();
-            } else {
-                stopExternalMedia();
-            }
-        }
-        change([this] { return domain_.onTick(nowUs()); });
-        runJobs();
-        castSupervisor_.get().convergeMedia(*this);
-        pictureSupervisor_.get().convergeVirtualAcquires(*this);
-        pictureSupervisor_.get().convergePicture(*this);
-        pictureSupervisor_.get().convergeVirtualReleases(*this);
-        audioSupervisor_.get().converge(*this);
-        pictureSupervisor_.get().convergeKeepAwake(*this);
-        castSupervisor_.get().convergeDiscovery(*this);
-        watch();
-        collectClosed();
-        laneCoord_.tellDestinations(mutex_,
-                                    [this](const std::function<void()>& fn) { onPort(fn); });
-        convergeLanes();
-        answerConsent(asked.consent);
-        answerCheck(asked.check);
-        if (stopping && !laneCoord_.lanes().running()) {
-            pictureSupervisor_.get().detachMultiPictures(*this);
-            encodePool_.get().shutdownAll();
-            pictureSupervisor_.get().convergeVirtualReleases(*this);
-            audioSupervisor_.get().detach(*this);
-            return;
-        }
-        wake_->wait(nextLook());
-    }
-}
-
-std::optional<ScreenService::Clock::time_point> ScreenService::nextLook() {
-    const auto now = Clock::now();
-    std::optional<Clock::time_point> next = laneCoord_.nextWakeDeadline(now);
-    const auto by = [&next](Clock::time_point at) { next = next ? std::min(*next, at) : at; };
-    if (const auto dtlsDue = castSupervisor_.get().nextDtlsTimeout()) { by(*dtlsDue); }
-    const std::lock_guard<TrackedMutex> lock(mutex_);
-    if (blanking_.pendingLocked()) {
-        const int64_t remain = blanking_.remainingMsLocked(steadyNowMs());
-        by(now + std::chrono::milliseconds(std::max<int64_t>(remain, 1)));
-    }
-    if (laneCoord_.lanes().liveCount() != 0U || laneCoord_.lanes().hasCast() ||
-        !laneCoord_.credentialsLocked().empty() || external_.hasActiveLocked()) {
-        by(now + LOOK_EVERY);
-    }
-    if (const std::optional<uint64_t> due = domain_.nextDueUs()) {
-        by(startedAt_ + std::chrono::microseconds(*due));
-    }
-    return next;
-}
+void ScreenService::endCast(const CastEnding& ending) { applyCastEnding(ending); }
 
 } // namespace satellite::screen

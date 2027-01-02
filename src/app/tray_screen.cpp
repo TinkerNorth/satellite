@@ -3,9 +3,8 @@
 
 #include "app/screen_service.h"
 #include "core/catalog.h"
+#include "core/file_util.h"
 
-#include <fstream>
-#include <iterator>
 #include <utility>
 
 namespace satellite::tray {
@@ -96,9 +95,8 @@ void TrayScreen::stopEverything() { screen_.stopShowing(); }
 ScreenWords loadScreenWords(const std::string& webDir, const std::vector<std::string>& languages,
                             MenuCase menus) {
     const std::string locale = resolveCatalogLocale(languageList(languages));
-    std::ifstream file(webDir + "/lang/" + locale + ".json", std::ios::binary);
-    const std::string strings{std::istreambuf_iterator<char>(file),
-                              std::istreambuf_iterator<char>()};
+    const std::string strings =
+        satellite::readFileString(satellite::pathFromUtf8(webDir) / "lang" / (locale + ".json"));
     return screenWordsIn(locale, strings, menus);
 }
 

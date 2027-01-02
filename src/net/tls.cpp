@@ -29,8 +29,8 @@ X509Handle certificateIn(std::string_view pem) {
 
 // Whether OpenSSL can serve with the two: both are whole, and they belong together.
 bool isUsable(const OwnFiles::Contents& certAndKey) {
-    const X509Handle cert = certificateIn(certAndKey[0]);
-    const BioHandle bio = reading(certAndKey[1]);
+    const X509Handle cert = certificateIn(certAndKey[0].view());
+    const BioHandle bio = reading(certAndKey[1].view());
     const KeyHandle key(bio ? PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr)
                             : nullptr);
     const bool isPair = cert && key && X509_check_private_key(cert.get(), key.get()) == 1;
@@ -45,18 +45,29 @@ std::string textOf(BIO* bio) {
                                        : std::string();
 }
 
+// Extracts private key bytes straight into a self-wiping SecretText.
+// The owning WipingBioHandle unconditionally wipes the full pre-grown BUF_MEM
+// (`bm->max` bytes) on scope exit across both success and error/exception paths.
+SecretText secretTextOf(BIO* bio) {
+    char* text = nullptr;
+    const long size = BIO_get_mem_data(bio, &text);
+    if (text == nullptr || size <= 0) return {};
+    return {text, static_cast<size_t>(size)};
+}
+
 } // namespace
 
 std::optional<CertificateWithKey> makeCertificate(std::string_view commonName) {
     const auto made = generateSelfSignedX509(SelfSignedKeyKind::Rsa2048, commonName, VALID_DAYS);
     const BioHandle cert(BIO_new(BIO_s_mem()));
-    const BioHandle key(BIO_new(BIO_s_mem()));
+    WipingBioHandle key = makePresizedSecretBio();
     if (!made || !cert || !key || PEM_write_bio_X509(cert.get(), made->cert.get()) != 1 ||
         PEM_write_bio_PrivateKey(key.get(), made->key.get(), nullptr, nullptr, 0, nullptr,
                                  nullptr) != 1) {
         return std::nullopt;
     }
-    CertificateWithKey out{textOf(cert.get()), textOf(key.get())};
+    CertificateWithKey out{textOf(cert.get()), secretTextOf(key.get())};
+    key.reset();
     if (out.certPem.empty() || out.keyPem.empty()) return std::nullopt;
     return out;
 }
@@ -69,12 +80,13 @@ OwnCertificate ownCertificate(const std::filesystem::path& folder, const std::st
     OwnCertificate out;
     out.keptAs = std::move(found.keptAs);
     if (!found.contents.empty()) {
-        out.pair = CertificateWithKey{std::move(found.contents[0]), std::move(found.contents[1])};
+        out.pair =
+            CertificateWithKey{std::string(found.contents[0].view()), std::move(found.contents[1])};
         return out;
     }
     if (!files.isSettled()) return out;
     std::optional<CertificateWithKey> made = makeCertificate(commonName);
-    if (!made || !files.save({made->certPem, made->keyPem})) return out;
+    if (!made || !files.save({SecretText(made->certPem), made->keyPem})) return out;
     out.pair = std::move(made);
     out.isNew = true;
     return out;

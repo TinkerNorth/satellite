@@ -100,6 +100,18 @@ void testItIsOffUntilTheOwnerTurnsItOn() {
     EXPECT(has(textOf("PRIVACY.md"), "It is off until you turn it on."));
 }
 
+void testPrivacyPolicyParityClaims() {
+    TEST("X-18: PRIVACY.md documents symmetric sharedKey and core persisted files");
+    const std::string privacy = textOf("PRIVACY.md");
+    EXPECT(has(privacy, "`sharedKey`"));
+    EXPECT(!has(privacy, "each one's name, its public key"));
+    for (const char* file :
+         {"config.json", "server-cert.pem", "server-key.pem", "machine-id",
+          "gamestream_paired.json", "display_topology_journal.json", "audio_state_journal.json"}) {
+        EXPECT_TELLING(has(privacy, file), file);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -107,5 +119,6 @@ int main() {
         testTheSwitchHasOneName();
         testTheDocumentsNameThePort();
         testItIsOffUntilTheOwnerTurnsItOn();
+        testPrivacyPolicyParityClaims();
     });
 }

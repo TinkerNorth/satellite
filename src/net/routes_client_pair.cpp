@@ -32,13 +32,13 @@ namespace {
 struct PairRequest {
     std::string deviceId;
     std::string deviceName;
-    std::string pin;
-    std::string qrSecret;
+    satellite::SecretText pin;
+    satellite::SecretText qrSecret;
     std::string pakeSuite;
     std::string pakeMsg1;
     std::string pakeSessionId;
-    std::string pakeConfirmClient;
-    std::string clientPin;
+    satellite::SecretText pakeConfirmClient;
+    satellite::SecretText clientPin;
     std::string clientPkHex;
     std::string hmacProof;
     std::string clientIP;
@@ -50,14 +50,18 @@ PairRequest readPairRequest(const Request& req) {
     PairRequest pr;
     pr.deviceId = jsonStr(body, "deviceId");
     pr.deviceName = jsonStr(body, "deviceName");
-    pr.pin = jsonStr(body, "pin");
-    pr.qrSecret = jsonStr(body, "qrSecret");
+    auto takeSecretField = [](const Json& obj, const char* key) {
+        std::string raw = jsonStr(obj, key);
+        return satellite::SecretText::takeAndWipe(raw);
+    };
+    pr.pin = takeSecretField(body, "pin");
+    pr.qrSecret = takeSecretField(body, "qrSecret");
     const Json pake = jsonObject(body, "pake");
     pr.pakeSuite = jsonStr(pake, "suite");
     pr.pakeMsg1 = jsonStr(pake, "msg1");
     pr.pakeSessionId = jsonStr(pake, "pakeSessionId");
-    pr.pakeConfirmClient = jsonStr(pake, "confirmClient");
-    pr.clientPin = jsonStr(body, "clientPin");
+    pr.pakeConfirmClient = takeSecretField(pake, "confirmClient");
+    pr.clientPin = takeSecretField(body, "clientPin");
     pr.clientPkHex = jsonStr(body, "publicKey");
     pr.hmacProof = jsonStr(body, "hmacProof");
     pr.clientIP = req.remote_addr;
@@ -66,11 +70,11 @@ PairRequest readPairRequest(const Request& req) {
 
 bool tryRotateKey(SessionService& svc, const PairRequest& pr, Response& res) {
     PairedDevice dev;
-    uint8_t currentKey[CRYPTO_KEY_SIZE];
+    satellite::SecretArray<CRYPTO_KEY_SIZE> currentKey;
     const bool proven = findPairedDevice(pr.deviceId, dev) &&
-                        hexDecode(dev.sharedKeyHex, currentKey, CRYPTO_KEY_SIZE) &&
-                        verifyHmacProof(currentKey, pr.deviceId, pr.hmacProof);
-    std::string newKeyHex;
+                        hexDecode(dev.sharedKeyHex.view(), currentKey.data(), currentKey.size()) &&
+                        verifyHmacProof(currentKey.data(), pr.deviceId, pr.hmacProof);
+    satellite::SecretText newKeyHex;
     const bool rotated = proven && rotatePairedDeviceKey(pr.deviceId, pr.clientIP, newKeyHex);
     if (!rotated) {
         logMsg(LogLevel::WARN, "pairing",
@@ -83,7 +87,7 @@ bool tryRotateKey(SessionService& svc, const PairRequest& pr, Response& res) {
     JsonOut ok;
     ok["ok"] = true;
     ok["message"] = "key rotated";
-    ok["sharedKey"] = newKeyHex;
+    ok["sharedKey"] = newKeyHex.view();
     ok["protocolVersion"] = pr.protocolVersion;
     replyJson(res, jsonDump(ok));
     return true;
@@ -115,9 +119,9 @@ bool pairWithPake(const RouteServices& services, const PairRequest& pr, Response
         services.certFingerprint != nullptr ? services.certFingerprint() : std::string();
 
     if (isStep2) {
-        std::string sharedKeyHex;
+        satellite::SecretText sharedKeyHex;
         const PinVerifyResult vr =
-            services.pins.confirmPake(pr.pakeSuite, pr.pakeSessionId, pr.pakeConfirmClient,
+            services.pins.confirmPake(pr.pakeSuite, pr.pakeSessionId, pr.pakeConfirmClient.view(),
                                       pr.deviceId, fp, pr.clientIP, sharedKeyHex);
         if (vr.status != PinVerifyStatus::Ok || sharedKeyHex.empty()) {
             logMsg(LogLevel::WARN, "pairing",
@@ -136,7 +140,7 @@ bool pairWithPake(const RouteServices& services, const PairRequest& pr, Response
             return true;
         }
         const DeviceRole assignedRole =
-            upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex);
+            upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex.view());
         services.svc.closeSessionsForDevice(pr.deviceId, CLOSE_REASON_REPLACED);
         logMsg(LogLevel::INFO, "pairing",
                "Paired device via 2-step SPAKE2+: " + pr.deviceId + " (" + pr.clientIP + ")");
@@ -173,30 +177,27 @@ bool pairWithPake(const RouteServices& services, const PairRequest& pr, Response
 bool pairWithQrSecret(SessionService& svc, PinRotation& pins, const PairRequest& pr,
                       Response& res) {
     uint8_t serverPk[32];
-    uint8_t serverSk[32];
-    generateKeyPair(serverPk, serverSk);
+    satellite::SecretArray<32> serverSk;
+    generateKeyPair(serverPk, serverSk.data());
 
-    std::string sharedKeyHex;
+    satellite::SecretText sharedKeyHex;
     const PairingKeyOutcome outcome =
-        resolvePairingSharedKey(pr.clientPkHex, serverPk, serverSk, sharedKeyHex);
+        resolvePairingSharedKey(pr.clientPkHex, serverPk, serverSk.data(), sharedKeyHex);
     if (outcome == PairingKeyOutcome::InvalidClientKey) {
-        sodium_memzero(serverSk, 32);
         replyJson(res, R"({"ok":false,"error":"invalid public key"})");
         return true;
     }
-    const PinVerifyResult vr = pins.verifyQrSecret(pr.qrSecret, pr.clientIP);
+    const PinVerifyResult vr = pins.verifyQrSecret(pr.qrSecret.view(), pr.clientIP);
     if (vr.status != PinVerifyStatus::Ok) {
-        sodium_memzero(serverSk, 32);
         logMsg(LogLevel::WARN, "pairing",
                "Rejected QR pairing from " + pr.deviceId + " (" + pr.clientIP + ")");
         replyPinFailure(vr, res);
         return true;
     }
-    upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex);
+    upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex.view());
     svc.closeSessionsForDevice(pr.deviceId, CLOSE_REASON_REPLACED);
 
     const std::string serverPkHex = hexEncode(serverPk, 32);
-    sodium_memzero(serverSk, 32);
     logMsg(LogLevel::INFO, "pairing",
            "Paired device via QR secret: " + pr.deviceId + " (" + pr.clientIP + ")");
     JsonOut ok;
@@ -205,7 +206,7 @@ bool pairWithQrSecret(SessionService& svc, PinRotation& pins, const PairRequest&
     if (outcome == PairingKeyOutcome::Derived) {
         ok["serverPublicKey"] = serverPkHex;
     } else {
-        ok["sharedKey"] = sharedKeyHex;
+        ok["sharedKey"] = sharedKeyHex.view();
     }
     ok["protocolVersion"] = pr.protocolVersion;
     replyJson(res, jsonDump(ok));
@@ -215,23 +216,21 @@ bool pairWithQrSecret(SessionService& svc, PinRotation& pins, const PairRequest&
 bool pairWithServerPin(SessionService& svc, PinRotation& pins, const PairRequest& pr,
                        Response& res) {
     uint8_t serverPk[32];
-    uint8_t serverSk[32];
-    generateKeyPair(serverPk, serverSk);
+    satellite::SecretArray<32> serverSk;
+    generateKeyPair(serverPk, serverSk.data());
 
-    std::string sharedKeyHex;
+    satellite::SecretText sharedKeyHex;
     const PairingKeyOutcome outcome =
-        resolvePairingSharedKey(pr.clientPkHex, serverPk, serverSk, sharedKeyHex);
+        resolvePairingSharedKey(pr.clientPkHex, serverPk, serverSk.data(), sharedKeyHex);
     if (outcome == PairingKeyOutcome::InvalidClientKey) {
-        sodium_memzero(serverSk, 32);
         logMsg(LogLevel::WARN, "pairing",
                "Rejected pairing: unusable client public key from " + pr.deviceId + " (" +
                    pr.clientIP + ")");
         replyJson(res, R"({"ok":false,"error":"invalid public key"})");
         return true;
     }
-    const PinVerifyResult vr = pins.verifyPin(pr.pin, pr.clientIP);
+    const PinVerifyResult vr = pins.verifyPin(pr.pin.view(), pr.clientIP);
     if (vr.status != PinVerifyStatus::Ok) {
-        sodium_memzero(serverSk, 32);
         if (vr.status == PinVerifyStatus::PinBurned || vr.status == PinVerifyStatus::Backoff) {
             logMsg(LogLevel::WARN, "pairing",
                    "PIN burned / rate-limited for " + pr.clientIP +
@@ -242,11 +241,10 @@ bool pairWithServerPin(SessionService& svc, PinRotation& pins, const PairRequest
         return false;
     }
 
-    upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex);
+    upsertPairedDevice(pr.deviceId, pr.deviceName, pr.clientIP, sharedKeyHex.view());
     svc.closeSessionsForDevice(pr.deviceId, CLOSE_REASON_REPLACED);
 
     const std::string serverPkHex = hexEncode(serverPk, 32);
-    sodium_memzero(serverSk, 32);
     logMsg(LogLevel::INFO, "pairing",
            "Paired device via server PIN: " + pr.deviceId + " (" + pr.clientIP + ")");
     JsonOut ok;
@@ -255,7 +253,7 @@ bool pairWithServerPin(SessionService& svc, PinRotation& pins, const PairRequest
     if (outcome == PairingKeyOutcome::Derived) {
         ok["serverPublicKey"] = serverPkHex;
     } else {
-        ok["sharedKey"] = sharedKeyHex;
+        ok["sharedKey"] = sharedKeyHex.view();
     }
     ok["protocolVersion"] = pr.protocolVersion;
     replyJson(res, jsonDump(ok));
@@ -274,7 +272,7 @@ void registerClientPinRequest(const RouteServices& services, const PairRequest& 
         return;
     }
     int retryAfterSec = 0;
-    if (!trySubmitPairRequest(pr.deviceId, pr.deviceName, pr.clientIP, pr.clientPin,
+    if (!trySubmitPairRequest(pr.deviceId, pr.deviceName, pr.clientIP, pr.clientPin.view(),
                               retryAfterSec)) {
         res.status = 429;
         JsonOut err;
@@ -317,14 +315,14 @@ void pairStatusRoute(SessionService& svc, const Request& req, Response& res) {
         replyJson(res, R"({"ok":false,"error":"missing deviceId"})");
         return;
     }
-    std::string keyHex;
+    satellite::SecretText keyHex;
     const PairRequestState st = pollPairRequest(deviceId, keyHex);
     if (st == PairRequestState::Approved) {
         svc.closeSessionsForDevice(deviceId, CLOSE_REASON_REPLACED);
         JsonOut ok;
         ok["ok"] = true;
         ok["status"] = "approved";
-        ok["sharedKey"] = keyHex;
+        ok["sharedKey"] = keyHex.view();
         replyJson(res, jsonDump(ok));
         return;
     }
@@ -334,15 +332,15 @@ void pairStatusRoute(SessionService& svc, const Request& req, Response& res) {
     replyJson(res, jsonDump(r));
 }
 
-void selfUnpairRoute(SessionService& svc, const Request& req, Response& res) {
+void selfUnpairRoute(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
     if (!clientAuthed(req, res, auth)) return;
 
-    svc.closeSessionsForDevice(auth.deviceId, CLOSE_REASON_UNPAIRED);
-    const bool wasPaired = forgetPairedDevice(auth.deviceId);
+    const UnpairDeviceOutcome outcome =
+        unpairDeviceComplete(services.svc, services.pins, auth.deviceId);
     logMsg(LogLevel::INFO, "pairing",
            "Device self-unpaired: " + auth.deviceId +
-               (wasPaired ? "" : " (record already gone: an admin unpair raced it)"));
+               (outcome.wasPaired ? "" : " (record already gone: an admin unpair raced it)"));
     replyOk(res);
 }
 
@@ -354,8 +352,9 @@ void registerClientPairRoutes(httplib::Server& server, const RouteServices& serv
                 [services](const Request& req, Response& res) { pairRoute(services, req, res); });
     server.Get("/api/pair/status",
                [&svc](const Request& req, Response& res) { pairStatusRoute(svc, req, res); });
-    server.Delete("/api/pair",
-                  [&svc](const Request& req, Response& res) { selfUnpairRoute(svc, req, res); });
+    server.Delete("/api/pair", [services](const Request& req, Response& res) {
+        selfUnpairRoute(services, req, res);
+    });
 }
 
 } // namespace satellite::net::client_routes

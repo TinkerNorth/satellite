@@ -31,13 +31,13 @@ std::string buildPinJson(const RouteServices& services) {
     JsonOut j;
     j["state"] = pinStateName(s.state);
     j["windowOpen"] = s.windowOpen;
-    j["currentPin"] = s.currentPin;
-    j["previousPin"] = s.previousPin;
+    j["currentPin"] = s.currentPin.view();
+    j["previousPin"] = s.previousPin.view();
     j["pinDigits"] = s.pinDigits;
     j["secondsRemaining"] = s.secondsRemaining;
     j["retryAfterSec"] = s.retryAfterSec;
     if (s.windowOpen && !s.qrSecret.empty()) {
-        j["qrSecret"] = s.qrSecret;
+        j["qrSecret"] = s.qrSecret.view();
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         const auto ifaces = enumerateInterfaces(false);
         const int idx = chooseInterface(ifaces, cfg->networkInterface);
@@ -46,8 +46,8 @@ std::string buildPinJson(const RouteServices& services) {
         const std::string fp =
             services.certFingerprint != nullptr ? services.certFingerprint() : std::string();
         const std::string mac = primaryMacAddress(cfg->networkInterface);
-        j["qrUri"] =
-            buildQrPairingUri(hostIp, DEFAULT_CLIENT_PORT, fp, s.qrSecret, ensureMachineId(), mac);
+        j["qrUri"] = buildQrPairingUri(hostIp, DEFAULT_CLIENT_PORT, fp, s.qrSecret.view(),
+                                       ensureMachineId(), mac);
     } else {
         j["qrSecret"] = "";
         j["qrUri"] = "";
@@ -166,18 +166,19 @@ void devicesRoute(SessionService& svc, const Request&, Response& res) {
     replyJson(res, buildDevicesJson(svc));
 }
 
-void unpairDeviceRoute(SessionService& svc, const Request& req, Response& res) {
+void unpairDeviceRoute(const RouteServices& services, const Request& req, Response& res) {
     const std::string deviceId = req.matches[1].str();
-    const int closed = svc.closeSessionsForDevice(deviceId, CLOSE_REASON_UNPAIRED);
-    if (!forgetPairedDevice(deviceId)) {
+    const UnpairDeviceOutcome outcome = unpairDeviceComplete(services.svc, services.pins, deviceId);
+    if (!outcome.wasPaired) {
         replyError(res, 404, "device not paired");
         return;
     }
     logMsg(LogLevel::INFO, "pairing",
-           "Unpaired device " + deviceId + (closed > 0 ? " (live session closed)" : ""));
+           "Unpaired device " + deviceId +
+               (outcome.sessionsClosed > 0 ? " (live session closed)" : ""));
     JsonOut ok;
     ok["ok"] = true;
-    ok["sessionsClosed"] = closed;
+    ok["sessionsClosed"] = outcome.sessionsClosed;
     replyJson(res, jsonDump(ok));
 }
 
@@ -221,8 +222,9 @@ void registerAdminPairingRoutes(httplib::Server& server, const RouteServices& se
     server.Post("/api/pair/respond", pairRespondRoute);
     server.Get("/api/devices",
                [&svc](const Request& req, Response& res) { devicesRoute(svc, req, res); });
-    server.Delete(R"(/api/devices/([^/]+))",
-                  [&svc](const Request& req, Response& res) { unpairDeviceRoute(svc, req, res); });
+    server.Delete(R"(/api/devices/([^/]+))", [services](const Request& req, Response& res) {
+        unpairDeviceRoute(services, req, res);
+    });
     server.Post(R"(/api/paired/([^/]+)/role)", setPairedRoleAdminRoute);
 }
 

@@ -290,6 +290,7 @@ GsHttpResponse GameStreamHttpRouter::handleUnpairHttps(const GsHttpRequest& req,
         return xmlError(403, "Permission denied");
     }
     const bool removed = trustStore_.removeClient(uuidToRemove);
+    if (onUnpair_) { onUnpair_(uuidToRemove); }
     GsHttpResponse resp;
     resp.statusCode = 200;
     resp.contentType = "application/xml";
@@ -354,17 +355,26 @@ GsHttpResponse GameStreamHttpRouter::handleLaunchOrResume(const GsHttpRequest& r
                                       : "Permission denied: launch apps");
     }
 
-    const auto riKeyBytes = fromHex(req.param("rikey"));
-    if (!riKeyBytes || riKeyBytes->size() != 16U) { return xmlError(400, "Missing or bad rikey"); }
+    auto riKeyBytes = fromHex(req.param("rikey"));
+    if (!riKeyBytes || riKeyBytes->size() != 16U) {
+        if (riKeyBytes && !riKeyBytes->empty()) {
+            secureWipe(riKeyBytes->data(), riKeyBytes->size());
+        }
+        return xmlError(400, "Missing or bad rikey");
+    }
 
     LaunchRequest launch;
     launch.resume = isResume;
     launch.appId = parseU32(req.param("appid")).value_or(0U);
-    if (!isResume && launch.appId == 0U) { return xmlError(400, "Missing appid"); }
+    if (!isResume && launch.appId == 0U) {
+        secureWipe(riKeyBytes->data(), riKeyBytes->size());
+        return xmlError(400, "Missing appid");
+    }
     launch.clientUuid = caller.uuid;
     launch.clientName = req.param("clientName").empty() ? caller.name : req.param("clientName");
     launch.clientPermissions = caller.permissions;
     std::memcpy(launch.riKey.data(), riKeyBytes->data(), 16U);
+    secureWipe(riKeyBytes->data(), riKeyBytes->size());
     launch.riKeyId = parseU32(req.param("rikeyid")).value_or(0U);
     parseModeString(req.param("mode"), launch.width, launch.height, launch.fps);
     launch.refreshRateX100 = parseU32(req.param("refreshRateX100")).value_or(launch.fps * 100U);
@@ -379,10 +389,22 @@ GsHttpResponse GameStreamHttpRouter::handleLaunchOrResume(const GsHttpRequest& r
     launch.doubleRefresh = parseBoolFlag(req.param("double_refresh"), false);
     launch.scaleFactor = parseU32(req.param("scaleFactor")).value_or(100U);
 
-    if (mediaBridge_ != nullptr && !mediaBridge_->startSession(launch)) {
-        return xmlError(500, "Failed to start streaming session");
+    if (onLaunch_) {
+        const LaunchCallbackResult decision = onLaunch_(ActiveSessionLaunchEvent{launch, caller});
+        if (decision == LaunchCallbackResult::Unauthorized) {
+            return xmlError(401, "Client certificate not paired");
+        }
+        if (decision != LaunchCallbackResult::Ok) {
+            return xmlError(500, "Failed to start streaming session");
+        }
+    } else {
+        if (!trustStore_.findByUuid(caller.uuid).has_value()) {
+            return xmlError(401, "Client certificate not paired");
+        }
+        if (mediaBridge_ != nullptr && !mediaBridge_->startSession(launch)) {
+            return xmlError(500, "Failed to start streaming session");
+        }
     }
-    if (onLaunch_) { onLaunch_(ActiveSessionLaunchEvent{launch, caller}); }
 
     HostIdentity id;
     {

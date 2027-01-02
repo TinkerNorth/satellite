@@ -141,33 +141,39 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     return pairing.handlePairChallengeMtls(client.fp, client.uuid);
 }
 
-void testDestructionWipesOpenWindows() {
-    TEST("~GameStreamPairing: open windows' secrets are wiped from the memory it leaves");
-    GameStreamTrustStore store;
-    alignas(GameStreamPairing) std::array<unsigned char, sizeof(GameStreamPairing)> memory{};
-    auto* const pairing = new (memory.data()) GameStreamPairing(store);
-    EXPECT(pairing->openPinWindow("4821736") && pairing->openOtpWindow("9054127", "correct-horse"));
-    // Each without its first character, which the string's own destructor may clear.
-    const auto held = [&memory] {
-        int found = 0;
-        for (const std::string_view secret : {"821736", "054127", "orrect-horse"}) {
-            const auto at = std::search(memory.begin(), memory.end(), secret.begin(), secret.end());
-            found += at != memory.end() ? 1 : 0;
-        }
-        return found;
-    };
-    EXPECT_EQ(held(), 3);
-    // Called where the compiler cannot look inside, or it may take the memory for dead.
-    void (*volatile const destroy)(GameStreamPairing*) = [](GameStreamPairing* gone) {
-        gone->~GameStreamPairing();
-    };
-    destroy(pairing);
-    EXPECT_EQ(held(), 0);
-}
-
 using satellite::test::GivenBackMemory;
 
-std::string_view textOf(const std::array<uint8_t, 16>& secret) {
+void testDestructionWipesOpenWindows() {
+    TEST("~GameStreamPairing: open windows' secrets leave no SSO residue and are wiped on free");
+    for (const std::string_view watchedSecret : {"4821736", "9054127", "correct-horse"}) {
+        GameStreamTrustStore store;
+        alignas(GameStreamPairing) std::array<unsigned char, sizeof(GameStreamPairing)> memory{};
+        auto* const pairing = new (memory.data()) GameStreamPairing(store);
+        EXPECT(pairing->openPinWindow("4821736") &&
+               pairing->openOtpWindow("9054127", "correct-horse"));
+        const auto held = [&memory] {
+            int found = 0;
+            for (const std::string_view secret : {"821736", "054127", "orrect-horse"}) {
+                const auto at =
+                    std::search(memory.begin(), memory.end(), secret.begin(), secret.end());
+                found += at != memory.end() ? 1 : 0;
+            }
+            return found;
+        };
+        // SecretText never uses SSO, so zero secret bytes sit inside the object footprint.
+        EXPECT_EQ(held(), 0);
+        const GivenBackMemory watched(watchedSecret);
+        // Called where the compiler cannot look inside, or it may take the memory for dead.
+        void (*volatile const destroy)(GameStreamPairing*) = [](GameStreamPairing* gone) {
+            gone->~GameStreamPairing();
+        };
+        destroy(pairing);
+        EXPECT_EQ(held(), 0);
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+}
+
+std::string_view textOf(std::span<const uint8_t> secret) {
     return {reinterpret_cast<const char*>(secret.data()), secret.size()};
 }
 
@@ -199,7 +205,7 @@ void testDestructionWipesAPairingThatIsHalfway() {
         EXPECT(
             runFivePhaseClient(*pairing, client, "192.168.1.50", "4821", false, &secret).status ==
             PairStatus::Ok);
-        const GivenBackMemory watched(textOf(isTheKey ? key : secret));
+        const GivenBackMemory watched(textOf(isTheKey ? key.raw() : secret));
         pairing.reset();
         EXPECT_EQ(watched.blocksWithTheSecret(), 0);
     }
@@ -248,6 +254,78 @@ void testOtpSignedByAnother() {
     EXPECT(reply.status == PairStatus::PinBurned);
     EXPECT(!pairing.isOtpWindowOpen());
     EXPECT_EQ(store.clientCount(), size_t{0});
+}
+
+void testDerivationWipesSecretInputs() {
+    TEST("SAT-21: derivePairingKey wipes PIN buffer before freeing heap memory");
+    {
+        const std::string pin = "PinCanary-9876543210-Secret";
+        const GivenBackMemory watched(pin);
+        const auto key = GameStreamPairing::derivePairingKey(clientSalt(), pin);
+        EXPECT_EQ(key.size(), size_t{16});
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+
+    TEST("SAT-21: deriveApolloOtpProof wipes OTP PIN and passphrase buffers before freeing memory");
+    const std::string otpPin = "OtpPinCanary-11223344";
+    const std::string passphrase = "ApolloPassphraseCanary-CorrectHorseBatteryStaple";
+    for (const std::string_view secret : {std::string_view(otpPin), std::string_view(passphrase)}) {
+        const GivenBackMemory watched(secret);
+        const auto proof =
+            GameStreamPairing::deriveApolloOtpProof(otpPin, passphrase, clientSalt());
+        EXPECT_EQ(proof.size(), size_t{32});
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+}
+
+void testForgetClientPurgesAndWipesPendingSessions() {
+    TEST("X-18: GameStreamPairing::forgetClient purges and wipes pending phases 1..4");
+    GameStreamTrustStore store;
+    EXPECT(store.initialize());
+    GameStreamPairing pairing(store);
+    const TestClientCreds victim = makeClient("uuid-forget-me", "OldTV");
+    const TestClientCreds keeper = makeClient("uuid-keep-me", "NewTV");
+    EXPECT(pairing.openPinWindow("4821"));
+    const auto key = GameStreamPairing::derivePairingKey(clientSalt(), "4821");
+
+    // Advance victim to Phase 3 (AES key + server secret live in pendingByUniqueId_).
+    std::array<uint8_t, 16> srvSecret{};
+    EXPECT(runFivePhaseClient(pairing, victim, "192.168.1.50", "4821", false, &srvSecret).status ==
+           PairStatus::Ok);
+    // Advance keeper to Phase 1 (also in pendingByUniqueId_).
+    const std::string keeperCertHex = toHexUpper(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(keeper.id.certPem.data()), keeper.id.certPem.size()));
+    EXPECT(pairing
+               .handleGetServerCert("192.168.1.51", keeper.uuid, keeper.name,
+                                    toHexUpper(clientSalt()), keeperCertHex)
+               .status == PairStatus::Ok);
+
+    {
+        const GivenBackMemory watched(textOf(key));
+        EXPECT_EQ(pairing.forgetClient(victim.uuid), size_t{1});
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+    EXPECT_EQ(pairing.forgetClient(victim.uuid), size_t{0});
+    EXPECT(!store.findByUuid(victim.uuid).has_value());
+    // Keeper's pending session was untouched.
+    EXPECT_EQ(pairing.forgetClient(keeper.uuid), size_t{1});
+
+    // Also test Phase-4 staged entry in phase4ReadyByFingerprint_ (cannot complete Phase-5 mTLS
+    // once forgotten).
+    EXPECT(pairing.openPinWindow("4821"));
+    std::array<uint8_t, 16> clientSecret{};
+    for (size_t i = 0U; i < 16U; ++i) { clientSecret[i] = static_cast<uint8_t>(0x80U + i); }
+    EXPECT(runFivePhaseClient(pairing, victim, "192.168.1.50", "4821", false, &srvSecret).status ==
+           PairStatus::Ok);
+    const auto sig = signRsaSha256(victim.id.keyPem, clientSecret);
+    EXPECT(sig.has_value());
+    std::vector<uint8_t> secretAndSig(clientSecret.begin(), clientSecret.end());
+    if (sig) { secretAndSig.insert(secretAndSig.end(), sig->begin(), sig->end()); }
+    EXPECT(pairing.handleClientPairingSecret("192.168.1.50", victim.uuid, toHexUpper(secretAndSig))
+               .status == PairStatus::Ok);
+    EXPECT_EQ(pairing.forgetClient(victim.uuid), size_t{1});
+    EXPECT(pairing.handlePairChallengeMtls(victim.fp, victim.uuid).status != PairStatus::Ok);
+    EXPECT(!store.findByUuid(victim.uuid).has_value());
 }
 
 } // namespace
@@ -392,5 +470,7 @@ int main() {
         testDestructionWipesAPairingThatIsHalfway();
         testLockedOutAtEveryStep();
         testOtpSignedByAnother();
+        testDerivationWipesSecretInputs();
+        testForgetClientPurgesAndWipesPendingSessions();
     });
 }

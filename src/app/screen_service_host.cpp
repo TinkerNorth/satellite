@@ -59,29 +59,30 @@ ScreenPut ScreenService::resolveLocked(const ScreenRequest& request) const {
     return write;
 }
 
-DomainEffects ScreenService::endSessionLocked(const EndedSession& session, SessionEnding how) {
+DomainEffects ScreenService::endSessionLocked(ScreenDomain& dom, const EndedSession& session,
+                                              SessionEnding how) {
     const auto known = devices_.find(session.deviceId);
     if (known == devices_.end() || known->second.grant > session.grant) { return {}; }
     const DeviceRef ref = known->second.ref;
 
     switch (how) {
     case SessionEnding::Shutdown:
-        return domain_.onSessionEnded(ref, EndReason::Shutdown);
+        return dom.onSessionEnded(ref, EndReason::Shutdown);
     case SessionEnding::Closed:
     case SessionEnding::TimedOut:
-        return domain_.onSessionEnded(ref, EndReason::SessionClosed);
+        return dom.onSessionEnded(ref, EndReason::SessionClosed);
     case SessionEnding::Kicked:
-        return domain_.onDeviceRemoved(ref);
+        return dom.onDeviceRemoved(ref);
     case SessionEnding::Unpaired: {
-        const DomainEffects effects = domain_.onDeviceRemoved(ref);
-        domain_.forgetDevice(ref);
+        const DomainEffects effects = dom.onDeviceRemoved(ref);
+        dom.forgetDevice(ref);
         crypto_.secureZero(known->second.laneInfo.pairingKey.data(),
                            known->second.laneInfo.pairingKey.size());
         devices_.erase(known);
         return effects;
     }
     }
-    return domain_.onSessionEnded(ref, EndReason::SessionClosed);
+    return dom.onSessionEnded(ref, EndReason::SessionClosed);
 }
 
 void ScreenService::applyAppEffectLocked(const DomainEffect& effect) {
@@ -89,16 +90,17 @@ void ScreenService::applyAppEffectLocked(const DomainEffect& effect) {
     job.app = effect.app;
     job.appId = catalog_.entryLocked(effect.app).id;
     job.force = effect.force;
+    auto& jobQueue = activeRound() != nullptr ? activeRound()->jobs : jobs_;
     if (effect.kind == DomainEffectKind::StartApp) {
         job.kind = Job::Kind::StartApp;
-        if (const StreamEntry* castStream = domain_.findAnyCastStream();
+        if (const StreamEntry* castStream = domain_.read().findAnyCastStream();
             castStream != nullptr && effect.app != DESKTOP_APP) {
             Job prep;
             prep.kind = Job::Kind::PrepareCastApp;
             prep.cast = castStream->castRef;
             prep.launchAppEntry = catalog_.entryLocked(effect.app);
             prep.hasLaunchAppEntry = true;
-            jobs_.push_back(std::move(prep));
+            jobQueue.push_back(std::move(prep));
         }
     } else if (effect.kind == DomainEffectKind::BringAppForward) {
         job.kind = Job::Kind::BringAppForward;
@@ -109,7 +111,7 @@ void ScreenService::applyAppEffectLocked(const DomainEffect& effect) {
     } else {
         return;
     }
-    jobs_.push_back(std::move(job));
+    jobQueue.push_back(std::move(job));
 }
 
 void ScreenService::applyCastEffectLocked(const DomainEffect& effect) {
@@ -126,7 +128,7 @@ void ScreenService::applyCastEffectLocked(const DomainEffect& effect) {
         castFailure_.reset();
         job.kind = Job::Kind::StartCast;
         job.castPlay = castPlay_;
-        if (const std::optional<AppRef> curApp = domain_.currentApp();
+        if (const std::optional<AppRef> curApp = domain_.read().currentApp();
             curApp && *curApp != DESKTOP_APP) {
             job.launchAppEntry = catalog_.entryLocked(*curApp);
             job.hasLaunchAppEntry = true;
@@ -150,12 +152,18 @@ void ScreenService::applyCastEffectLocked(const DomainEffect& effect) {
     } else {
         return;
     }
-    jobs_.push_back(std::move(job));
+    auto& jobQueue = activeRound() != nullptr ? activeRound()->jobs : jobs_;
+    jobQueue.push_back(std::move(job));
 }
 
 void ScreenService::applyVirtualDisplayEffectLocked(const DomainEffect& effect) {
+    RoundInputs* const round = activeRound();
     if (effect.kind == DomainEffectKind::RestorePhysicalMonitors) {
-        blanking_.requestRestore();
+        if (round != nullptr) {
+            round->restoreDisplaysRequested = true;
+        } else {
+            blanking_.requestRestoreLocked();
+        }
         return;
     }
     if (effect.kind == DomainEffectKind::AcquireVirtualDisplay) {
@@ -166,20 +174,23 @@ void ScreenService::applyVirtualDisplayEffectLocked(const DomainEffect& effect) 
         vspec.mode.hdr10 = effect.virtualHdr10;
         vspec.hdr10 = effect.virtualHdr10;
         vspec.wideColor = effect.virtualHdr10;
-        if (const DisplaySourceState* disp = domain_.findDisplay(effect.displaySourceId)) {
+        if (const DisplaySourceState* disp = domain_.read().findDisplay(effect.displaySourceId)) {
             vspec.label = disp->label;
         } else {
             vspec.label = "Virtual Display";
         }
-        if (const StreamEntry* entry = domain_.findStream(effect.streamId)) {
+        if (const StreamEntry* entry = domain_.read().findStream(effect.streamId)) {
             vspec.clientIdentitySlot = deriveClientIdentitySlot("satellite", entry->ownerDeviceId);
         }
-        pendingVirtualAcquires_.push_back(
+        auto& acqQueue = round != nullptr ? round->pendingVirtualAcquires : pendingVirtualAcquires_;
+        acqQueue.push_back(
             PendingVirtualAcquire{effect.streamId, effect.displaySourceId, std::move(vspec)});
         return;
     }
     if (effect.kind == DomainEffectKind::ReleaseVirtualDisplay && effect.virtualLeaseId != 0ULL) {
-        pendingVirtualLeaseReleases_.push_back(effect.virtualLeaseId);
+        auto& relQueue =
+            round != nullptr ? round->pendingVirtualLeaseReleases : pendingVirtualLeaseReleases_;
+        relQueue.push_back(effect.virtualLeaseId);
     }
 }
 
@@ -213,7 +224,7 @@ void ScreenService::applyDomainEffectsLocked(const DomainEffects& effects) {
 
 void ScreenService::collectSessionPolicySyncsLocked(
     std::vector<PendingSessionPolicySync>& out) const {
-    for (const ManagedStream& ms : domain_.managedStreams()) {
+    for (const ManagedStream& ms : domain_.read().managedStreams()) {
         const StreamEntry& s = ms.entry;
         if (s.transport != StreamTransport::NativeUdp || s.ownerDeviceId.empty()) { continue; }
         out.push_back(PendingSessionPolicySync{
@@ -245,14 +256,13 @@ void ScreenService::tickBlankConfirm() {
          "Physical monitor blanking was not confirmed within the timeout; restoring displays");
     const auto res = PhysicalBlankingCoordinator::runRestoreOffLock(
         ports_.picture, topologyPort(), [this](const std::function<void()>& fn) { onPort(fn); });
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        physicalMonitorsBlanked_ = res.stillBlanked;
-        domain_.onPhysicalMonitorsBlankedChanged(physicalMonitorsBlanked_);
-    }
+    const bool moved = change([&](ScreenDomain& dom) -> DomainEffects {
+        dom.onPhysicalMonitorsBlankedChanged(res.stillBlanked);
+        return {};
+    });
     if (settings_.onBlankMonitorsRolledBack) { settings_.onBlankMonitorsRolledBack(); }
     configChanged_.store(true, std::memory_order_seq_cst);
-    notifyChanged();
+    if (!moved) { notifyChanged(); }
 }
 
 ScreenService::HostSupport ScreenService::refreshSupport() {
@@ -287,7 +297,7 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         note(LogLevel::WARN,
              "The PC's sound cannot be taken now (" + std::to_string(sound.code) + ")");
     }
-    change([&] {
+    change([&](ScreenDomain& dom) -> DomainEffects {
         const uint8_t liveCaptured =
             sound.capturedChannels > 0U ? sound.capturedChannels : uint8_t{2U};
         const uint8_t hostMaxCh =
@@ -295,10 +305,9 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
                 ? sound.maxChannels
                 : (sound.virtualSinkSupported ? static_cast<uint8_t>(PC_SOUND_MAX_CHANNELS)
                                               : liveCaptured);
-        return domain_.onHostSoundAvailabilityChanged(soundFault == MediaFault::None, hostMaxCh,
-                                                      liveCaptured);
-    });
-    change([&]() -> DomainEffects {
+        DomainEffects effects = dom.onHostSoundAvailabilityChanged(soundFault == MediaFault::None,
+                                                                   hostMaxCh, liveCaptured);
+
         if (pictureReason_.load(std::memory_order_seq_cst) != picture.reason) {
             pictureFailure_.store(PictureReason::None, std::memory_order_seq_cst);
         }
@@ -321,7 +330,7 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
         displays_ = picture.displays;
         hdr10Supported_ = picture.hdr10Supported || picture.screen.hdr10;
         blankPhysicalSupported_ = picture.blankPhysicalSupported || topoBlankSupported;
-        physicalMonitorsBlanked_ = picture.physicalMonitorsBlanked || topoBlanked;
+        dom.onPhysicalMonitorsBlankedChanged(picture.physicalMonitorsBlanked || topoBlanked);
         soundVirtualSinkSupported_ = sound.virtualSinkSupported;
         soundVirtualSinkAvailable_ = sound.virtualSinkAvailable;
         soundMuteBreaksLoopback_ = sound.muteBreaksLoopback;
@@ -342,26 +351,29 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
                                ? CaptureStrategy::Virtual
                                : CaptureStrategy::Mirror;
         if (!ready) {
-            domain_.setCapabilities(buildHostCapabilitiesState(
-                capIn, displayDecision_, soundDecision_, domain_.capabilities()));
-            domain_.syncPhysicalDisplays(displays_);
-            return {};
+            dom.setCapabilities(buildHostCapabilitiesState(capIn, displayDecision_, soundDecision_,
+                                                           dom.capabilities()));
+            dom.syncPhysicalDisplays(displays_);
+            return effects;
         }
         hostScreen_ = effectiveHostScreenFor(capIn, displayDecision_.active);
         const CapabilityResolverInputs capAfter = capabilityInputsLocked();
-        domain_.setCapabilities(buildHostCapabilitiesState(capAfter, displayDecision_,
-                                                           soundDecision_, domain_.capabilities()));
-        domain_.syncPhysicalDisplays(displays_);
+        dom.setCapabilities(buildHostCapabilitiesState(capAfter, displayDecision_, soundDecision_,
+                                                       dom.capabilities()));
+        dom.syncPhysicalDisplays(displays_);
         const HostScreen physHost =
             effectiveHostScreenFor(capAfter, DisplayStrategy::PhysicalMirror);
         const DisplayStrategy virtStrat = virtualDisplayDriver_.inDriverEncode
                                               ? DisplayStrategy::VirtualDriverEncode
                                               : DisplayStrategy::VirtualCapture;
         const HostScreen virtHost = effectiveHostScreenFor(capAfter, virtStrat);
-        return domain_.onHostScreenChanged(physHost, virtHost,
-                                           laneCoord_.freshStreamIdLocked(domain_));
+        DomainEffects screenEffects =
+            dom.onHostScreenChanged(physHost, virtHost, laneCoord_.freshStreamIdLocked(dom));
+        effects.insert(effects.end(), std::make_move_iterator(screenEffects.begin()),
+                       std::make_move_iterator(screenEffects.end()));
+        return effects;
     });
-    if (worker_.joinable()) {
+    if (worker_.joinable() || activeRound() != nullptr) {
         castSupervisor_.get().onHostScreenRefreshed(*this, picture.screen, ready);
     }
     if (mediaSupport() != was) {
@@ -385,10 +397,10 @@ void ScreenService::refreshApps() {
                                  ? static_cast<uint64_t>(waits_.launcherHandoffGrace.count())
                                  : 0ULL;
     size_t leftOut = 0U;
-    change([&] {
+    change([&](ScreenDomain& dom) {
         auto commit = catalog_.commitRefreshLocked(std::move(found), fullLib,
                                                    onGameExitOverride_.value_or(settingsOnGameExit),
-                                                   graceUs, domain_);
+                                                   graceUs, dom);
         leftOut = commit.leftOut;
         return std::move(commit.effects);
     });
@@ -398,75 +410,14 @@ void ScreenService::refreshApps() {
     }
 }
 
-void ScreenService::runJobs() {
-    std::vector<Job> jobs;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        jobs.swap(jobs_);
-    }
-    auto& castSup = castSupervisor_.get();
-    for (const Job& job : jobs) {
-        if (job.kind == Job::Kind::SetCastOverlay) {
-            onPort([&] { ports_.cast.setOverlay(job.cast, job.overlay); });
-        } else if (job.kind == Job::Kind::PrepareCastApp && job.hasLaunchAppEntry) {
-            const cast::LaunchAppInfo info = castSup.buildLaunchAppInfo(*this, job.launchAppEntry);
-            onPort([&] { ports_.cast.prepareApp(job.cast, info); });
-        } else if (job.kind == Job::Kind::SendCastNotice) {
-            onPort([&] {
-                ports_.cast.sendNotice(job.cast, job.noticeKind, job.noticeText,
-                                       job.noticeDurationMs, job.viewerCount);
-            });
-        } else if (job.kind == Job::Kind::StartApp) {
-            const std::optional<int64_t> failed =
-                onPort([&] { return ports_.apps.start(job.appId); });
-            if (failed) {
-                note(LogLevel::WARN,
-                     "An app could not be started (" + std::to_string(*failed) + ")");
-                if (job.app != DESKTOP_APP) {
-                    change([&] { return domain_.onAppStartFailed(job.app); });
-                }
-            }
-        } else if (job.kind == Job::Kind::BringAppForward) {
-            onPort([&] { ports_.apps.bringForward(job.appId); });
-        } else if (job.kind == Job::Kind::AskAppToClose) {
-            const AppCloseAttempt attempt =
-                onPort([&] { return ports_.apps.askToClose(job.appId, job.force); });
-            if (attempt == AppCloseAttempt::Refused) {
-                change([&] { return domain_.onAppCloseRefused(job.app); });
-            } else if (attempt == AppCloseAttempt::AlreadyStopped) {
-                refreshApps();
-            }
-        } else if (job.kind == Job::Kind::CancelAppStart) {
-            onPort([&] { ports_.apps.cancelStart(job.appId, job.force); });
-        } else if (job.kind == Job::Kind::StartCast) {
-            std::optional<cast::LaunchAppInfo> launchInfo;
-            if (job.hasLaunchAppEntry) {
-                launchInfo = castSup.buildLaunchAppInfo(*this, job.launchAppEntry);
-            }
-            const bool hostSoundOk =
-                soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
-            onPort([&] {
-                ports_.cast.startWith(job.cast, job.castPlay, job.sound, job.overlay,
-                                      job.captureStrategy, hostSoundOk, launchInfo,
-                                      job.viewerCount);
-            });
-        } else if (job.kind == Job::Kind::SetCastSound) {
-            onPort([&] { ports_.cast.setSound(job.cast, job.sound); });
-        } else if (job.kind == Job::Kind::StopCast) {
-            if (castSup.activeCast() && castSup.activeCast()->device == job.cast) {
-                castSup.dropActiveMedia(*this, true);
-            }
-            onPort([&] { ports_.cast.stop(job.cast, job.reason); });
-        }
-    }
-}
-
 void ScreenService::convergeLanes() {
-    const bool wanted = !stopping_.load(std::memory_order_seq_cst) && settings_.allowed() &&
+    const bool wanted = !isStopping() && settings_.allowed() &&
                         pictureReason_.load(std::memory_order_seq_cst) == PictureReason::None;
     const bool portFlipped = laneCoord_.convergeLanes(
         wanted, settings_.port(), mutex_,
-        [this] { change([this] { return domain_.cmdStopEverywhere(EndReason::Stopped); }); },
+        [this] {
+            change([](ScreenDomain& dom) { return dom.cmdStopEverywhere(EndReason::Stopped); });
+        },
         [this] {
             pictureSupervisor_.get().detachPicture(*this);
             pictureSupervisor_.get().detachMultiPictures(*this);
@@ -489,9 +440,9 @@ void ScreenService::collectClosed() {
         }
     }
     for (const ScreenLanes::Closed& lane : unasked) {
-        change([&] {
+        change([&](ScreenDomain& dom) {
             laneCoord_.eraseCredentialsLocked(lane.streamId);
-            return domain_.onStreamFailed(lane.streamId, lane.reason);
+            return dom.onStreamFailed(lane.streamId, lane.reason);
         });
     }
     if (!unasked.empty()) {
@@ -533,10 +484,10 @@ void ScreenService::failSound(SoundReason reason, int64_t code, const std::strin
 }
 
 void ScreenService::takeSoundAway(SoundReason reason, const std::string& detail) {
-    change([&] {
+    change([&](ScreenDomain& dom) {
         soundUnavailable_ = detail;
         soundFailure_.store(reason, std::memory_order_seq_cst);
-        return domain_.onSoundFailed();
+        return dom.onSoundFailed();
     });
     sessions_.notifyScreenPolicyChanged();
 }
@@ -545,18 +496,18 @@ void ScreenService::giveSoundBack() {
     if (soundFailure_.exchange(SoundReason::None, std::memory_order_seq_cst) == SoundReason::None) {
         return;
     }
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
+    change([this](ScreenDomain& dom) -> DomainEffects {
         soundUnavailable_.clear();
-        domain_.capabilitiesMut().hostSoundAvailable =
-            soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
-    }
+        dom.setHostSoundAvailable(soundReason_.load(std::memory_order_seq_cst) ==
+                                  SoundReason::None);
+        return {};
+    });
     sessions_.notifyScreenPolicyChanged();
 }
 
 void ScreenService::failStream(uint32_t stream, EndReason reason, const std::string& why) {
     note(LogLevel::ERR, "Stream " + std::to_string(stream) + ": " + why);
-    change([&] { return domain_.onStreamFailed(stream, reason); });
+    change([&](ScreenDomain& dom) { return dom.onStreamFailed(stream, reason); });
     supportChanged_.store(true, std::memory_order_seq_cst);
     wake_->notify();
 }
@@ -565,11 +516,11 @@ void ScreenService::failCast(EndReason reason, const std::string& why) {
     CastRef device = 0U;
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        if (const StreamEntry* cs = domain_.findAnyCastStream()) { device = cs->castRef; }
+        if (const StreamEntry* cs = domain_.read().findAnyCastStream()) { device = cs->castRef; }
     }
     if (device == 0U) { return; }
     note(LogLevel::ERR, "Cast media failed: " + why);
-    change([&] { return domain_.onCastFailed(device, reason); });
+    change([&](ScreenDomain& dom) { return dom.onCastFailed(device, reason); });
     supportChanged_.store(true, std::memory_order_seq_cst);
     wake_->notify();
 }
@@ -587,13 +538,8 @@ void ScreenService::watch() {
         }
     }
     for (const uint32_t id : homeless) {
-        change([&] { return domain_.onStreamFailed(id, EndReason::EncoderFailed); });
+        change([&](ScreenDomain& dom) { return dom.onStreamFailed(id, EndReason::EncoderFailed); });
     }
-}
-
-ScreenService::Questions ScreenService::askedSoFar() {
-    const std::lock_guard<TrackedMutex> lock(mutex_);
-    return asked_;
 }
 
 void ScreenService::answerConsent(const std::shared_ptr<std::promise<void>>& asked) {
@@ -606,7 +552,7 @@ void ScreenService::answerConsent(const std::shared_ptr<std::promise<void>>& ask
     refreshSupport();
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        asked_.consent.reset();
+        if (asked_.consent == asked) { asked_.consent.reset(); }
     }
     asked->set_value();
 }
@@ -616,7 +562,7 @@ void ScreenService::answerCheck(const std::shared_ptr<std::promise<ScreenCheck>>
     const ScreenCheck answer = selfCheckRunner_.get().runCheck(*this);
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        asked_.check.reset();
+        if (asked_.check == asked) { asked_.check.reset(); }
     }
     asked->set_value(answer);
 }
@@ -629,7 +575,7 @@ AudioConvergenceSnapshot ScreenService::snapshotAudioConvergence() {
     AudioConvergenceSnapshot snap;
     snap.soundHealthy = soundReason_.load(std::memory_order_seq_cst) == SoundReason::None &&
                         soundFailure_.load(std::memory_order_seq_cst) == SoundReason::None;
-    snap.stopping = stopping_.load(std::memory_order_seq_cst);
+    snap.stopping = isStopping();
     snap.configuredStrategy = configuredSoundStrategy();
     snap.effectiveStrategy = snap.configuredStrategy;
     if (!snap.soundHealthy || snap.stopping) { return snap; }
@@ -638,13 +584,14 @@ AudioConvergenceSnapshot ScreenService::snapshotAudioConvergence() {
     const auto& activeCast = castSupervisor_.get().activeCast();
     {
         const std::lock_guard<TrackedMutex> lock(mutex_);
-        snap.plan = domain_.convergencePlan();
+        const ScreenDomain& dom = domain_.read();
+        snap.plan = dom.convergencePlan();
 
         if (activeCast && activeCast->srtpReady && activeCast->hasAudio &&
             activeCast->soundWanted) {
             if (CastLane* cast = laneCoord_.lanes().cast()) {
                 AudioRouteMode castRoute = AudioRouteMode::WithStream;
-                if (const StreamEntry* cs = domain_.findCastStream(activeCast->device)) {
+                if (const StreamEntry* cs = dom.findCastStream(activeCast->device)) {
                     castRoute = cs->audioRoute;
                 }
                 if (castRoute == AudioRouteMode::Both) { snap.anyRouteBoth = true; }
@@ -655,7 +602,7 @@ AudioConvergenceSnapshot ScreenService::snapshotAudioConvergence() {
                                                        0U, &cast->sound});
             }
         }
-        for (const ManagedStream& ms : domain_.managedStreams()) {
+        for (const ManagedStream& ms : dom.managedStreams()) {
             const StreamEntry& entry = ms.entry;
             if (entry.transport != StreamTransport::NativeUdp) { continue; }
             ScreenLane* lane = laneCoord_.lanes().find(entry.streamId);
@@ -714,10 +661,10 @@ void ScreenService::onExternalAudioDetached() {
 
 void ScreenService::updateAudioRuntimeState(uint8_t capturedChannels, bool audioRecovering,
                                             bool soundStrategyLocked) {
-    const std::lock_guard<TrackedMutex> lock(mutex_);
-    domain_.capabilitiesMut().capturedAudioChannels = capturedChannels;
-    domain_.capabilitiesMut().audioRecovering = audioRecovering;
-    domain_.capabilitiesMut().soundStrategyLocked = soundStrategyLocked;
+    change([&](ScreenDomain& dom) -> DomainEffects {
+        dom.setAudioRuntimeState(capturedChannels, audioRecovering, soundStrategyLocked);
+        return {};
+    });
 }
 
 bool ScreenService::ensureLanesRunning() {
@@ -763,20 +710,21 @@ void ScreenService::detachCastFromPipelines() {
 }
 
 std::optional<CastRef> ScreenService::takePendingCastStop() {
+    if (RoundInputs* r = activeRound()) { return std::exchange(r->pendingCastStop, std::nullopt); }
     const std::lock_guard<TrackedMutex> lock(mutex_);
     return std::exchange(pendingCastStop_, std::nullopt);
 }
 
 CastDiscoveryDemand ScreenService::takeCastDiscoveryDemand() {
     CastDiscoveryDemand d;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        d.asked = std::exchange(castAsked_, false);
-        const StreamEntry* castStream = domain_.findAnyCastStream();
-        d.activeCastRef = castStream != nullptr ? castStream->castRef : 0U;
-        d.castPlay = castPlay_;
+    if (RoundInputs* r = activeRound()) {
+        d.asked = std::exchange(r->castDiscoveryAsked, false);
+        d.castChanged = std::exchange(r->castChanged, false);
     }
-    d.castChanged = castChanged_.exchange(false, std::memory_order_seq_cst);
+    const std::lock_guard<TrackedMutex> lock(mutex_);
+    const StreamEntry* castStream = domain_.read().findAnyCastStream();
+    d.activeCastRef = castStream != nullptr ? castStream->castRef : 0U;
+    d.castPlay = castPlay_;
     return d;
 }
 
@@ -800,7 +748,7 @@ bool ScreenService::applyCastDiscoveryResult(uint32_t castPlay, CastSearch found
                 laneCoord_.lanes().updateCastMetrics(decodeUs, bufferUs, fpsMilli, dropped);
             }
         }
-        const StreamEntry* liveCast = domain_.findAnyCastStream();
+        const StreamEntry* liveCast = domain_.read().findAnyCastStream();
         const CastRef inUse = liveCast != nullptr ? liveCast->castRef : 0U;
         std::erase_if(castKnown_, [inUse](const auto& known) { return known.first != inUse; });
         for (const CastDevice& device : found.found) { castKnown_[device.ref] = device; }
@@ -812,18 +760,21 @@ bool ScreenService::applyCastDiscoveryResult(uint32_t castPlay, CastSearch found
 
 void ScreenService::onPhysicalDisplaysRestored(bool physicalBlanked) {
     if (!physicalBlanked) { topologyPort().setVirtualFramesDelivered(0ULL); }
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
+    const bool moved = change([&](ScreenDomain& dom) -> DomainEffects {
         blanking_.markRestoredLocked();
-        physicalMonitorsBlanked_ = physicalBlanked;
-        domain_.onPhysicalMonitorsBlankedChanged(physicalMonitorsBlanked_);
-    }
+        dom.onPhysicalMonitorsBlankedChanged(physicalBlanked);
+        return {};
+    });
     blanking_.notifyRestored();
-    notifyChanged();
+    if (!moved) { notifyChanged(); }
 }
 
 std::vector<PendingVirtualAcquire> ScreenService::takePendingVirtualAcquires() {
     std::vector<PendingVirtualAcquire> batch;
+    if (RoundInputs* r = activeRound()) {
+        batch.swap(r->pendingVirtualAcquires);
+        return batch;
+    }
     const std::lock_guard<TrackedMutex> lock(mutex_);
     batch.swap(pendingVirtualAcquires_);
     return batch;
@@ -831,6 +782,10 @@ std::vector<PendingVirtualAcquire> ScreenService::takePendingVirtualAcquires() {
 
 std::vector<uint64_t> ScreenService::takePendingVirtualLeaseReleases() {
     std::vector<uint64_t> leases;
+    if (RoundInputs* r = activeRound()) {
+        leases.swap(r->pendingVirtualLeaseReleases);
+        return leases;
+    }
     const std::lock_guard<TrackedMutex> lock(mutex_);
     leases.swap(pendingVirtualLeaseReleases_);
     return leases;
@@ -838,22 +793,22 @@ std::vector<uint64_t> ScreenService::takePendingVirtualLeaseReleases() {
 
 bool ScreenService::streamStillExists(uint32_t streamId) {
     const std::lock_guard<TrackedMutex> lock(mutex_);
-    return domain_.findStream(streamId) != nullptr;
+    return domain_.read().findStream(streamId) != nullptr;
 }
 
 bool ScreenService::commitVirtualDisplayAcquired(uint32_t streamId, const std::string& sourceId,
                                                  VirtualDisplayHandle handle,
                                                  const VirtualDisplayHandleInfo& info) {
     bool stillAlive = false;
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        stillAlive = (domain_.findStream(streamId) != nullptr);
+    const bool moved = change([&](ScreenDomain& dom) -> DomainEffects {
+        stillAlive = (dom.findStream(streamId) != nullptr);
         if (stillAlive) {
-            domain_.onVirtualDisplayAcquired(sourceId, handle, info.width, info.height,
-                                             info.refreshHz, info.hdr10);
+            dom.onVirtualDisplayAcquired(sourceId, handle, info.width, info.height, info.refreshHz,
+                                         info.hdr10);
         }
-    }
-    if (stillAlive) {
+        return {};
+    });
+    if (stillAlive && !moved) {
         sessions_.notifyScreenEpochMoved();
         notifyChanged();
     }
@@ -861,12 +816,15 @@ bool ScreenService::commitVirtualDisplayAcquired(uint32_t streamId, const std::s
 }
 
 void ScreenService::onVirtualDisplayAcquireFailed(const std::string& sourceId, EndReason reason) {
-    change([&] { return domain_.onVirtualDisplayAcquireFailed(sourceId, reason); });
+    change([&](ScreenDomain& dom) { return dom.onVirtualDisplayAcquireFailed(sourceId, reason); });
 }
 
 void ScreenService::onVirtualDisplayFirstFrames(const std::vector<std::string>& sourceIds) {
-    const std::lock_guard<TrackedMutex> lock(mutex_);
-    for (const std::string& did : sourceIds) { domain_.onVirtualDisplayFirstFrame(did); }
+    if (sourceIds.empty()) { return; }
+    change([&](ScreenDomain& dom) -> DomainEffects {
+        for (const std::string& did : sourceIds) { dom.onVirtualDisplayFirstFrame(did); }
+        return {};
+    });
 }
 
 bool ScreenService::maybeBlankPhysicalMonitorsForVirtual(const std::string& osVirtualDisplayId,
@@ -900,13 +858,13 @@ bool ScreenService::maybeBlankPhysicalMonitorsForVirtual(const std::string& osVi
         }
         return false;
     }
-    {
-        const std::lock_guard<TrackedMutex> lock(mutex_);
-        physicalMonitorsBlanked_ = topologyPort().physicalMonitorsBlanked();
-        domain_.onPhysicalMonitorsBlankedChanged(physicalMonitorsBlanked_);
-        if (physicalMonitorsBlanked_) { blanking_.beginPendingLocked(steadyNowMs()); }
-    }
-    notifyChanged();
+    const bool nowBlanked = topologyPort().physicalMonitorsBlanked();
+    const bool moved = change([&](ScreenDomain& dom) -> DomainEffects {
+        dom.onPhysicalMonitorsBlankedChanged(nowBlanked);
+        if (nowBlanked) { blanking_.beginPendingLocked(steadyNowMs()); }
+        return {};
+    });
+    if (!moved) { notifyChanged(); }
     return true;
 }
 
@@ -915,7 +873,7 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
     const auto& activeCast = castSupervisor_.get().activeCast();
     snap.castReady = activeCast.has_value() && activeCast->srtpReady;
     snap.hasEncodePool = hasEncodePool();
-    snap.stopping = stopping_.load(std::memory_order_seq_cst);
+    snap.stopping = isStopping();
     snap.pictureHealthy = pictureReason_.load(std::memory_order_seq_cst) == PictureReason::None;
     snap.maxReferenceDistance = maxReferenceDistance_;
     snap.configuredDisplayStrategy = configuredDisplayStrategy();
@@ -926,17 +884,18 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
     snap.configuredPhysicalDisplayId = configuredPhysicalDisplayId();
 
     const std::lock_guard<TrackedMutex> lock(mutex_);
-    snap.plan = domain_.convergencePlan();
+    const ScreenDomain& dom = domain_.read();
+    snap.plan = dom.convergencePlan();
     snap.hasExternalMedia = external_.hasActiveLocked();
     snap.externalPictureGen = external_.pictureGenLocked();
-    snap.windowsBuild = domain_.capabilities().windowsBuild;
+    snap.windowsBuild = dom.capabilities().windowsBuild;
     snap.virtualDriverId = virtualDisplayDriver_.id;
     snap.blankPhysicalSupported = blankPhysicalSupported_;
     const CapabilityResolverInputs capIn = capabilityInputsLocked();
     const DisplayStrategy resolvedDefaultStrategy =
         effectiveDisplayStrategyFor(capIn, std::nullopt);
 
-    for (const ManagedStream& ms : domain_.managedStreams()) {
+    for (const ManagedStream& ms : dom.managedStreams()) {
         const StreamEntry& entry = ms.entry;
         if (entry.transport != StreamTransport::NativeUdp || !entry.params.video ||
             laneCoord_.lanes().find(entry.streamId) == nullptr) {
@@ -962,7 +921,7 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
         w.displayKind = entry.displayKind;
         w.viewer = entry.baseViewer;
         w.allocatingDisplay = (entry.state == StreamLifecycleState::AllocatingDisplay);
-        if (const DisplaySourceState* disp = domain_.findDisplay(entry.displaySourceId)) {
+        if (const DisplaySourceState* disp = dom.findDisplay(entry.displaySourceId)) {
             w.virtualLeaseId = disp->virtualLeaseId;
             w.nonPrimaryAttach = (disp->kind == DisplaySourceKind::Physical && !disp->primary &&
                                   entry.displaySourceId != "primary");
@@ -979,15 +938,15 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
         cw.effectiveDisplayStrategy = resolvedDefaultStrategy;
         cw.matchClientMode = snap.configuredMatchClientMode;
         cw.refreshMultiplier = snap.configuredRefreshMultiplier;
-        if (const StreamEntry* cs = domain_.findCastStream(activeCast->device)) {
+        if (const StreamEntry* cs = dom.findCastStream(activeCast->device)) {
             cw.displaySourceId = cs->displaySourceId;
             cw.displayKind = cs->displayKind;
-            if (const DisplaySourceState* disp = domain_.findDisplay(cs->displaySourceId)) {
+            if (const DisplaySourceState* disp = dom.findDisplay(cs->displaySourceId)) {
                 cw.virtualLeaseId = disp->virtualLeaseId;
             }
         }
         if (cw.displaySourceId.empty()) {
-            const std::string primary = domain_.primaryPhysicalDisplayId();
+            const std::string primary = dom.primaryPhysicalDisplayId();
             cw.displaySourceId = primary.empty() ? std::string("primary") : primary;
         }
         snap.wantedMulti.emplace(CAST_ATTACHMENT_ID, std::move(cw));
@@ -1018,7 +977,7 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
         ew.externalBitrateBps = ext->req.initialBitrateBps;
         ew.externalSlot = ext->req.clientIdentitySlot;
         ew.externalGen = external_.generationLocked();
-        const std::string primary = domain_.primaryPhysicalDisplayId();
+        const std::string primary = dom.primaryPhysicalDisplayId();
         ew.displaySourceId = !snap.configuredPhysicalDisplayId.empty()
                                  ? snap.configuredPhysicalDisplayId
                                  : (primary.empty() ? std::string("primary") : primary);
@@ -1031,7 +990,7 @@ PictureConvergenceSnapshot ScreenService::snapshotPictureConvergence() {
 
 bool ScreenService::hasAnyCastStream() {
     const std::lock_guard<TrackedMutex> lock(mutex_);
-    return domain_.findAnyCastStream() != nullptr;
+    return domain_.read().findAnyCastStream() != nullptr;
 }
 
 PictureLink* ScreenService::bindLanePicture(uint32_t streamId, bool isCast, IPicturePort& orderPort,
@@ -1078,14 +1037,15 @@ void ScreenService::onExternalPictureDetached() {
 void ScreenService::recordActiveDisplayStrategy(DisplayStrategy activeStrategy,
                                                 std::optional<DisplayStrategyPreference> viewerPref,
                                                 bool physicalBlanked) {
-    const std::lock_guard<TrackedMutex> lock(mutex_);
     const bool isPerViewerPhysicalOverride = (viewerPref == DisplayStrategyPreference::Physical &&
                                               configuredDisplayStrategy() == DisplayStrategy::Auto);
-    if (activeStrategy != DisplayStrategy::Auto && !isPerViewerPhysicalOverride) {
-        domain_.capabilitiesMut().activeDisplayStrategy = activeStrategy;
-    }
-    physicalMonitorsBlanked_ = physicalBlanked;
-    domain_.onPhysicalMonitorsBlankedChanged(physicalMonitorsBlanked_);
+    change([&](ScreenDomain& dom) -> DomainEffects {
+        if (activeStrategy != DisplayStrategy::Auto && !isPerViewerPhysicalOverride) {
+            dom.setActiveDisplayStrategy(activeStrategy);
+        }
+        dom.onPhysicalMonitorsBlankedChanged(physicalBlanked);
+        return {};
+    });
 }
 
 void ScreenService::onCastPictureFailed(EndReason reason, const std::string& why) {

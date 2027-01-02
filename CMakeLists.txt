@@ -322,6 +322,7 @@ set(SATELLITE_SCREEN_SERVICE_SOURCES
     src/app/screen_self_check_runner.cpp
     src/app/screen_service.cpp
     src/app/screen_service_host.cpp
+    src/app/screen_service_worker.cpp
 )
 
 set(SATELLITE_APP_SOURCES
@@ -2008,6 +2009,13 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         tests/test_frame_parity.cpp
     )
 
+    # Pure-core self-wiping secret value types (core/secret.h): destruction, move,
+    # overwrite, and reallocation wiping verified via GivenBackMemory.
+    satellite_add_pure_test(test_secret
+        tests/test_secret.cpp
+        tests/given_back_memory.cpp
+    )
+
     # Portable PIN-rotation + shared-crypto-helper suite (net/pin_rotation.cpp,
     # the D11 hoist): runs on every lane so no platform can drift its own copy
     # again. SATELLITE_BUILD_TESTS gates the backdateClockForTest seam.
@@ -2611,7 +2619,7 @@ endfunction()
 if(TARGET satellite)
     satellite_add_settings_test(test_config_io)
     satellite_add_settings_test(test_machine_id src/net/machine_id.cpp)
-    satellite_add_settings_test(test_tls src/net/tls.cpp)
+    satellite_add_settings_test(test_tls src/net/tls.cpp tests/given_back_memory.cpp)
 endif()
 if(WIN32)
     satellite_add_settings_test(test_run_entry src/platform/windows/run_entry.cpp)

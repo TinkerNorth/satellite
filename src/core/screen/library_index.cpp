@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/screen/library_index.h"
 
+#include "core/file_util.h"
 #include "core/hex.h"
 #include "core/http_etag.h"
 
@@ -103,7 +104,7 @@ firstExistingRegularFile(const std::filesystem::path& baseDir,
     std::error_code ec;
     if (!std::filesystem::is_directory(baseDir, ec)) return std::nullopt;
     for (const std::string& rel : relativeNames) {
-        std::filesystem::path cand = baseDir / rel;
+        std::filesystem::path cand = baseDir / pathFromUtf8(rel);
         if (std::filesystem::is_regular_file(cand, ec)) return cand;
     }
     return std::nullopt;
@@ -117,7 +118,7 @@ std::vector<std::string> discoverSteamHashedSubdirs(const std::filesystem::path&
     if (!std::filesystem::is_directory(appDir, ec)) return subdirs;
     for (const auto& entry : std::filesystem::directory_iterator(appDir, ec)) {
         if (!entry.is_directory(ec)) continue;
-        const std::string name = entry.path().filename().string();
+        const std::string name = utf8FromPath(entry.path().filename());
         if (isSteamHashedCacheSubdirName(name)) subdirs.push_back(name);
     }
     std::sort(subdirs.begin(), subdirs.end());
@@ -156,7 +157,7 @@ std::filesystem::path joinRelativeNormalized(const std::filesystem::path& root,
         if (ch == '\\') ch = '/';
     }
     while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
-    return root / norm;
+    return root / pathFromUtf8(norm);
 }
 
 bool pathComponentEqual(const std::filesystem::path& a, const std::filesystem::path& b) {
@@ -665,7 +666,7 @@ resolveSteamShortcutArtCandidates(uint32_t appId32, const std::string& shortcutI
         if (!steamRoot.empty()) trustedRoots.push_back(steamRoot);
         for (const auto& g : userGridDirs) trustedRoots.push_back(g);
         for (const auto& r : appTrustedRoots) trustedRoots.push_back(r);
-        out[iconIdx] = resolveContainedArtCandidate(std::filesystem::path(cleanIcon), trustedRoots);
+        out[iconIdx] = resolveContainedArtCandidate(pathFromUtf8(cleanIcon), trustedRoots);
     }
     return out;
 }
@@ -722,7 +723,7 @@ void scanSteamRootDirectory(const std::filesystem::path& steamRoot, LauncherScan
         readBoundedFile(steamRoot / "steamapps" / "libraryfolders.vdf", size_t{2} * 1024U * 1024U);
     if (!vdf.empty()) {
         for (const std::string& p : parseSteamLibraryFolders(vdf)) {
-            const std::filesystem::path lp(p);
+            const std::filesystem::path lp = pathFromUtf8(p);
             if (std::find(libs.begin(), libs.end(), lp) == libs.end()) libs.push_back(lp);
         }
     }
@@ -732,7 +733,7 @@ void scanSteamRootDirectory(const std::filesystem::path& steamRoot, LauncherScan
         const std::filesystem::path steamapps = lib / "steamapps";
         if (!std::filesystem::is_directory(steamapps, ec)) continue;
         for (const auto& entry : std::filesystem::directory_iterator(steamapps, ec)) {
-            const std::string fname = entry.path().filename().string();
+            const std::string fname = utf8FromPath(entry.path().filename());
             if (!fname.starts_with("appmanifest_") || !fname.ends_with(".acf")) continue;
             const auto parsed =
                 parseSteamAppManifest(readBoundedFile(entry.path(), size_t{256} * 1024U));
@@ -764,7 +765,8 @@ void scanSteamRootDirectory(const std::filesystem::path& steamRoot, LauncherScan
             scanned.artCandidates =
                 resolveSteamArtCandidates(steamRoot, parsed->appId, userGridDirs);
             if (!parsed->installDir.empty()) {
-                ctx.installDirs[id] = (steamapps / "common" / parsed->installDir).string();
+                ctx.installDirs[id] =
+                    utf8FromPath(steamapps / "common" / pathFromUtf8(parsed->installDir));
             }
             ctx.entries.push_back(std::move(scanned));
         }
@@ -792,12 +794,12 @@ void scanSteamRootDirectory(const std::filesystem::path& steamRoot, LauncherScan
         std::vector<std::filesystem::path> shortcutTrustedRoots;
         const std::string cleanStartDir = stripOuterQuotes(sc.startDir);
         if (!cleanStartDir.empty() && !isRemoteUrl(cleanStartDir)) {
-            const std::filesystem::path startPath(cleanStartDir);
+            const std::filesystem::path startPath = pathFromUtf8(cleanStartDir);
             if (isSafeNonRootTrustedDirectory(startPath)) shortcutTrustedRoots.push_back(startPath);
         }
         const std::string cleanExe = stripOuterQuotes(sc.exe);
         if (!cleanExe.empty() && !isRemoteUrl(cleanExe)) {
-            const std::filesystem::path exePath(cleanExe);
+            const std::filesystem::path exePath = pathFromUtf8(cleanExe);
             if (std::filesystem::is_regular_file(exePath, ec) && exePath.has_parent_path() &&
                 isSafeNonRootTrustedDirectory(exePath.parent_path())) {
                 shortcutTrustedRoots.push_back(exePath.parent_path());
@@ -809,8 +811,10 @@ void scanSteamRootDirectory(const std::filesystem::path& steamRoot, LauncherScan
         if (!cleanStartDir.empty()) {
             ctx.installDirs[id] = cleanStartDir;
         } else if (!cleanExe.empty()) {
-            const std::filesystem::path exePath(cleanExe);
-            if (exePath.has_parent_path()) ctx.installDirs[id] = exePath.parent_path().string();
+            const std::filesystem::path exePath = pathFromUtf8(cleanExe);
+            if (exePath.has_parent_path()) {
+                ctx.installDirs[id] = utf8FromPath(exePath.parent_path());
+            }
         }
         ctx.entries.push_back(std::move(scanned));
     }
@@ -1003,7 +1007,7 @@ void scanHeroicConfigDirectory(const std::filesystem::path& heroicRoot, Launcher
                     if (hash.empty()) return;
                     const size_t idx = appArtVariantIndex(variant);
                     if (scanned.artCandidates[idx]) return;
-                    const std::filesystem::path p = imagesCacheDir / hash;
+                    const std::filesystem::path p = imagesCacheDir / pathFromUtf8(hash);
                     if (std::filesystem::is_regular_file(p, ec)) {
                         scanned.artCandidates[idx] = ArtCandidate{p, imagesCacheDir, {}, {}};
                     }
@@ -1021,11 +1025,11 @@ void scanHeroicConfigDirectory(const std::filesystem::path& heroicRoot, Launcher
             std::vector<std::filesystem::path> sideloadTrustedRoots;
             sideloadTrustedRoots.push_back(heroicRoot);
             if (!g.installDir.empty() && !isRemoteUrl(g.installDir)) {
-                const std::filesystem::path instDir(g.installDir);
+                const std::filesystem::path instDir = pathFromUtf8(g.installDir);
                 if (isSafeNonRootTrustedDirectory(instDir)) sideloadTrustedRoots.push_back(instDir);
             }
             if (!g.executable.empty() && !isRemoteUrl(g.executable)) {
-                const std::filesystem::path exePath(g.executable);
+                const std::filesystem::path exePath = pathFromUtf8(g.executable);
                 if (std::filesystem::is_regular_file(exePath, ec) && exePath.has_parent_path() &&
                     isSafeNonRootTrustedDirectory(exePath.parent_path())) {
                     sideloadTrustedRoots.push_back(exePath.parent_path());
@@ -1034,14 +1038,12 @@ void scanHeroicConfigDirectory(const std::filesystem::path& heroicRoot, Launcher
             if (!g.artPath.empty() && !isRemoteUrl(g.artPath) &&
                 !scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)]) {
                 scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] =
-                    resolveContainedArtCandidate(std::filesystem::path(g.artPath),
-                                                 sideloadTrustedRoots);
+                    resolveContainedArtCandidate(pathFromUtf8(g.artPath), sideloadTrustedRoots);
             }
             if (!g.heroArtPath.empty() && !isRemoteUrl(g.heroArtPath) &&
                 !scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)]) {
                 scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)] =
-                    resolveContainedArtCandidate(std::filesystem::path(g.heroArtPath),
-                                                 sideloadTrustedRoots);
+                    resolveContainedArtCandidate(pathFromUtf8(g.heroArtPath), sideloadTrustedRoots);
             }
 
             if (!g.installDir.empty()) ctx.installDirs[g.id] = g.installDir;
@@ -1080,7 +1082,7 @@ void scanLutrisDirectories(const std::filesystem::path& configGamesDir,
         if (ext != ".yml" && ext != ".yaml") continue;
         const std::string text = readBoundedFile(entry.path(), size_t{256} * 1024U);
         if (text.empty()) continue;
-        const auto parsed = parseLutrisYamlGame(text, entry.path().stem().string());
+        const auto parsed = parseLutrisYamlGame(text, utf8FromPath(entry.path().stem()));
         if (!parsed || !ctx.seenAppIds.insert(parsed->id).second) continue;
 
         ScannedAppEntry scanned;
@@ -1097,13 +1099,13 @@ void scanLutrisDirectories(const std::filesystem::path& configGamesDir,
 
         const std::vector<std::string> artExts = {".jpg", ".png", ".webp"};
         for (const std::string& ae : artExts) {
-            const std::filesystem::path coverPath = coverDir / (parsed->slug + ae);
+            const std::filesystem::path coverPath = coverDir / pathFromUtf8(parsed->slug + ae);
             if (!scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] &&
                 std::filesystem::is_regular_file(coverPath, ec)) {
                 scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)] =
                     ArtCandidate{coverPath, coverDir, {}, {}};
             }
-            const std::filesystem::path bannerPath = bannerDir / (parsed->slug + ae);
+            const std::filesystem::path bannerPath = bannerDir / pathFromUtf8(parsed->slug + ae);
             if (!scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)] &&
                 std::filesystem::is_regular_file(bannerPath, ec)) {
                 scanned.artCandidates[appArtVariantIndex(AppArtVariant::Hero)] =
@@ -1117,7 +1119,7 @@ void scanLutrisDirectories(const std::filesystem::path& configGamesDir,
                 "64x64/apps/lutris_" + parsed->slug + ".png",
             };
             for (const std::string& rel : iconSubpaths) {
-                const std::filesystem::path iconPath = hicolorIconsDir / rel;
+                const std::filesystem::path iconPath = hicolorIconsDir / pathFromUtf8(rel);
                 if (std::filesystem::is_regular_file(iconPath, ec)) {
                     scanned.artCandidates[appArtVariantIndex(AppArtVariant::Icon)] =
                         ArtCandidate{iconPath, hicolorIconsDir, {}, {}};
@@ -1161,8 +1163,8 @@ void scanEpicManifestsDirectory(const std::filesystem::path& manifestsDir,
         const std::string uri = parsed->launchUri();
         if (!uri.empty()) ctx.launchUris[id] = uri;
         if (!parsed->installLocation.empty() && !parsed->launchExecutable.empty()) {
-            ctx.launchExes[id] =
-                joinRelativeNormalized(parsed->installLocation, parsed->launchExecutable).string();
+            ctx.launchExes[id] = utf8FromPath(joinRelativeNormalized(
+                pathFromUtf8(parsed->installLocation), parsed->launchExecutable));
         }
         ctx.entries.push_back(std::move(scanned));
     }
@@ -1174,7 +1176,7 @@ void scanGogInstallDirectory(const std::filesystem::path& installDir,
     if (installDir.empty() || !std::filesystem::is_directory(installDir, ec)) return;
 
     for (const auto& entry : std::filesystem::directory_iterator(installDir, ec)) {
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = utf8FromPath(entry.path().filename());
         if (!fname.starts_with("goggame-") || !fname.ends_with(".info")) continue;
         const auto parsed = parseGogGameInfo(readBoundedFile(entry.path(), size_t{256} * 1024U));
         if (!parsed) continue;
@@ -1197,12 +1199,12 @@ void scanGogInstallDirectory(const std::filesystem::path& installDir,
             const std::string gameKey = "gog_" + parsed->gameId;
             for (const auto& userDir : std::filesystem::directory_iterator(webcacheRoot, ec)) {
                 if (!userDir.is_directory(ec)) continue;
-                const std::filesystem::path gameCache = userDir.path() / gameKey;
+                const std::filesystem::path gameCache = userDir.path() / pathFromUtf8(gameKey);
                 if (!std::filesystem::is_directory(gameCache, ec)) continue;
                 for (const auto& img : std::filesystem::directory_iterator(gameCache, ec)) {
                     if (!img.is_regular_file(ec)) continue;
                     const std::string lowerName =
-                        normalizeSortTitle(img.path().filename().string());
+                        normalizeSortTitle(utf8FromPath(img.path().filename()));
                     if (lowerName.find("vertical") != std::string::npos ||
                         lowerName.find("cover") != std::string::npos) {
                         if (!scanned.artCandidates[appArtVariantIndex(AppArtVariant::Capsule)]) {
@@ -1225,10 +1227,10 @@ void scanGogInstallDirectory(const std::filesystem::path& installDir,
             }
         }
 
-        ctx.installDirs[id] = installDir.string();
+        ctx.installDirs[id] = utf8FromPath(installDir);
         if (!parsed->primaryExecutable.empty()) {
             ctx.launchExes[id] =
-                joinRelativeNormalized(installDir, parsed->primaryExecutable).string();
+                utf8FromPath(joinRelativeNormalized(installDir, parsed->primaryExecutable));
             if (!parsed->primaryArguments.empty()) ctx.launchArgs[id] = parsed->primaryArguments;
         }
         ctx.entries.push_back(std::move(scanned));
@@ -1277,7 +1279,7 @@ void scanXboxPackageRoot(const std::filesystem::path& packageRoot,
     tryPkgArt(cfg->storeLogo, AppArtVariant::Icon);
     tryPkgArt(cfg->square150Logo, AppArtVariant::Icon);
 
-    ctx.installDirs[id] = packageRoot.string();
+    ctx.installDirs[id] = utf8FromPath(packageRoot);
     const std::string exeId = cfg->executableId.empty() ? "App" : cfg->executableId;
     ctx.xboxAumids[id] = packageFamilyName + "!" + exeId;
     ctx.entries.push_back(std::move(scanned));

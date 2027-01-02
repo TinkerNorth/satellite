@@ -122,7 +122,7 @@ struct ControllerDbManifest {
 // contract defines are read; any other entry is ignored, never fetched.
 bool isControllerDbFilePath(const std::string& path);
 
-DbParse parseControllerDbManifest(const std::string& text, ControllerDbManifest& out);
+DbParse parseControllerDbManifest(std::string_view text, ControllerDbManifest& out);
 
 // The raw bytes of one published copy, as served: the manifest and each file
 // it lists, keyed by manifest path.

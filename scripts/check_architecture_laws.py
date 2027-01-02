@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """
-Satellite Architecture Laws Gate (Laws A1-A11).
+Satellite Architecture Laws Gate (Laws A1-A12).
 
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
 ratchets, web ES-module / CSP hygiene, one home for what is easy to get wrong, a
 test guard that covers what src/ can do to the PC, no source that nothing builds,
-no code of the product that a test's build leaves out, and every suite on the list
-that says what is tested.
+no code of the product that a test's build leaves out, every suite on the list
+that says what is tested, and PRIVACY.md parity with persisted files and keys.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -255,8 +255,8 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/core/session_service.cpp": 696,
     "src/core/types.h": 1063,
     "src/app/picture_pipeline_supervisor.cpp": 872,
-    "src/app/screen_service.cpp": 998,
-    "src/app/screen_service_host.cpp": 1046,
+    "src/app/screen_service.cpp": 900,
+    "src/app/screen_service_host.cpp": 1002,
     "src/net/screen_sender.cpp": 763,
 }
 
@@ -290,7 +290,7 @@ OTHER_FILES = {
         "src/adapters/controller_db_adapter.cpp: "
         "if (!satellite::readFileBytes(pathOf(entry.first, entry.second), bytes)) return false;",
         "src/adapters/controller_db_adapter.cpp: "
-        "std::filesystem::remove(cacheDir_ / name, stays);",
+        "std::filesystem::remove(cacheDir_ / satellite::pathFromUtf8(name), stays);",
         "src/app/runtime_host.cpp: return satellite::atomicWriteFilePath(path, bytes);",
         "src/net/sha256_util.h",
         "src/platform/linux/updater_adapter.cpp",
@@ -423,6 +423,61 @@ ONE_HOME = (
             "src/core/audio/polyphase_resampler.h": "declares it",
             "src/core/audio/polyphase_resampler.cpp": "implements it",
         },
+    ),
+    OneHome(
+        re.compile(r"\b(?:ShellExecute(?:Ex)?A|CreateProcess(?:AsUser)?A)\b"),
+        "use the wide (*W) Win32 launch API with utf8ToWide so non-ASCII UTF-8 paths never depend "
+        "on the ANSI code page",
+        {},
+    ),
+    OneHome(
+        re.compile(r"\.string\s*\(\s*\)"),
+        "utf8FromPath (core/file_util.h) converts std::filesystem::path to UTF-8 without depending "
+        "on the Windows ANSI code page",
+        {
+            "src/net/atomic_file.cpp: const std::string baseName = path.filename().string();":
+            "POSIX-only branch where native path encoding is UTF-8",
+            "src/platform/linux/main.cpp": "Linux native paths are UTF-8",
+            "src/platform/linux/screen/linux_apps.cpp": "Linux native paths are UTF-8",
+            "src/platform/linux/screen/linux_display_topology.cpp": "Linux native paths are UTF-8",
+            "src/platform/linux/screen/portal_pipewire_capture.cpp": "Linux native paths are UTF-8",
+            "src/platform/macos/main.mm": "macOS native paths are UTF-8",
+            "src/platform/posix/file_log.cpp": "POSIX native paths are UTF-8",
+        },
+    ),
+    OneHome(
+        re.compile(
+            r"\bvoid\s+wipeString\s*\("
+            r"|\bstd::string\s+(?:activePin_|activeOtpPin_|activeOtpPassphrase_|qrSecret_|"
+            r"sharedKeyHex|keyPem|currentPin|previousPin|qrSecret|expectedConfirmClientHex)\b"
+            r"|\bstd::array\s*<\s*uint8_t\s*,\s*(?:16|32)\s*>\s+"
+            r"(?:aesKey|serverSecret|serverChallenge|clientExpectedHash)\b"
+        ),
+        "SecretText / SecretBytes / SecretArray<N> (core/secret.h) hold PINs, OTPs, PEM private "
+        "keys, and pairing keys so every exit path wipes them automatically",
+        {},
+    ),
+    OneHome(
+        re.compile(r"\.mutateLocked\s*\("),
+        "ScreenService::change() is the sole door that may mutate ScreenDomain",
+        {
+            "src/app/screen_service.cpp: const DomainEffects effects = domain_.mutateLocked(make);":
+            "sole ScreenDomain mutator door inside ScreenService::change()",
+        },
+    ),
+    OneHome(
+        re.compile(r"\bcapabilitiesMut\s*\("),
+        "ScreenDomain typed mutators replace raw capabilitiesMut()",
+        {},
+    ),
+    OneHome(
+        re.compile(
+            r"\b(?:supportChanged_|configChanged_|appsChanged_|castChanged_|"
+            r"clientSessionModeRequested_)\.exchange\s*\("
+        ),
+        "ScreenService::takeRoundInputs() (app/screen_service_worker.cpp) is the sole snapshot "
+        "point for inbound worker atomic flags",
+        {"src/app/screen_service_worker.cpp": "takeRoundInputs() snapshots all inbound worker flags"},
     ),
 )
 
@@ -1186,6 +1241,118 @@ def check_law_a6(root: Path, errors: list[str]) -> None:
         errors.append(f"[A6] circular JS ES-module import detected: {' -> '.join(cycle)}")
 
 
+# ── Law A12 constants ────────────────────────────────────────────────────────
+# Persisted files and storage artefacts that PRIVACY.md must document (X-18).
+PRIVACY_PERSISTED_FILES = (
+    "config.json",
+    "config.json.bak",
+    "server-cert.pem",
+    "server-key.pem",
+    "machine-id",
+    "gamestream-server-cert.pem",
+    "gamestream-server-key.pem",
+    "gamestream_paired.json",
+    "controllerdb-*.json",
+    "display_topology_journal.json",
+    "audio_state_journal.json",
+)
+CONFIG_JSON_ANCHOR_RE = re.compile(r"\bserializeConfigObj\s*\(")
+CONFIG_JSON_KEY_RE = re.compile(r'\b[A-Za-z_][A-Za-z0-9_]*\["([A-Za-z0-9_]+)"\]\s*=')
+GS_TRUST_ANCHOR_RE = re.compile(r"\btextOf\s*\(\s*const\s+std::vector\s*<\s*PairedClient\s*>")
+GS_JSON_KEY_RE = re.compile(r'\{\s*"([A-Za-z0-9_]+)"\s*,')
+
+
+def _extract_brace_body(src: str, anchor_re: re.Pattern[str]) -> str | None:
+    """Return the brace-delimited body following the first match of anchor_re."""
+    m = anchor_re.search(src)
+    if not m:
+        return None
+    open_idx = src.find("{", m.end())
+    if open_idx == -1:
+        return None
+    depth = 0
+    in_str = False
+    quote = ""
+    i = open_idx
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                in_str = False
+        else:
+            if ch in ('"', "'"):
+                in_str = True
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[open_idx : i + 1]
+        i += 1
+    return None
+
+
+def check_law_a12(repo_root: Path, errors: list[str]) -> None:
+    """Law A12: PRIVACY.md documents every serialized config/trust key and persisted file."""
+    privacy_path = repo_root / "PRIVACY.md"
+    config_json_path = repo_root / "src/core/config_json.h"
+    gs_trust_path = repo_root / "src/gamestream/gs_trust_store.cpp"
+
+    if not privacy_path.is_file():
+        errors.append("[A12] PRIVACY.md is missing")
+        return
+    privacy = privacy_path.read_text(encoding="utf-8", errors="replace")
+
+    if not config_json_path.is_file():
+        errors.append("[A12] src/core/config_json.h is missing")
+    else:
+        config_src = strip_cpp(
+            config_json_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+        )
+        body = _extract_brace_body(config_src, CONFIG_JSON_ANCHOR_RE)
+        keys = sorted(set(CONFIG_JSON_KEY_RE.findall(body))) if body is not None else []
+        if not keys:
+            errors.append(
+                "[A12] src/core/config_json.h: could not extract serialized keys from "
+                "serializeConfigObj()"
+            )
+        for key in keys:
+            if f"`{key}`" not in privacy:
+                errors.append(
+                    f"[A12] PRIVACY.md: persisted config.json key `{key}` from "
+                    f"src/core/config_json.h is not documented"
+                )
+
+    if not gs_trust_path.is_file():
+        errors.append("[A12] src/gamestream/gs_trust_store.cpp is missing")
+    else:
+        gs_src = strip_cpp(
+            gs_trust_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+        )
+        gs_body = _extract_brace_body(gs_src, GS_TRUST_ANCHOR_RE)
+        gs_keys = sorted(set(GS_JSON_KEY_RE.findall(gs_body))) if gs_body is not None else []
+        if not gs_keys:
+            errors.append(
+                "[A12] src/gamestream/gs_trust_store.cpp: could not extract serialized keys "
+                "from textOf()"
+            )
+        for key in gs_keys:
+            if f"`{key}`" not in privacy:
+                errors.append(
+                    f"[A12] PRIVACY.md: persisted gamestream_paired.json key `{key}` from "
+                    f"src/gamestream/gs_trust_store.cpp is not documented"
+                )
+
+    for fname in PRIVACY_PERSISTED_FILES:
+        if f"`{fname}`" not in privacy:
+            errors.append(f"[A12] PRIVACY.md: persisted file `{fname}` is not documented")
+
+
 # ── Self-Test Suite ──────────────────────────────────────────────────────────
 
 
@@ -1304,14 +1471,36 @@ def run_self_test() -> int:
         assert [c for c in by_hand if not ONE_HOME[2].pattern.search(c)] == []
         assert [o for o in others if ONE_HOME[2].pattern.search(o)] == []
         # Duplicate RBSP bitstream readers/writers outside bitstream_vui_internal.h are caught.
-        assert ONE_HOME[-2].pattern.search("class RbspWriter {") is not None
-        assert ONE_HOME[-2].pattern.search("struct BitReader {") is not None
-        assert ONE_HOME[-2].pattern.search("FixedBitWriter w;") is None
+        assert ONE_HOME[-8].pattern.search("class RbspWriter {") is not None
+        assert ONE_HOME[-8].pattern.search("struct BitReader {") is not None
+        assert ONE_HOME[-8].pattern.search("FixedBitWriter w;") is None
         # Duplicate polyphase/Blackman resamplers outside polyphase_resampler.{h,cpp} are caught.
-        assert ONE_HOME[-1].pattern.search("void buildFilter() {") is not None
-        assert ONE_HOME[-1].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
-        assert ONE_HOME[-1].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
-        assert ONE_HOME[-1].pattern.search("PolyphaseResampler resampler_;") is None
+        assert ONE_HOME[-7].pattern.search("void buildFilter() {") is not None
+        assert ONE_HOME[-7].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
+        assert ONE_HOME[-7].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
+        assert ONE_HOME[-7].pattern.search("PolyphaseResampler resampler_;") is None
+        # Narrow ANSI Windows launch APIs and raw path .string() conversions are caught.
+        assert ONE_HOME[-6].pattern.search("ShellExecuteExA(&sei)") is not None
+        assert ONE_HOME[-6].pattern.search("CreateProcessA(a, b)") is not None
+        assert ONE_HOME[-6].pattern.search("ShellExecuteExW(&sei)") is None
+        assert ONE_HOME[-5].pattern.search("entry.path().filename().string()") is not None
+        assert ONE_HOME[-5].pattern.search("utf8FromPath(entry.path().filename())") is None
+        # Raw std::string / std::array secret declarations and hand-rolled wipeString are caught.
+        assert ONE_HOME[-4].pattern.search("std::string activePin_;") is not None
+        assert ONE_HOME[-4].pattern.search("std::string keyPem;") is not None
+        assert ONE_HOME[-4].pattern.search("std::string sharedKeyHex;") is not None
+        assert ONE_HOME[-4].pattern.search("std::array<uint8_t, 16> aesKey;") is not None
+        assert ONE_HOME[-4].pattern.search("void wipeString(std::string& s)") is not None
+        assert ONE_HOME[-4].pattern.search("SecretText activePin_;") is None
+        assert ONE_HOME[-4].pattern.search("SecretArray<16> aesKey;") is None
+        # ScreenDomain sole-mutator and single-snapshot worker invariants (SAT-11).
+        assert ONE_HOME[-3].pattern.search("domain_.mutateLocked(fn)") is not None
+        assert ONE_HOME[-3].pattern.search("domain_.read()") is None
+        assert ONE_HOME[-2].pattern.search("domain_.capabilitiesMut().hostSoundAvailable = true;") is not None
+        assert ONE_HOME[-2].pattern.search("dom.setHostSoundAvailable(true);") is None
+        assert ONE_HOME[-1].pattern.search("supportChanged_.exchange(false)") is not None
+        assert ONE_HOME[-1].pattern.search("castChanged_.exchange(false)") is not None
+        assert ONE_HOME[-1].pattern.search("supportChanged_.store(true)") is None
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"
@@ -1339,13 +1528,68 @@ def run_self_test() -> int:
         ]
         write("docs/ARCHITECTURE.md", "### Suites by area\n| Area | `a` |\n")
         assert broken(check_law_a11) == []
+        # Law A12 fail-closed self-tests: missing files, missing anchors,
+        # unbackticked file names, arbitrary object variable names, and
+        # gamestream_paired.json keys.
+        a12_missing = broken(check_law_a12)
+        assert any("PRIVACY.md is missing" in e for e in a12_missing), (
+            f"A12 failed open on missing PRIVACY.md: {a12_missing}"
+        )
+        write("PRIVACY.md", "prose_config.json_prose\n")
+        a12_missing_src = broken(check_law_a12)
+        assert any("config_json.h is missing" in e for e in a12_missing_src), (
+            f"A12 failed open on missing config_json.h: {a12_missing_src}"
+        )
+        assert any("gs_trust_store.cpp is missing" in e for e in a12_missing_src), (
+            f"A12 failed open on missing gs_trust_store.cpp: {a12_missing_src}"
+        )
+        assert any("`config.json`" in e for e in a12_missing_src), (
+            f"A12 accepted unbackticked filename in prose: {a12_missing_src}"
+        )
+        write("src/core/config_json.h", "inline int renamedHelper() { return 0; }\n")
+        write("src/gamestream/gs_trust_store.cpp", "static int unrelated() { return 0; }\n")
+        a12_anchor = broken(check_law_a12)
+        assert any("serializeConfigObj()" in e for e in a12_anchor), (
+            f"A12 failed open on missing serializeConfigObj anchor: {a12_anchor}"
+        )
+        assert any("textOf()" in e for e in a12_anchor), (
+            f"A12 failed open on missing textOf anchor: {a12_anchor}"
+        )
+        write(
+            "src/core/config_json.h",
+            'inline JsonOut serializeConfigObj(const Config& cfg) {\n'
+            '    j["udpPort"] = cfg.udpPort;\n'
+            '    nested["sneakyKey"] = d.sharedKeyHex;\n'
+            '}\n',
+        )
+        write(
+            "src/gamestream/gs_trust_store.cpp",
+            'std::string textOf(const std::vector<PairedClient>& clients) {\n'
+            '    entries.push_back(JsonOut{{"pairedAtUnixSec", c.pairedAtUnixSec}, '
+            '{"isPrimary", c.isPrimary}});\n'
+            '    return jsonDumpPretty(JsonOut{{"clients", std::move(entries)}});\n'
+            '}\n',
+        )
+        write("PRIVACY.md", "Only `udpPort` and `config.json`.\n")
+        a12_errs = broken(check_law_a12)
+        assert any("`sneakyKey`" in e for e in a12_errs), f"A12 missed non-j/o key: {a12_errs}"
+        assert any("`pairedAtUnixSec`" in e for e in a12_errs), f"A12 missed gs key: {a12_errs}"
+        assert any("`isPrimary`" in e for e in a12_errs), f"A12 missed gs key: {a12_errs}"
+        assert any("`server-key.pem`" in e for e in a12_errs), f"A12 missed file: {a12_errs}"
+        write(
+            "PRIVACY.md",
+            "`udpPort` `sneakyKey` `pairedAtUnixSec` `isPrimary` `clients` "
+            + " ".join(f"`{f}`" for f in PRIVACY_PERSISTED_FILES)
+            + "\n",
+        )
+        assert broken(check_law_a12) == []
 
-    print("check_architecture_laws.py --self-test: OK (9/9 assertions passed)")
+    print("check_architecture_laws.py --self-test: OK (10/10 assertions passed)")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A11).")
+    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A12).")
     parser.add_argument("--self-test", action="store_true", help="Run tokenizer & detector self-tests.")
     args = parser.parse_args()
 
@@ -1364,6 +1608,7 @@ def main() -> int:
     check_law_a9(REPO_ROOT, errors)
     check_law_a10(REPO_ROOT, errors)
     check_law_a11(REPO_ROOT, errors)
+    check_law_a12(REPO_ROOT, errors)
 
     if errors:
         print(f"architecture laws: FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -1378,7 +1623,7 @@ def main() -> int:
         f"A7 one home for {len(ONE_HOME)} things, A8 0 acts on the PC open to a test, "
         f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt], "
         f"A10 0 lines left out of tests [{len(OTHER_CODE_IN_TESTS)} files exempt], "
-        f"A11 every suite listed)"
+        f"A11 every suite listed, A12 PRIVACY.md parity)"
     )
     return 0
 

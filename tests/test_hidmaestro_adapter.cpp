@@ -2980,19 +2980,25 @@ static void test_no_frame_follows_a_disable_under_a_racing_writer() {
     std::thread thread([&] { runInputWriter(adapter, 5, writer); });
     int leaks = 0;
     bool reached = true;
-    for (int round = 0; reached && round < GATE_RACE_ROUNDS; ++round) {
-        reached = watchUntil(prov, adapter, 5, WATCH_CONDITION_DISABLED, WriteGate::Held);
+    for (int round = 0; round < GATE_RACE_ROUNDS; ++round) {
+        if (!watchUntil(prov, adapter, 5, WATCH_CONDITION_DISABLED, WriteGate::Held)) {
+            reached = false;
+            break;
+        }
         const uint32_t heldAt = prov.inputSeq(5);
         writer.waitForAttempts(GATE_RACE_ATTEMPTS_AFTER);
         if (prov.inputSeq(5) != heldAt) leaks++;
-        reached = reached && watchUntil(prov, adapter, 5, WATCH_CONDITION_PRESENT, WriteGate::Open);
+        if (!watchUntil(prov, adapter, 5, WATCH_CONDITION_PRESENT, WriteGate::Open)) {
+            reached = false;
+            break;
+        }
         writer.waitForAttempts(GATE_RACE_ATTEMPTS_AFTER);
     }
     writer.stop = true;
     thread.join();
     EXPECT(reached);
     EXPECT_EQ(leaks, 0);
-    EXPECT(prov.inputSeq(5) > (uint32_t)(2 * GATE_RACE_ROUNDS));
+    if (reached) { EXPECT(prov.inputSeq(5) > (uint32_t)(2 * GATE_RACE_ROUNDS)); }
 }
 
 static void test_the_watch_handle_goes_with_the_pad() {

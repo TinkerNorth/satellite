@@ -8,9 +8,12 @@
 // webserver route owns key minting and persistence.
 #pragma once
 
+#include "core/secret.h"
+
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 enum class PairRequestState : uint8_t {
@@ -36,13 +39,13 @@ struct PairRequestView {
 // Dish → server: "I'm showing <clientPin>; ask the operator to accept." A
 // repeat submit for the same deviceId refreshes in place rather than piling up.
 void submitPairRequest(const std::string& deviceId, const std::string& deviceName,
-                       const std::string& clientIP, const std::string& clientPin);
+                       const std::string& clientIP, std::string_view clientPin);
 
 // Rate-limited variant enforcing at most 2 Path-B requests per IP per 60 s
 // (P2-1 reverse-pairing spam mitigation). Returns false and fills
 // `outRetryAfterSec` when throttled.
 bool trySubmitPairRequest(const std::string& deviceId, const std::string& deviceName,
-                          const std::string& clientIP, const std::string& clientPin,
+                          const std::string& clientIP, std::string_view clientPin,
                           int& outRetryAfterSec);
 
 // Operator rejects. Returns true iff a request for deviceId existed. The
@@ -52,7 +55,8 @@ bool denyPairRequest(const std::string& deviceId);
 // Dish polls for the operator's decision. Returns the state; when Approved,
 // fills outSharedKeyHex exactly once and erases the request (single-use: a
 // replayed poll, or a different device reusing the id, gets None).
-PairRequestState pollPairRequest(const std::string& deviceId, std::string& outSharedKeyHex);
+PairRequestState pollPairRequest(const std::string& deviceId,
+                                 satellite::SecretText& outSharedKeyHex);
 
 // Non-expired Pending requests for the dashboard list + SSE push.
 std::vector<PairRequestView> pendingPairRequests();
@@ -66,7 +70,7 @@ bool pairRequestSnapshot(const std::string& deviceId, std::string& outDeviceName
 // Pending request existed; on success the request flips to Approved (staging
 // mintedKeyHex for the next poll) and outDeviceName/outClientIP are filled.
 // On false the caller discards mintedKeyHex.
-bool acceptPairRequestConfirmed(const std::string& deviceId, const std::string& mintedKeyHex,
+bool acceptPairRequestConfirmed(const std::string& deviceId, std::string_view mintedKeyHex,
                                 std::string& outDeviceName, std::string& outClientIP);
 
 // Register a callback fired when a new Path-B request arrives. Invoked on the

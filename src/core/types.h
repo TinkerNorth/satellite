@@ -3,20 +3,19 @@
 // Pure domain types: no Windows, Winsock, or platform gamepad headers.
 #pragma once
 
-#include "core/bits.h"
-#include "core/byte_order.h"
-
-#include "core/version.h"
 #include "core/audio/audio_codec.h"
 #include "core/audio/audio_jitter.h"
+#include "core/bits.h"
+#include "core/byte_order.h"
+#include "core/secret.h"
+#include "core/version.h"
 
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <string>
-#include <array>
 #include <vector>
-#include <chrono>
 
 inline const char* APP_NAME = "satellite";
 inline const char* APP_TITLE = "Satellite";
@@ -1431,7 +1430,7 @@ struct PairedDevice {
     std::string name;
     std::string lastIP;
     std::string pairedAt;
-    std::string sharedKeyHex; // 64-char hex (32 bytes), the pairing key
+    satellite::SecretText sharedKeyHex; // 64-char hex (32 bytes), the pairing key
     DeviceRole role = DeviceRole::Admin;
     std::string formFactor; // "phone"|"tablet"|"desktop"|"tv"|"handheld"
     std::string platform;   // "android"|"androidtv"|"ios"|"tvos"|"windows"|"linux"|"macos"

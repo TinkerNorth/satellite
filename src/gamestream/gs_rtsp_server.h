@@ -48,7 +48,7 @@ class RtspEncCodec {
     static constexpr size_t HEADER_BYTES = 8U;
     static constexpr size_t TAG_BYTES = 16U;
 
-    static std::optional<std::vector<uint8_t>> seal(const std::array<uint8_t, 16>& riKey,
+    static std::optional<std::vector<uint8_t>> seal(std::span<const uint8_t, 16> riKey,
                                                     uint32_t seq, char direction,
                                                     std::string_view plaintext);
 
@@ -56,7 +56,7 @@ class RtspEncCodec {
         uint32_t seq = 0;
         std::string plaintext;
     };
-    static std::optional<OpenedMessage> open(const std::array<uint8_t, 16>& riKey, char direction,
+    static std::optional<OpenedMessage> open(std::span<const uint8_t, 16> riKey, char direction,
                                              std::span<const uint8_t> frame);
 };
 
@@ -72,7 +72,7 @@ class RtspSessionHandler {
     void updateIdentity(HostIdentity identity);
     void setStreamReadyCallback(StreamReadyCallback cb) { onStreamReady_ = std::move(cb); }
 
-    std::array<uint8_t, 16> activeRiKey() const;
+    SecretArray<16> activeRiKey() const;
     RtspSessionParams negotiatedParams() const;
     RtspSetupTokens setupTokens() const;
 
@@ -102,7 +102,7 @@ class RtspSessionHandler {
     mutable TrackedMutex mutex_{"gamestream.rtsp"};
     HostIdentity identity_;
     IGameStreamMediaBridge* mediaBridge_ = nullptr;
-    std::array<uint8_t, 16> riKey_{};
+    SecretArray<16> riKey_{};
     RtspSessionParams params_{};
     RtspSetupTokens tokens_{};
     uint32_t txEncSeq_ = 0;

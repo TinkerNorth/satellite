@@ -6,6 +6,8 @@
 // and TinkerNorth D-98 specifications.
 #pragma once
 
+#include "core/secret.h"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -176,7 +178,7 @@ struct LaunchRequest {
     bool localAudioPlayMode = false;
     uint32_t surroundAudioInfo = SURROUND_INFO_STEREO;
     uint32_t remoteControllersBitmap = 0;
-    std::array<uint8_t, 16> riKey{};
+    SecretArray<16> riKey{};
     uint32_t riKeyId = 0;
     bool virtualDisplay = false;
     bool doubleRefresh = false;
@@ -451,6 +453,11 @@ class IGameStreamMediaBridge {
     // Starts capture/encode & 5 ms audio streaming once RTSP PLAY finishes
     // configuring video, audio, and control senders.
     virtual bool beginStreaming(const RtspSessionParams& /*params*/) { return true; }
+    // Stops active capture and external-screen media pipeline. Must be safe to call
+    // while holding GameStreamHost::mediaConfigMutex_ (never acquires service.topology).
+    virtual void stopSessionMedia() { stopSession(); }
+    // Releases virtual controllers and held keyboard/mouse state outside mediaConfigMutex_.
+    virtual void releaseSessionInputs() {}
     virtual void stopSession() = 0;
     virtual uint32_t currentAppId() const = 0;
     // Hot-path callback invoked from the zero-lock control receive loop.

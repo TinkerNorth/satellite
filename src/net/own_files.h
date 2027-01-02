@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core/own_file_policy.h"
+#include "core/secret.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -28,7 +29,7 @@ enum class Keeps : uint8_t {
 // One thread at a time.
 class OwnFiles {
   public:
-    using Contents = std::vector<std::string>; // in the order of the files
+    using Contents = std::vector<SecretText>; // in the order of the files (self-wiping)
     using IsWhole = std::function<bool(const Contents&)>;
 
     explicit OwnFiles(std::vector<OwnFile> files, Keeps keeps = Keeps::ACopy);

@@ -1097,7 +1097,7 @@ void runTheServiceOnTheMockBackend(LifecycleWatch& watch, WorkerCalls& calls) {
 
             upsertPairedDevice(d.id(), d.name(), d.ip(), d.keyHex());
             putOrRefuse(svc, d, {pad(0, CONTROLLER_TYPE_PLAYSTATION)}, tally);
-            std::string rotated;
+            satellite::SecretText rotated;
             rotatePairedDeviceKey(d.id(), d.ip(), rotated);
             svc.closeSessionsForDevice(d.id(), CLOSE_REASON_UNPAIRED);
             forgetPairedDevice(d.id());

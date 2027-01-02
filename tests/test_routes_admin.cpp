@@ -190,7 +190,7 @@ static Json parseJson(const std::string& body) {
 static std::string storedKeyHex(const std::string& id) {
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     for (const auto& d : cfg->pairedDevices) {
-        if (d.id == id) return d.sharedKeyHex;
+        if (d.id == id) return std::string(d.sharedKeyHex.view());
     }
     return "";
 }
@@ -1039,7 +1039,21 @@ int main() {
             }
         }
         {
-            TEST("DELETE /api/devices/:id unpairs");
+            TEST("DELETE /api/devices/:id unpairs and purges pending Path-B + staged PAKE");
+            // Stage both a pending Path-B reverse-pair request and a staged SPAKE2+ handshake
+            // for dev-adm-2 before forgetting it.
+            submitPairRequest("dev-adm-2", "Phone", "127.0.0.1", "4821");
+            const PinSnapshot snap = pins.openWindow(6);
+            std::string clientState, msg1;
+            EXPECT(pakeSpake2PlusClientInit(snap.currentPin, "", clientState, msg1));
+            Spake2PlusServerResult pakeSrv;
+            EXPECT(pins.beginPake("spake2plus-x25519", msg1, "dev-adm-2", "Phone", "", "127.0.0.1",
+                                  pakeSrv)
+                       .status == PinVerifyStatus::Ok);
+            std::string clientDerived, clientConfirm;
+            EXPECT(pakeSpake2PlusClientFinish(snap.currentPin, "", clientState, pakeSrv.msg2Hex,
+                                              pakeSrv.confirmHex, clientDerived, &clientConfirm));
+
             auto res = cli.Delete("/api/devices/dev-adm-2");
             EXPECT(res && res->status == 200);
             if (res) {
@@ -1048,6 +1062,13 @@ int main() {
                 EXPECT_EQ(jsonInt(j, "sessionsClosed"), 0L);
             }
             EXPECT_EQ(storedKeyHex("dev-adm-2"), std::string(""));
+            satellite::SecretText pollKey;
+            EXPECT(pollPairRequest("dev-adm-2", pollKey) == PairRequestState::None);
+            satellite::SecretText confirmed;
+            EXPECT(pins.confirmPake("spake2plus-x25519", pakeSrv.pakeSessionId, clientConfirm,
+                                    "dev-adm-2", "", "127.0.0.1", confirmed)
+                       .status != PinVerifyStatus::Ok);
+            pins.closeWindow();
 
             TEST("DELETE /api/devices/:id twice: 404");
             auto gone = cli.Delete("/api/devices/dev-adm-2");

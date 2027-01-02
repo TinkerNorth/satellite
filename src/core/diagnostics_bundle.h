@@ -98,7 +98,7 @@ inline constexpr const char* DIAGNOSTICS_THIS_PC = "this PC";
 inline constexpr const char* DIAGNOSTICS_REDACTED = "[redacted]";
 
 // A pairing key, as text, becomes "[redacted]" in log text.
-void aliasSecret(std::vector<HostAlias>& aliases, const std::string& secret);
+void aliasSecret(std::vector<HostAlias>& aliases, std::string_view secret);
 
 // Each non-empty machine name (the host name, the mDNS instance) becomes
 // "this PC" in log text.

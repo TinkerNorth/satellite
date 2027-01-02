@@ -51,7 +51,7 @@ std::filesystem::path pairingsIn(const std::filesystem::path& storageDir) {
 }
 
 // Nothing for a text that is no list of them. What is no client in it is left out.
-std::optional<std::vector<PairedClient>> clientsIn(const std::string& text) {
+std::optional<std::vector<PairedClient>> clientsIn(std::string_view text) {
     Json root;
     if (!jsonParse(text, root) || !root.is_object()) { return std::nullopt; }
     const auto entries = root.find("clients");
@@ -183,7 +183,7 @@ bool verifyRsaSha256(std::string_view certPem, std::span<const uint8_t> data,
     return EVP_DigestVerifyFinal(ctx.get(), signature.data(), signature.size()) == 1;
 }
 
-std::optional<std::vector<uint8_t>> aes128EcbEncrypt(const std::array<uint8_t, 16>& key,
+std::optional<std::vector<uint8_t>> aes128EcbEncrypt(std::span<const uint8_t, 16> key,
                                                      std::span<const uint8_t> plaintext) {
     if (plaintext.empty() || (plaintext.size() % 16U) != 0U) { return std::nullopt; }
     net::OpensslHandle<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free> ctx(EVP_CIPHER_CTX_new());
@@ -204,7 +204,7 @@ std::optional<std::vector<uint8_t>> aes128EcbEncrypt(const std::array<uint8_t, 1
     return out;
 }
 
-std::optional<std::vector<uint8_t>> aes128EcbDecrypt(const std::array<uint8_t, 16>& key,
+std::optional<std::vector<uint8_t>> aes128EcbDecrypt(std::span<const uint8_t, 16> key,
                                                      std::span<const uint8_t> ciphertext) {
     if (ciphertext.empty() || (ciphertext.size() % 16U) != 0U) { return std::nullopt; }
     net::OpensslHandle<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free> ctx(EVP_CIPHER_CTX_new());
@@ -277,12 +277,13 @@ bool GameStreamTrustStore::loadClientsLocked() {
     if (!pairings_) { return true; }
     std::error_code error; // which reading what should be there meets as well
     std::filesystem::create_directories(storageDir_, error);
-    const OwnFiles::Found found = pairings_->read(
-        [](const OwnFiles::Contents& contents) { return clientsIn(contents.front()).has_value(); });
+    const OwnFiles::Found found = pairings_->read([](const OwnFiles::Contents& contents) {
+        return clientsIn(contents.front().view()).has_value();
+    });
     const bool isLost = found.contents.empty();
     if (isLost && !pairings_->isSettled()) { return false; }
     const std::vector<PairedClient> nobody;
-    clients_ = isLost ? nobody : clientsIn(found.contents.front()).value_or(nobody);
+    clients_ = isLost ? nobody : clientsIn(found.contents.front().view()).value_or(nobody);
     if (isLost && found.file == FileState::Damaged) {
         lostNotice_ = FileNotice{FileTrouble::GameStreamLost, utf8FromPath(found.keptAs)};
     }
@@ -298,7 +299,7 @@ std::vector<PairedClient> GameStreamTrustStore::clientsToChangeLocked() {
 
 // `clients` from now on, here and in the file, or in neither.
 bool GameStreamTrustStore::keepLocked(std::vector<PairedClient> clients) {
-    if (pairings_ && !pairings_->save({textOf(clients)})) { return false; }
+    if (pairings_ && !pairings_->save({SecretText(textOf(clients))})) { return false; }
     clients_ = std::move(clients);
     return true;
 }

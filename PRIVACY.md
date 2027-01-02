@@ -1,6 +1,6 @@
 # Satellite: Privacy Policy
 
-**Effective date:** 2026-12-25.
+**Effective date:** 2027-01-02.
 **Canonical copy:** this file, at
 [`https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md`](https://github.com/TinkerNorth/satellite/blob/main/PRIVACY.md).
 The privacy index on [dish.tinkernorth.com](https://dish.tinkernorth.com/privacy/)
@@ -49,23 +49,82 @@ describing another.
 
 **Configuration.** Satellite keeps its settings in a JSON file: `%APPDATA%\satellite\config.json`
 on Windows, `$XDG_CONFIG_HOME/satellite/config.json` (usually
-`~/.config/satellite/config.json`) on Linux. It holds your settings (the UDP
-port, the screen port, autostart, discovery broadcast, the network interface,
-the controller audio switches, the *Allow screen and sound* switch, the
-*Share crash reports* switch, update preferences) and the list of paired Dish
-clients: each one's name, its public key and the pairing secret Satellite
-derived with it. On Linux Wayland, it also keeps the system's screen-picker
-restore token (`screenRestoreToken`) so your desktop does not have to ask which
-display to share every time. Beside it lies a copy, `config.json.bak`, for the
-day the file is damaged, and a damaged file is kept as `config.json.damaged-1` and
-so on until you delete it. They hold the same as the file does. Nothing in them is
-uploaded anywhere.
+`~/.config/satellite/config.json`) on Linux, and
+`~/Library/Application Support/satellite/config.json` on macOS. It holds your
+settings:
+
+- Network, ports and startup: `udpPort`, `webPort`, `discPort`,
+  `discoveryBroadcastEnabled`, `autoStart`, `networkInterface`,
+  `allowPublicNetwork`, `installDefaultsStamp`.
+- Updates and controller database: `updateChannel`, `autoCheck`,
+  `autoDownload`, `autoInstall`, `updateCheckIntervalHours`, `lastCheckEpoch`,
+  `controllerDbUpdates`, `lastSeenVersion`, `skipVersion`.
+- Input and remote control: `allowMouseControl`, `allowKeyboardControl`,
+  `allowClipboardSync`, `allowRemoteSleep`, `autoApproveGuestGamepad`,
+  `allowReversePairingWhenWindowClosed`.
+- Screen and sound (the *Allow screen and sound* switch and display/audio
+  preferences): `allowScreen`, `screenPort`, `screenDisplayStrategy`,
+  `screenMatchClientMode`, `screenRefreshMultiplier`,
+  `screenBlankPhysicalMonitors`, `screenHdrMode`, `screenPhysicalDisplayId`,
+  `screenSoundStrategy`, `maxVirtualDisplays`, `discoverLocalGames`,
+  `onGameExit`, `sessionMode`, and on Linux Wayland the system's screen-picker
+  restore token (`screenRestoreToken`) so your desktop does not have to ask
+  which display to share every time.
+- Controller audio: `controllerAudio`, `controllerAudioMic`,
+  `controllerAudioSpeaker`, `controllerAudioHaptics`,
+  `controllerAudioKeepDefaultDevice`.
+- Optional GameStream / Moonlight host (off by default): `gamestreamHost`,
+  `gamestreamHttpPort`, `gamestreamAllowDoubleRefresh`.
+- Crash reporting (off by default): `crashReporting`.
+- Paired Dish clients (`pairedDevices`): each paired device's identifier (`id`),
+  display name (`name`), last seen LAN address (`lastIP`), pairing date
+  (`pairedAt`), symmetric pairing key (`sharedKey`), trust role (`role`), and
+  optional device hints (`formFactor`, `platform`).
+
+Beside `config.json` lies a copy, `config.json.bak`, for the day the file is
+damaged, and a damaged file is kept as `config.json.damaged-1` and so on until
+you delete it. They hold the same as the file does. Nothing in them is uploaded
+anywhere.
+
+**Host TLS identity and machine identifier.** In the same configuration folder,
+Satellite generates and stores a self-signed TLS certificate (`server-cert.pem`)
+and its private key (`server-key.pem`, mode `0600` on Linux and macOS, with
+`.bak` / `.damaged-N` recovery copies) for the encrypted LAN client API, plus a
+random local host identifier (`machine-id`) used for LAN discovery and QR
+pairing. Neither the private key nor `machine-id` is sent to TinkerNorth.
+
+**Optional GameStream / Moonlight trust store.** If you enable the opt-in
+GameStream host, Satellite keeps an isolated trust store under `gamestream/`
+inside the configuration folder: its own TLS certificate and private key
+(`gamestream-server-cert.pem`, `gamestream-server-key.pem`) and the list of
+paired GameStream clients (`gamestream_paired.json`, storing `schemaVersion`,
+`isolatedStore`, and the `clients` array where each entry holds `uuid`, `name`,
+`certPem`, `certFingerprintSha256`, `permissions`, `pairedAtUnixSec`, and
+`isPrimary`, with `.bak` / `.damaged-N` copies). Removing or unpairing a
+GameStream client deletes its entry from `gamestream_paired.json`, cancels any
+pending pairing for it, and ends any active session immediately.
+
+**Crash-recovery journals.** While Satellite temporarily changes display
+layout or switches the default audio output during a screen/sound session, it
+records the prior system state in `display_topology_journal.json` and
+`audio_state_journal.json` under `%LOCALAPPDATA%\TinkerNorth\Satellite\` on
+Windows and `~/.local/state/satellite/` on Linux so a crash or power loss
+restores your displays and speakers on the next start. They contain only local
+display/audio device descriptors and no personal or client data.
+
+**Staged update downloads.** When you download an update, Satellite stages the
+downloaded package before verification and install under
+`%LOCALAPPDATA%\satellite\updates\` on Windows,
+`$XDG_CACHE_HOME/satellite/updates/` (usually `~/.cache/satellite/updates/`) on
+Linux, and `$TMPDIR/satellite/updates/` on macOS.
 
 **Logs.** A rolling log of what Satellite is doing (pairings, sessions,
 errors, and that a picture or a sound began or ended, never what was in it or
 which app was open) at `%LOCALAPPDATA%\TinkerNorth\Satellite\logs\` on
-Windows. It stays on disk and is overwritten as it rolls. Linux writes the same
-messages to standard error and, under systemd, to the journal.
+Windows, `~/Library/Logs/Satellite/` on macOS, and
+`$XDG_STATE_HOME/satellite/logs/` (usually `~/.local/state/satellite/logs/`) on
+Linux (in addition to standard error and, under systemd, the journal). It stays
+on disk and is overwritten as it rolls.
 
 **Crash artefacts.** On Windows, a crash writes a minidump to
 `%LOCALAPPDATA%\TinkerNorth\Satellite\dumps\` whether or not crash reporting
@@ -83,10 +142,11 @@ Windows may also send Microsoft its own report of such a crash, exactly as it
 does for any other program on the PC; that is governed by the Windows
 diagnostics settings, not by Satellite's switch. With crash reporting on,
 the Sentry SDK keeps its run state and any report it has not yet delivered
-under `%LOCALAPPDATA%\TinkerNorth\Satellite\sentry\` on Windows and
-`~/.config/satellite/sentry/` on Linux; on Windows the handler's minidumps
-stay there after delivery too. Delete either folder at any time; Satellite
-recreates it only when it needs it again.
+under `%LOCALAPPDATA%\TinkerNorth\Satellite\sentry\` on Windows,
+`~/.config/satellite/sentry/` on Linux, and
+`~/Library/Application Support/satellite/sentry/` on macOS; on Windows the
+handler's minidumps stay there after delivery too. Delete either folder at any
+time; Satellite recreates it only when it needs it again.
 
 **The web UI.** Settings, pairing and diagnostics live in a small web page
 Satellite serves to your own browser on `http://localhost:9877`. It answers
@@ -325,14 +385,22 @@ it is plain JSON.
   installer's Privacy page.
 - **Stop the controller database check.** Settings, Updates, *Check for
   controller updates automatically*, off.
-- **Unpair a device.** Removing a Dish client from the paired list deletes
-  its key from the configuration, and ends its picture and its sound.
+- **Unpair a device.** Removing a Dish client from the paired list deletes its
+  record and wipes its `sharedKey` from `config.json`, purges any pending
+  pairing requests or staged key handshakes for it, closes its active
+  sessions and virtual controllers, and ends its picture, sound, and ended
+  stream history immediately. Unpairing a GameStream client removes it from
+  `gamestream_paired.json`, clears any in-flight pairing state, wipes its
+  session keys, and stops any active stream.
 - **Uninstall.** The Windows uninstaller removes the program files. The
   configuration in `%APPDATA%\satellite\` and the state under
-  `%LOCALAPPDATA%\TinkerNorth\Satellite\` are left behind so that
-  reinstalling restores your pairings; delete both folders by hand to remove
-  everything. On Linux, removing the package leaves `~/.config/satellite/`
-  for the same reason.
+  `%LOCALAPPDATA%\TinkerNorth\Satellite\` and `%LOCALAPPDATA%\satellite\updates\`
+  are left behind so that reinstalling restores your pairings; delete those
+  folders by hand to remove everything. On Linux, removing the package leaves
+  `~/.config/satellite/`, `~/.local/state/satellite/`, and
+  `~/.cache/satellite/updates/` for the same reason. On macOS, remove
+  `~/Library/Application Support/satellite/` and `~/Library/Logs/Satellite/` to
+  delete all stored state.
 - **Verify any of this.** Satellite is free software under
   [LGPL-3.0-or-later](LICENSE). Every claim above is checkable in this
   repository, and you can build the binary yourself.

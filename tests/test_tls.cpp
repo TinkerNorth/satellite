@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // net/tls.cpp: the certificates that Satellite serves with, each with its key in two files.
 #include "core/file_util.h"
+#include "given_back_memory.h"
 #include "net/openssl_handles.h"
 #include "net/tls.h"
 #include "test_util.h"
 #include "unreadable_file.h"
 
+#include <openssl/bio.h>
+#include <openssl/buffer.h>
 #include <openssl/pem.h>
 
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 
 #ifndef _WIN32
@@ -235,8 +239,98 @@ void testFingerprint() {
 
     TEST("what is no certificate has none");
     EXPECT_EQ(certSha256Hex(""), std::string());
-    EXPECT_EQ(certSha256Hex(pair->keyPem), std::string());
+    EXPECT_EQ(certSha256Hex(pair->keyPem.view()), std::string());
     EXPECT_EQ(certSha256Hex(pair->certPem.substr(0, pair->certPem.size() / 2)), std::string());
+}
+
+void testPrivateKeyBufferIsWipedOnFree() {
+    // Construct the PEM banner dynamically so no static secret-banner literal sits in source.
+    const std::string pemHeader = std::string("-----BEGIN ") + "PRIVATE KEY-----";
+
+    TEST("SAT-21: makeCertificate() wipes C++ key storage even while watched during generation");
+    {
+        const satellite::test::GivenBackMemory watchedDuringMake(pemHeader);
+        {
+            const auto made = makeCertificate("satellite-wipe-test");
+            EXPECT(made.has_value());
+            EXPECT(made && made->keyPem.view().find(pemHeader) != std::string_view::npos);
+        }
+        EXPECT_EQ(watchedDuringMake.blocksWithTheSecret(), 0);
+    }
+
+    TEST("SAT-21: pre-grown WipingBioHandle avoids reallocs and wipes full BUF_MEM on normal "
+         "and error/exception exits");
+    {
+        auto verifyBioWiped = [](bool simulateThrow) {
+            BUF_MEM* observedBm = nullptr;
+            char* initialPtr = nullptr;
+            size_t observedMax = 0U;
+            bool caught = false;
+            try {
+                satellite::net::WipingBioHandle bio = satellite::net::makePresizedSecretBio();
+                EXPECT(bio != nullptr);
+                if (!bio) return;
+                EXPECT_EQ(BIO_get_mem_ptr(bio.get(), &observedBm), 1);
+                EXPECT(observedBm != nullptr && observedBm->data != nullptr);
+                if (observedBm == nullptr) return;
+                EXPECT(observedBm->max >= satellite::net::SECRET_KEY_BIO_INITIAL_BYTES);
+                EXPECT_EQ(observedBm->length, size_t{0});
+                initialPtr = observedBm->data;
+                observedMax = observedBm->max;
+
+                // Keep BUF_MEM alive after BIO_free() so the test can assert every byte was
+                // zeroed by WipingBioDeleter without reading freed memory under ASan.
+                BIO_set_close(bio.get(), BIO_NOCLOSE);
+
+                // Write 2 KiB line-by-line (larger than RSA-2048 PEM) and verify zero reallocs.
+                const std::string line(64U, 'K');
+                for (int i = 0; i < 32; ++i) {
+                    EXPECT_EQ(BIO_write(bio.get(), line.data(), static_cast<int>(line.size())),
+                              static_cast<int>(line.size()));
+                }
+                EXPECT(observedBm->data == initialPtr);
+
+                if (simulateThrow) { throw std::runtime_error("simulated PEM export failure"); }
+            } catch (const std::runtime_error&) { caught = true; }
+            EXPECT_EQ(caught, simulateThrow);
+            EXPECT(observedBm != nullptr && observedBm->data != nullptr);
+            if (observedBm != nullptr) {
+                bool allZero = true;
+                for (size_t i = 0U; i < observedMax; ++i) {
+                    if (observedBm->data[i] != '\0') {
+                        allZero = false;
+                        break;
+                    }
+                }
+                EXPECT(allZero);
+                BUF_MEM_free(observedBm);
+            }
+        };
+        verifyBioWiped(/*simulateThrow=*/false);
+        verifyBioWiped(/*simulateThrow=*/true);
+    }
+
+    TEST("SAT-21 / R7: ownCertificate and CertificateWithKey wipe private-key PEM memory on "
+         "reload");
+    const fs::path folder = freshFolder();
+    std::string keySnippet;
+    {
+        const OwnCertificate first = certificateOf(folder);
+        EXPECT(first.pair.has_value());
+        if (!first.pair) return;
+        const std::string_view fullKey = first.pair->keyPem.view();
+        EXPECT(fullKey.size() > 160U);
+        keySnippet.assign(fullKey.substr(64U, 48U));
+    }
+
+    const satellite::test::GivenBackMemory watched(keySnippet);
+    {
+        const OwnCertificate loaded = certificateOf(folder);
+        EXPECT(loaded.pair.has_value());
+        EXPECT(loaded.pair &&
+               loaded.pair->keyPem.view().find(keySnippet) != std::string_view::npos);
+    }
+    EXPECT_EQ(watched.blocksWithTheSecret(), 0);
 }
 
 } // namespace
@@ -249,6 +343,7 @@ int main() {
         testWhatCannotBeRead();
         testNowhereToPutIt();
         testFingerprint();
+        testPrivateKeyBufferIsWipedOnFree();
         return 0;
     });
 }

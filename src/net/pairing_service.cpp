@@ -13,12 +13,10 @@
 
 namespace {
 // Mint a fresh 32-byte pairing key as hex; the caller persists it.
-std::string mintPairingKeyHex() {
-    uint8_t key[32];
-    randombytes_buf(key, sizeof(key));
-    std::string hex = hexEncode(key, sizeof(key));
-    sodium_memzero(key, sizeof(key));
-    return hex;
+satellite::SecretText mintPairingKeyHex() {
+    satellite::SecretArray<32> key;
+    randombytes_buf(key.data(), key.size());
+    return satellite::hexEncodeSecret(key.data(), key.size());
 }
 
 bool replaceDevice(Config& cfg, PairedDevice& dev) {
@@ -52,7 +50,7 @@ bool removeDevice(Config& cfg, const std::string& deviceId, bool& removed) {
 }
 
 bool rekeyDevice(Config& cfg, const std::string& deviceId, const std::string& clientIP,
-                 std::string& outKeyHex, bool& rotated) {
+                 satellite::SecretText& outKeyHex, bool& rotated) {
     for (auto& d : cfg.pairedDevices) {
         if (d.id != deviceId) continue;
         outKeyHex = mintPairingKeyHex();
@@ -87,7 +85,7 @@ bool refreshDevice(Config& cfg, const std::string& deviceId, const std::string& 
 } // namespace
 
 DeviceRole upsertPairedDevice(const std::string& deviceId, const std::string& deviceName,
-                              const std::string& clientIP, const std::string& sharedKeyHex) {
+                              const std::string& clientIP, std::string_view sharedKeyHex) {
     PairedDevice dev;
     dev.id = deviceId;
     dev.name = deviceName.empty() ? ("Device-" + deviceId.substr(0, 8)) : deviceName;
@@ -114,7 +112,7 @@ bool setPairedDeviceRole(const std::string& deviceId, DeviceRole role) {
 }
 
 bool rotatePairedDeviceKey(const std::string& deviceId, const std::string& clientIP,
-                           std::string& outKeyHex) {
+                           satellite::SecretText& outKeyHex) {
     bool rotated = false;
     g_configStore->update(
         [&](Config& cfg) { return rekeyDevice(cfg, deviceId, clientIP, outKeyHex, rotated); });
@@ -122,16 +120,16 @@ bool rotatePairedDeviceKey(const std::string& deviceId, const std::string& clien
 }
 
 bool confirmPairing(const std::string& deviceId) {
-    const std::string keyHex = mintPairingKeyHex();
+    const satellite::SecretText keyHex = mintPairingKeyHex();
     std::string name, ip;
-    if (!acceptPairRequestConfirmed(deviceId, keyHex, name, ip)) {
+    if (!acceptPairRequestConfirmed(deviceId, keyHex.view(), name, ip)) {
         logMsg(LogLevel::WARN, "pairing",
                "Accept for " + deviceId +
                    " did nothing; the request already expired or was withdrawn. Ask the device "
                    "to tap Pair again");
         return false;
     }
-    upsertPairedDevice(deviceId, name, ip, keyHex);
+    upsertPairedDevice(deviceId, name, ip, keyHex.view());
     logMsg(LogLevel::INFO, "pairing", "Paired device via prompt: " + deviceId + " (" + ip + ")");
     return true;
 }

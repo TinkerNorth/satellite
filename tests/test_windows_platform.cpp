@@ -159,43 +159,43 @@ static void testResolvePairingSharedKey() {
     std::string clientPkHex = hexEncode(clientPk, 32);
 
     TEST("resolvePairingSharedKey: valid client key derives an ECDH key");
-    std::string k1;
+    satellite::SecretText k1;
     PairingKeyOutcome o1 = resolvePairingSharedKey(clientPkHex, serverPk, serverSk, k1);
     EXPECT(o1 == PairingKeyOutcome::Derived);
     EXPECT_EQ(k1.size(), size_t{64});
 
     TEST("resolvePairingSharedKey: derivation is deterministic for fixed inputs");
-    std::string k1b;
+    satellite::SecretText k1b;
     PairingKeyOutcome o1b = resolvePairingSharedKey(clientPkHex, serverPk, serverSk, k1b);
     EXPECT(o1b == PairingKeyOutcome::Derived);
     EXPECT_EQ(k1, k1b);
 
     TEST("resolvePairingSharedKey: empty client key mints a random key");
-    std::string k2;
+    satellite::SecretText k2;
     PairingKeyOutcome o2 = resolvePairingSharedKey("", serverPk, serverSk, k2);
     EXPECT(o2 == PairingKeyOutcome::Random);
     EXPECT_EQ(k2.size(), size_t{64});
 
     TEST("resolvePairingSharedKey: random keys differ across calls");
-    std::string k2b;
+    satellite::SecretText k2b;
     resolvePairingSharedKey("", serverPk, serverSk, k2b);
     EXPECT(k2 != k2b);
 
     TEST("resolvePairingSharedKey: malformed hex is rejected, not silently randomized");
-    std::string k3 = "sentinel";
+    satellite::SecretText k3("sentinel");
     PairingKeyOutcome o3 = resolvePairingSharedKey("zzzz", serverPk, serverSk, k3);
     EXPECT(o3 == PairingKeyOutcome::InvalidClientKey);
     EXPECT(k3.empty());
 
     TEST("resolvePairingSharedKey: wrong-length client key is rejected");
-    std::string k4;
+    satellite::SecretText k4;
     PairingKeyOutcome o4 = resolvePairingSharedKey("abcd", serverPk, serverSk, k4);
     EXPECT(o4 == PairingKeyOutcome::InvalidClientKey);
     EXPECT(k4.empty());
 
     TEST("resolvePairingSharedKey: low-order (all-zero) client key is rejected");
     std::string allZero(64, '0');
-    std::string k5 = "sentinel";
+    satellite::SecretText k5("sentinel");
     PairingKeyOutcome o5 = resolvePairingSharedKey(allZero, serverPk, serverSk, k5);
     EXPECT(o5 == PairingKeyOutcome::InvalidClientKey);
     EXPECT(k5.empty());

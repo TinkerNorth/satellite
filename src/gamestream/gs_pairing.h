@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/pairing_backoff.h"
+#include "core/secret.h"
 #include "core/tracked_mutex.h"
 #include "gamestream/gs_trust_store.h"
 
@@ -43,8 +44,7 @@ class GameStreamPairing {
     using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
 
     explicit GameStreamPairing(GameStreamTrustStore& trustStore, ClockFn clockFn = {});
-    // Wipes what windows still open hold. No lock: an object being destroyed has no other user.
-    ~GameStreamPairing();
+    ~GameStreamPairing() = default;
 
     // Opens a time-bounded operator PIN window (never always-live).
     bool openPinWindow(std::string pin, uint32_t ttlSec = 120);
@@ -53,6 +53,9 @@ class GameStreamPairing {
     bool openOtpWindow(std::string otpPin, std::string passphrase, uint32_t ttlSec = 120);
 
     void closePairingWindows();
+    // Purges any in-flight pairing state (phases 1..4) for `uniqueId`,
+    // auto-wiping its SecretArray fields. Returns number of entries removed.
+    size_t forgetClient(std::string_view uniqueId);
     bool isPinWindowOpen() const;
     bool isOtpWindowOpen() const;
 
@@ -89,13 +92,13 @@ class GameStreamPairing {
 
     // Derives the standard Moonlight/Sunshine AES-128-ECB pairing key:
     // SHA-256(salt || pin)[0..16].
-    static std::array<uint8_t, 16> derivePairingKey(const std::array<uint8_t, 16>& salt,
-                                                    std::string_view pin);
+    static SecretArray<16> derivePairingKey(const std::array<uint8_t, 16>& salt,
+                                            std::string_view pin);
 
     // Derives Apollo OTP proof: SHA-256(otpPin || passphrase || salt).
-    static std::array<uint8_t, 32> deriveApolloOtpProof(std::string_view otpPin,
-                                                        std::string_view passphrase,
-                                                        std::span<const uint8_t> salt);
+    static SecretArray<32> deriveApolloOtpProof(std::string_view otpPin,
+                                                std::string_view passphrase,
+                                                std::span<const uint8_t> salt);
 
   private:
     struct PendingSession {
@@ -106,23 +109,23 @@ class GameStreamPairing {
         std::string clientCertFingerprint;
         std::vector<uint8_t> clientCertSig;
         std::array<uint8_t, 16> salt{};
-        std::array<uint8_t, 16> aesKey{};
-        std::array<uint8_t, 16> serverSecret{};
-        std::array<uint8_t, 16> serverChallenge{};
-        std::array<uint8_t, 32> clientExpectedHash{};
+        SecretArray<16> aesKey{};
+        SecretArray<16> serverSecret{};
+        SecretArray<16> serverChallenge{};
+        SecretArray<32> clientExpectedHash{};
         int phase = 0; // 1..4
         std::chrono::steady_clock::time_point expiresAt{};
 
-        // A move copies the arrays, so each side wipes its own when it goes.
-        PendingSession() = default;
-        PendingSession(PendingSession&&) noexcept = default;
-        PendingSession& operator=(PendingSession&&) noexcept = default;
-        ~PendingSession() { wipeSecrets(); }
-        void wipeSecrets() noexcept;
+        void clearSecrets() noexcept {
+            aesKey.wipe();
+            serverSecret.wipe();
+            serverChallenge.wipe();
+            clientExpectedHash.wipe();
+        }
     };
 
     std::chrono::steady_clock::time_point now() const;
-    void wipeWindowsAndPendingLocked() noexcept;
+    void clearWindowsAndPendingLocked() noexcept;
     uint32_t checkBackoffLocked(std::string_view clientIp,
                                 std::chrono::steady_clock::time_point t) const;
     uint32_t recordFailureAndBurnLocked(std::string_view clientIp,
@@ -133,11 +136,11 @@ class GameStreamPairing {
     ClockFn clockFn_;
     mutable TrackedMutex mutex_{"gamestream.pairing"};
 
-    std::string activePin_;
+    SecretText activePin_;
     std::chrono::steady_clock::time_point pinExpiresAt_{};
 
-    std::string activeOtpPin_;
-    std::string activeOtpPassphrase_;
+    SecretText activeOtpPin_;
+    SecretText activeOtpPassphrase_;
     std::chrono::steady_clock::time_point otpExpiresAt_{};
 
     std::unordered_map<std::string, PendingSession> pendingByUniqueId_;
