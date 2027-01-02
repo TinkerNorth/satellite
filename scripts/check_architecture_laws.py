@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """
-Satellite Architecture Laws Gate (Laws A1-A11).
+Satellite Architecture Laws Gate (Laws A1-A12).
 
 Single zero-dependency Python 3 (stdlib-only, `python3 -I` safe) CI guardrail
 enforcing the Round-4 layer boundaries, OS-abstraction discipline, hot-path
 lock bans, single Windows capture/encode ownership, file-size shrink-only
 ratchets, web ES-module / CSP hygiene, one home for what is easy to get wrong, a
 test guard that covers what src/ can do to the PC, no source that nothing builds,
-no code of the product that a test's build leaves out, and every suite on the list
-that says what is tested.
+no code of the product that a test's build leaves out, every suite on the list
+that says what is tested, and PRIVACY.md parity with persisted files and keys.
 
 Usage:
   python3 -I scripts/check_architecture_laws.py
@@ -1256,34 +1256,101 @@ PRIVACY_PERSISTED_FILES = (
     "display_topology_journal.json",
     "audio_state_journal.json",
 )
-CONFIG_JSON_KEY_RE = re.compile(r'\b(?:j|o)\["([A-Za-z0-9_]+)"\]\s*=')
+CONFIG_JSON_ANCHOR_RE = re.compile(r"\bserializeConfigObj\s*\(")
+CONFIG_JSON_KEY_RE = re.compile(r'\b[A-Za-z_][A-Za-z0-9_]*\["([A-Za-z0-9_]+)"\]\s*=')
+GS_TRUST_ANCHOR_RE = re.compile(r"\btextOf\s*\(\s*const\s+std::vector\s*<\s*PairedClient\s*>")
+GS_JSON_KEY_RE = re.compile(r'\{\s*"([A-Za-z0-9_]+)"\s*,')
+
+
+def _extract_brace_body(src: str, anchor_re: re.Pattern[str]) -> str | None:
+    """Return the brace-delimited body following the first match of anchor_re."""
+    m = anchor_re.search(src)
+    if not m:
+        return None
+    open_idx = src.find("{", m.end())
+    if open_idx == -1:
+        return None
+    depth = 0
+    in_str = False
+    quote = ""
+    i = open_idx
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                in_str = False
+        else:
+            if ch in ('"', "'"):
+                in_str = True
+                quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[open_idx : i + 1]
+        i += 1
+    return None
 
 
 def check_law_a12(repo_root: Path, errors: list[str]) -> None:
-    """Law A12: PRIVACY.md documents every serialized config key and persisted file."""
+    """Law A12: PRIVACY.md documents every serialized config/trust key and persisted file."""
     privacy_path = repo_root / "PRIVACY.md"
     config_json_path = repo_root / "src/core/config_json.h"
-    if not privacy_path.is_file() or not config_json_path.is_file():
+    gs_trust_path = repo_root / "src/gamestream/gs_trust_store.cpp"
+
+    if not privacy_path.is_file():
+        errors.append("[A12] PRIVACY.md is missing")
         return
     privacy = privacy_path.read_text(encoding="utf-8", errors="replace")
-    config_src = strip_cpp(
-        config_json_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
-    )
-    fn_start = config_src.find("serializeConfigObj")
-    fn_end = (
-        config_src.find("inline std::string serializeConfig(", fn_start) if fn_start != -1 else -1
-    )
-    if fn_start != -1 and fn_end != -1:
-        keys = sorted(set(CONFIG_JSON_KEY_RE.findall(config_src[fn_start:fn_end])))
+
+    if not config_json_path.is_file():
+        errors.append("[A12] src/core/config_json.h is missing")
+    else:
+        config_src = strip_cpp(
+            config_json_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+        )
+        body = _extract_brace_body(config_src, CONFIG_JSON_ANCHOR_RE)
+        keys = sorted(set(CONFIG_JSON_KEY_RE.findall(body))) if body is not None else []
+        if not keys:
+            errors.append(
+                "[A12] src/core/config_json.h: could not extract serialized keys from "
+                "serializeConfigObj()"
+            )
         for key in keys:
             if f"`{key}`" not in privacy:
                 errors.append(
                     f"[A12] PRIVACY.md: persisted config.json key `{key}` from "
                     f"src/core/config_json.h is not documented"
                 )
+
+    if not gs_trust_path.is_file():
+        errors.append("[A12] src/gamestream/gs_trust_store.cpp is missing")
+    else:
+        gs_src = strip_cpp(
+            gs_trust_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+        )
+        gs_body = _extract_brace_body(gs_src, GS_TRUST_ANCHOR_RE)
+        gs_keys = sorted(set(GS_JSON_KEY_RE.findall(gs_body))) if gs_body is not None else []
+        if not gs_keys:
+            errors.append(
+                "[A12] src/gamestream/gs_trust_store.cpp: could not extract serialized keys "
+                "from textOf()"
+            )
+        for key in gs_keys:
+            if f"`{key}`" not in privacy:
+                errors.append(
+                    f"[A12] PRIVACY.md: persisted gamestream_paired.json key `{key}` from "
+                    f"src/gamestream/gs_trust_store.cpp is not documented"
+                )
+
     for fname in PRIVACY_PERSISTED_FILES:
-        if fname not in privacy:
-            errors.append(f"[A12] PRIVACY.md: persisted file '{fname}' is not documented")
+        if f"`{fname}`" not in privacy:
+            errors.append(f"[A12] PRIVACY.md: persisted file `{fname}` is not documented")
 
 
 # ── Self-Test Suite ──────────────────────────────────────────────────────────
@@ -1461,20 +1528,59 @@ def run_self_test() -> int:
         ]
         write("docs/ARCHITECTURE.md", "### Suites by area\n| Area | `a` |\n")
         assert broken(check_law_a11) == []
+        # Law A12 fail-closed self-tests: missing files, missing anchors,
+        # unbackticked file names, arbitrary object variable names, and
+        # gamestream_paired.json keys.
+        a12_missing = broken(check_law_a12)
+        assert any("PRIVACY.md is missing" in e for e in a12_missing), (
+            f"A12 failed open on missing PRIVACY.md: {a12_missing}"
+        )
+        write("PRIVACY.md", "prose_config.json_prose\n")
+        a12_missing_src = broken(check_law_a12)
+        assert any("config_json.h is missing" in e for e in a12_missing_src), (
+            f"A12 failed open on missing config_json.h: {a12_missing_src}"
+        )
+        assert any("gs_trust_store.cpp is missing" in e for e in a12_missing_src), (
+            f"A12 failed open on missing gs_trust_store.cpp: {a12_missing_src}"
+        )
+        assert any("`config.json`" in e for e in a12_missing_src), (
+            f"A12 accepted unbackticked filename in prose: {a12_missing_src}"
+        )
+        write("src/core/config_json.h", "inline int renamedHelper() { return 0; }\n")
+        write("src/gamestream/gs_trust_store.cpp", "static int unrelated() { return 0; }\n")
+        a12_anchor = broken(check_law_a12)
+        assert any("serializeConfigObj()" in e for e in a12_anchor), (
+            f"A12 failed open on missing serializeConfigObj anchor: {a12_anchor}"
+        )
+        assert any("textOf()" in e for e in a12_anchor), (
+            f"A12 failed open on missing textOf anchor: {a12_anchor}"
+        )
         write(
             "src/core/config_json.h",
             'inline JsonOut serializeConfigObj(const Config& cfg) {\n'
             '    j["udpPort"] = cfg.udpPort;\n'
-            '    o["sharedKey"] = d.sharedKeyHex;\n'
-            '}\ninline std::string serializeConfig(const Config&) { return ""; }\n',
+            '    nested["sneakyKey"] = d.sharedKeyHex;\n'
+            '}\n',
         )
-        write("PRIVACY.md", "Only `udpPort` and config.json.\n")
+        write(
+            "src/gamestream/gs_trust_store.cpp",
+            'std::string textOf(const std::vector<PairedClient>& clients) {\n'
+            '    entries.push_back(JsonOut{{"pairedAtUnixSec", c.pairedAtUnixSec}, '
+            '{"isPrimary", c.isPrimary}});\n'
+            '    return jsonDumpPretty(JsonOut{{"clients", std::move(entries)}});\n'
+            '}\n',
+        )
+        write("PRIVACY.md", "Only `udpPort` and `config.json`.\n")
         a12_errs = broken(check_law_a12)
-        assert any("`sharedKey`" in e for e in a12_errs), f"A12 missed key: {a12_errs}"
-        assert any("server-key.pem" in e for e in a12_errs), f"A12 missed file: {a12_errs}"
+        assert any("`sneakyKey`" in e for e in a12_errs), f"A12 missed non-j/o key: {a12_errs}"
+        assert any("`pairedAtUnixSec`" in e for e in a12_errs), f"A12 missed gs key: {a12_errs}"
+        assert any("`isPrimary`" in e for e in a12_errs), f"A12 missed gs key: {a12_errs}"
+        assert any("`server-key.pem`" in e for e in a12_errs), f"A12 missed file: {a12_errs}"
         write(
             "PRIVACY.md",
-            "`udpPort` `sharedKey` " + " ".join(PRIVACY_PERSISTED_FILES) + "\n",
+            "`udpPort` `sneakyKey` `pairedAtUnixSec` `isPrimary` `clients` "
+            + " ".join(f"`{f}`" for f in PRIVACY_PERSISTED_FILES)
+            + "\n",
         )
         assert broken(check_law_a12) == []
 

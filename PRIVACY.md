@@ -97,11 +97,12 @@ pairing. Neither the private key nor `machine-id` is sent to TinkerNorth.
 GameStream host, Satellite keeps an isolated trust store under `gamestream/`
 inside the configuration folder: its own TLS certificate and private key
 (`gamestream-server-cert.pem`, `gamestream-server-key.pem`) and the list of
-paired GameStream clients (`gamestream_paired.json`, storing each client's
-UUID, name, certificate, fingerprint and permissions, with `.bak` /
-`.damaged-N` copies). Removing or unpairing a GameStream client deletes its
-entry from `gamestream_paired.json`, cancels any pending pairing for it, and
-ends any active session immediately.
+paired GameStream clients (`gamestream_paired.json`, storing `schemaVersion`,
+`isolatedStore`, and the `clients` array where each entry holds `uuid`, `name`,
+`certPem`, `certFingerprintSha256`, `permissions`, `pairedAtUnixSec`, and
+`isPrimary`, with `.bak` / `.damaged-N` copies). Removing or unpairing a
+GameStream client deletes its entry from `gamestream_paired.json`, cancels any
+pending pairing for it, and ends any active session immediately.
 
 **Crash-recovery journals.** While Satellite temporarily changes display
 layout or switches the default audio output during a screen/sound session, it

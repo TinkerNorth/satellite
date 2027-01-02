@@ -1199,7 +1199,7 @@ void scanGogInstallDirectory(const std::filesystem::path& installDir,
             const std::string gameKey = "gog_" + parsed->gameId;
             for (const auto& userDir : std::filesystem::directory_iterator(webcacheRoot, ec)) {
                 if (!userDir.is_directory(ec)) continue;
-                const std::filesystem::path gameCache = userDir.path() / gameKey;
+                const std::filesystem::path gameCache = userDir.path() / pathFromUtf8(gameKey);
                 if (!std::filesystem::is_directory(gameCache, ec)) continue;
                 for (const auto& img : std::filesystem::directory_iterator(gameCache, ec)) {
                     if (!img.is_regular_file(ec)) continue;
