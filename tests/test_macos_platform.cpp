@@ -430,10 +430,10 @@ static void testRandomHelpers() {
 // Returns a 4-digit PIN guaranteed != both snapshot PINs (flips the first
 // digit of current; if that collides with previous, flips one more step).
 static std::string wrongPinFor(const PinSnapshot& s) {
-    std::string w = s.currentPin;
+    std::string w(s.currentPin.view());
     for (int step = 1; step <= 2; step++) {
         w[0] = static_cast<char>('0' + ((s.currentPin[0] - '0') + step) % 10);
-        if (w != s.previousPin) return w;
+        if (w != s.previousPin.view()) return w;
     }
     return w;
 }
@@ -450,7 +450,7 @@ static void testPinSnapshotInitial() {
     TEST("snapshot: open window issues a 4-digit PIN with 120 s countdown");
     EXPECT(s.state == PinState::PinActive);
     EXPECT_EQ(s.currentPin.size(), size_t{4});
-    EXPECT(s.currentPin.find_first_not_of("0123456789") == std::string::npos);
+    EXPECT(s.currentPin.view().find_first_not_of("0123456789") == std::string_view::npos);
     EXPECT(s.secondsRemaining > 0 && s.secondsRemaining <= 120);
 }
 

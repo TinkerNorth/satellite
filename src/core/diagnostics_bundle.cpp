@@ -299,8 +299,8 @@ std::vector<HostAlias> aliasHosts(const std::vector<HostIdentity>& connected,
     return out;
 }
 
-void aliasSecret(std::vector<HostAlias>& aliases, const std::string& secret) {
-    addAlias(aliases, secret, DIAGNOSTICS_REDACTED);
+void aliasSecret(std::vector<HostAlias>& aliases, std::string_view secret) {
+    addAlias(aliases, std::string(secret), DIAGNOSTICS_REDACTED);
 }
 
 void aliasMachine(std::vector<HostAlias>& aliases, const std::vector<std::string>& names) {

@@ -141,33 +141,39 @@ PairReply runFivePhaseClient(GameStreamPairing& pairing, const TestClientCreds& 
     return pairing.handlePairChallengeMtls(client.fp, client.uuid);
 }
 
-void testDestructionWipesOpenWindows() {
-    TEST("~GameStreamPairing: open windows' secrets are wiped from the memory it leaves");
-    GameStreamTrustStore store;
-    alignas(GameStreamPairing) std::array<unsigned char, sizeof(GameStreamPairing)> memory{};
-    auto* const pairing = new (memory.data()) GameStreamPairing(store);
-    EXPECT(pairing->openPinWindow("4821736") && pairing->openOtpWindow("9054127", "correct-horse"));
-    // Each without its first character, which the string's own destructor may clear.
-    const auto held = [&memory] {
-        int found = 0;
-        for (const std::string_view secret : {"821736", "054127", "orrect-horse"}) {
-            const auto at = std::search(memory.begin(), memory.end(), secret.begin(), secret.end());
-            found += at != memory.end() ? 1 : 0;
-        }
-        return found;
-    };
-    EXPECT_EQ(held(), 3);
-    // Called where the compiler cannot look inside, or it may take the memory for dead.
-    void (*volatile const destroy)(GameStreamPairing*) = [](GameStreamPairing* gone) {
-        gone->~GameStreamPairing();
-    };
-    destroy(pairing);
-    EXPECT_EQ(held(), 0);
-}
-
 using satellite::test::GivenBackMemory;
 
-std::string_view textOf(const std::array<uint8_t, 16>& secret) {
+void testDestructionWipesOpenWindows() {
+    TEST("~GameStreamPairing: open windows' secrets leave no SSO residue and are wiped on free");
+    for (const std::string_view watchedSecret : {"4821736", "9054127", "correct-horse"}) {
+        GameStreamTrustStore store;
+        alignas(GameStreamPairing) std::array<unsigned char, sizeof(GameStreamPairing)> memory{};
+        auto* const pairing = new (memory.data()) GameStreamPairing(store);
+        EXPECT(pairing->openPinWindow("4821736") &&
+               pairing->openOtpWindow("9054127", "correct-horse"));
+        const auto held = [&memory] {
+            int found = 0;
+            for (const std::string_view secret : {"821736", "054127", "orrect-horse"}) {
+                const auto at =
+                    std::search(memory.begin(), memory.end(), secret.begin(), secret.end());
+                found += at != memory.end() ? 1 : 0;
+            }
+            return found;
+        };
+        // SecretText never uses SSO, so zero secret bytes sit inside the object footprint.
+        EXPECT_EQ(held(), 0);
+        const GivenBackMemory watched(watchedSecret);
+        // Called where the compiler cannot look inside, or it may take the memory for dead.
+        void (*volatile const destroy)(GameStreamPairing*) = [](GameStreamPairing* gone) {
+            gone->~GameStreamPairing();
+        };
+        destroy(pairing);
+        EXPECT_EQ(held(), 0);
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+}
+
+std::string_view textOf(std::span<const uint8_t> secret) {
     return {reinterpret_cast<const char*>(secret.data()), secret.size()};
 }
 
@@ -199,7 +205,7 @@ void testDestructionWipesAPairingThatIsHalfway() {
         EXPECT(
             runFivePhaseClient(*pairing, client, "192.168.1.50", "4821", false, &secret).status ==
             PairStatus::Ok);
-        const GivenBackMemory watched(textOf(isTheKey ? key : secret));
+        const GivenBackMemory watched(textOf(isTheKey ? key.raw() : secret));
         pairing.reset();
         EXPECT_EQ(watched.blocksWithTheSecret(), 0);
     }
@@ -248,6 +254,28 @@ void testOtpSignedByAnother() {
     EXPECT(reply.status == PairStatus::PinBurned);
     EXPECT(!pairing.isOtpWindowOpen());
     EXPECT_EQ(store.clientCount(), size_t{0});
+}
+
+void testDerivationWipesSecretInputs() {
+    TEST("SAT-21: derivePairingKey wipes PIN buffer before freeing heap memory");
+    {
+        const std::string pin = "PinCanary-9876543210-Secret";
+        const GivenBackMemory watched(pin);
+        const auto key = GameStreamPairing::derivePairingKey(clientSalt(), pin);
+        EXPECT_EQ(key.size(), size_t{16});
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+
+    TEST("SAT-21: deriveApolloOtpProof wipes OTP PIN and passphrase buffers before freeing memory");
+    const std::string otpPin = "OtpPinCanary-11223344";
+    const std::string passphrase = "ApolloPassphraseCanary-CorrectHorseBatteryStaple";
+    for (const std::string_view secret : {std::string_view(otpPin), std::string_view(passphrase)}) {
+        const GivenBackMemory watched(secret);
+        const auto proof =
+            GameStreamPairing::deriveApolloOtpProof(otpPin, passphrase, clientSalt());
+        EXPECT_EQ(proof.size(), size_t{32});
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
 }
 
 } // namespace
@@ -392,5 +420,6 @@ int main() {
         testDestructionWipesAPairingThatIsHalfway();
         testLockedOutAtEveryStep();
         testOtpSignedByAnother();
+        testDerivationWipesSecretInputs();
     });
 }

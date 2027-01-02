@@ -4,6 +4,8 @@
 // made only where there is none, or none any more that could be used.
 #pragma once
 
+#include "core/secret.h"
+
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -13,7 +15,7 @@ namespace satellite::net {
 
 struct CertificateWithKey {
     std::string certPem;
-    std::string keyPem;
+    SecretText keyPem;
 };
 
 // 2048-bit RSA, valid for ten years. Nothing where OpenSSL cannot make one.

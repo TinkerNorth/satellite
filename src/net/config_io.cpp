@@ -22,10 +22,12 @@ ConfigFile::ConfigFile() : path_(configFolder() / "config.json"), file_({{path_}
 LoadedConfig ConfigFile::load() {
     const OwnFiles::Found found = file_.read([](const OwnFiles::Contents& contents) {
         Config any;
-        return satellite::parseConfigInto(contents.front(), any);
+        return satellite::parseConfigInto(contents.front().view(), any);
     });
     LoadedConfig out;
-    if (!found.contents.empty()) satellite::parseConfigInto(found.contents.front(), out.config);
+    if (!found.contents.empty()) {
+        satellite::parseConfigInto(found.contents.front().view(), out.config);
+    }
     out.from = found.from;
     out.file = found.file;
     out.isSettled = file_.isSettled();
@@ -35,5 +37,6 @@ LoadedConfig ConfigFile::load() {
 
 bool ConfigFile::save(const Config& cfg) {
     blockingRegion("config.save");
-    return file_.save({satellite::serializeConfig(cfg)});
+    std::string serialized = satellite::serializeConfig(cfg);
+    return file_.save({satellite::SecretText::takeAndWipe(serialized)});
 }

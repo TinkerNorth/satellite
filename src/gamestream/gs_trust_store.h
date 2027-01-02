@@ -39,9 +39,9 @@ std::optional<std::vector<uint8_t>> signRsaSha256(std::string_view keyPem,
 bool verifyRsaSha256(std::string_view certPem, std::span<const uint8_t> data,
                      std::span<const uint8_t> signature);
 std::array<uint8_t, 32> sha256Bytes(std::span<const uint8_t> data);
-std::optional<std::vector<uint8_t>> aes128EcbEncrypt(const std::array<uint8_t, 16>& key,
+std::optional<std::vector<uint8_t>> aes128EcbEncrypt(std::span<const uint8_t, 16> key,
                                                      std::span<const uint8_t> plaintext);
-std::optional<std::vector<uint8_t>> aes128EcbDecrypt(const std::array<uint8_t, 16>& key,
+std::optional<std::vector<uint8_t>> aes128EcbDecrypt(std::span<const uint8_t, 16> key,
                                                      std::span<const uint8_t> ciphertext);
 std::string toHexUpper(std::span<const uint8_t> data);
 std::string toHexLower(std::span<const uint8_t> data);

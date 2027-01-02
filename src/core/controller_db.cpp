@@ -383,7 +383,7 @@ bool isControllerDbFilePath(const std::string& path) {
     return false;
 }
 
-DbParse parseControllerDbManifest(const std::string& text, ControllerDbManifest& out) {
+DbParse parseControllerDbManifest(std::string_view text, ControllerDbManifest& out) {
     out = ControllerDbManifest{};
     Json j;
     if (!jsonParse(text, j)) return DbParse::Malformed;

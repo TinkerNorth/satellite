@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // net/tls.cpp: the certificates that Satellite serves with, each with its key in two files.
 #include "core/file_util.h"
+#include "given_back_memory.h"
 #include "net/openssl_handles.h"
 #include "net/tls.h"
 #include "test_util.h"
@@ -235,8 +236,31 @@ void testFingerprint() {
 
     TEST("what is no certificate has none");
     EXPECT_EQ(certSha256Hex(""), std::string());
-    EXPECT_EQ(certSha256Hex(pair->keyPem), std::string());
+    EXPECT_EQ(certSha256Hex(pair->keyPem.view()), std::string());
     EXPECT_EQ(certSha256Hex(pair->certPem.substr(0, pair->certPem.size() / 2)), std::string());
+}
+
+void testPrivateKeyBufferIsWipedOnFree() {
+    TEST("SAT-21 / R7: ownCertificate and CertificateWithKey wipe private-key PEM memory on exit");
+    const fs::path folder = freshFolder();
+    std::string keySnippet;
+    {
+        const OwnCertificate first = certificateOf(folder);
+        EXPECT(first.pair.has_value());
+        if (!first.pair) return;
+        const std::string_view fullKey = first.pair->keyPem.view();
+        EXPECT(fullKey.size() > 160U);
+        keySnippet.assign(fullKey.substr(64U, 48U));
+    }
+
+    const satellite::test::GivenBackMemory watched(keySnippet);
+    {
+        const OwnCertificate loaded = certificateOf(folder);
+        EXPECT(loaded.pair.has_value());
+        EXPECT(loaded.pair &&
+               loaded.pair->keyPem.view().find(keySnippet) != std::string_view::npos);
+    }
+    EXPECT_EQ(watched.blocksWithTheSecret(), 0);
 }
 
 } // namespace
@@ -249,6 +273,7 @@ int main() {
         testWhatCannotBeRead();
         testNowhereToPutIt();
         testFingerprint();
+        testPrivateKeyBufferIsWipedOnFree();
         return 0;
     });
 }

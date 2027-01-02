@@ -12,7 +12,7 @@ int main() {
             resetPairRequestsForTest();
             TEST("submit registers a pending request the dashboard can see");
             submitPairRequest("dev1", "Pixel", "192.168.1.5", "1234");
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::Pending);
             auto list = pendingPairRequests();
             EXPECT(list.size() == 1);
@@ -26,7 +26,7 @@ int main() {
         {
             resetPairRequestsForTest();
             TEST("poll for an unknown device is None");
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("nope", key) == PairRequestState::None);
             EXPECT(key.empty());
         }
@@ -39,11 +39,11 @@ int main() {
             EXPECT(acceptPairRequestConfirmed("dev1", "deadbeefkey", name, ip));
             EXPECT(name == "Pixel");
             EXPECT(ip == "ip");
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::Approved);
             EXPECT(key == "deadbeefkey");
             // Single-use: once the key is read the request is gone.
-            std::string key2;
+            satellite::SecretText key2;
             EXPECT(pollPairRequest("dev1", key2) == PairRequestState::None);
             EXPECT(key2.empty());
             EXPECT(pendingPairRequests().empty());
@@ -54,7 +54,7 @@ int main() {
             TEST("deny removes the request");
             submitPairRequest("dev1", "Pixel", "ip", "1234");
             EXPECT(denyPairRequest("dev1"));
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::None);
             EXPECT(!denyPairRequest("dev1")); // already gone
         }
@@ -78,7 +78,7 @@ int main() {
             std::string name, ip;
             EXPECT(acceptPairRequestConfirmed("a", "ka", name, ip));
             EXPECT(pendingPairRequests().size() == 1); // b is still pending
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("b", key) == PairRequestState::Pending);
         }
 
@@ -104,7 +104,7 @@ int main() {
             std::string name, ip;
             EXPECT(acceptPairRequestConfirmed("dev1", "confirmedkey", name, ip));
             EXPECT(name == "Pixel");
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::Approved);
             EXPECT(key == "confirmedkey");
             // No Pending request → false.
@@ -134,7 +134,7 @@ int main() {
                                   "0000");
             }
             EXPECT(pendingPairRequests().size() == 8); // capped, not 9
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::None); // oldest evicted
             EXPECT(pollPairRequest("dev9", key) == PairRequestState::Pending);
         }
@@ -181,7 +181,7 @@ int main() {
             std::string name, ip;
             EXPECT(acceptPairRequestConfirmed("dev1", "stale-key", name, ip));
             submitPairRequest("dev1", "Pixel", "ip", "2222");
-            std::string key = "sentinel";
+            satellite::SecretText key = "sentinel";
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::Pending);
             EXPECT(key == "sentinel");
         }
@@ -194,7 +194,7 @@ int main() {
             EXPECT(acceptPairRequestConfirmed("dev1", "stale-key", name, ip));
             submitPairRequest("dev1", "Pixel", "ip", "2222");
             EXPECT(acceptPairRequestConfirmed("dev1", "fresh-key", name, ip));
-            std::string key;
+            satellite::SecretText key;
             EXPECT(pollPairRequest("dev1", key) == PairRequestState::Approved);
             EXPECT(key == "fresh-key");
         }

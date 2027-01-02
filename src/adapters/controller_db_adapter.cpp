@@ -22,7 +22,7 @@ using FilePathOf =
 
 bool isManifest(const OwnFiles::Contents& contents) {
     ControllerDbManifest manifest;
-    return satellite::parseControllerDbManifest(contents.front(), manifest) ==
+    return satellite::parseControllerDbManifest(contents.front().view(), manifest) ==
            satellite::DbParse::Ok;
 }
 
@@ -101,7 +101,7 @@ bool ControllerDbAdapter::readBundled(ControllerDbFiles& out) {
 bool ControllerDbAdapter::readCache(ControllerDbFiles& out) {
     out = ControllerDbFiles{};
     const OwnFiles::Found found = cacheManifest_.read(&isManifest);
-    if (!found.contents.empty()) out.manifest = found.contents.front();
+    if (!found.contents.empty()) out.manifest.assign(found.contents.front().view());
     return readListed(
         [this](const std::string& p, const satellite::ManifestFile& f) {
             return cacheDir_ / satellite::pathFromUtf8(controllerDbCacheFileName(p, f.sha256));
@@ -130,14 +130,14 @@ bool ControllerDbAdapter::writeCache(const ControllerDbFiles& files) {
             satellite::pathFromUtf8(controllerDbCacheFileName(entry.first, entry.second.sha256));
         if (!write_(path, bytes->second)) return false;
     }
-    if (!cacheManifest_.save({files.manifest})) return false;
+    if (!cacheManifest_.save({satellite::SecretText(files.manifest)})) return false;
     if (!previous.contents.empty()) {
         std::vector<std::string> nowNames;
         nowNames.reserve(manifest.files.size());
         for (const auto& entry : manifest.files) {
             nowNames.push_back(controllerDbCacheFileName(entry.first, entry.second.sha256));
         }
-        removeUnnamed(cacheNamesOf(previous.contents.front()), nowNames);
+        removeUnnamed(cacheNamesOf(std::string(previous.contents.front().view())), nowNames);
     }
     return true;
 }

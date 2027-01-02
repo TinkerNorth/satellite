@@ -329,7 +329,7 @@ void readOtherClients(const SessionService::ConnectionsSnapshot& snap,
     }
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     for (const PairedDevice& d : cfg->pairedDevices) {
-        in.secrets.push_back(d.sharedKeyHex);
+        in.secrets.emplace_back(d.sharedKeyHex.view());
         if (d.id != in.self.deviceId) in.others.push_back({d.id, d.name, d.lastIP});
     }
     if (!cfg->screenRestoreToken.empty()) in.secrets.push_back(cfg->screenRestoreToken);

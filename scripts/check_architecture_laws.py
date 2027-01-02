@@ -445,6 +445,18 @@ ONE_HOME = (
             "src/platform/posix/file_log.cpp": "POSIX native paths are UTF-8",
         },
     ),
+    OneHome(
+        re.compile(
+            r"\bvoid\s+wipeString\s*\("
+            r"|\bstd::string\s+(?:activePin_|activeOtpPin_|activeOtpPassphrase_|qrSecret_|"
+            r"sharedKeyHex|keyPem|currentPin|previousPin|qrSecret|expectedConfirmClientHex)\b"
+            r"|\bstd::array\s*<\s*uint8_t\s*,\s*(?:16|32)\s*>\s+"
+            r"(?:aesKey|serverSecret|serverChallenge|clientExpectedHash)\b"
+        ),
+        "SecretText / SecretBytes / SecretArray<N> (core/secret.h) hold PINs, OTPs, PEM private "
+        "keys, and pairing keys so every exit path wipes them automatically",
+        {},
+    ),
 )
 
 # ── Law A8 constants ─────────────────────────────────────────────────────────
@@ -1325,20 +1337,28 @@ def run_self_test() -> int:
         assert [c for c in by_hand if not ONE_HOME[2].pattern.search(c)] == []
         assert [o for o in others if ONE_HOME[2].pattern.search(o)] == []
         # Duplicate RBSP bitstream readers/writers outside bitstream_vui_internal.h are caught.
-        assert ONE_HOME[-4].pattern.search("class RbspWriter {") is not None
-        assert ONE_HOME[-4].pattern.search("struct BitReader {") is not None
-        assert ONE_HOME[-4].pattern.search("FixedBitWriter w;") is None
+        assert ONE_HOME[-5].pattern.search("class RbspWriter {") is not None
+        assert ONE_HOME[-5].pattern.search("struct BitReader {") is not None
+        assert ONE_HOME[-5].pattern.search("FixedBitWriter w;") is None
         # Duplicate polyphase/Blackman resamplers outside polyphase_resampler.{h,cpp} are caught.
-        assert ONE_HOME[-3].pattern.search("void buildFilter() {") is not None
-        assert ONE_HOME[-3].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
-        assert ONE_HOME[-3].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
-        assert ONE_HOME[-3].pattern.search("PolyphaseResampler resampler_;") is None
+        assert ONE_HOME[-4].pattern.search("void buildFilter() {") is not None
+        assert ONE_HOME[-4].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
+        assert ONE_HOME[-4].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
+        assert ONE_HOME[-4].pattern.search("PolyphaseResampler resampler_;") is None
         # Narrow ANSI Windows launch APIs and raw path .string() conversions are caught.
-        assert ONE_HOME[-2].pattern.search("ShellExecuteExA(&sei)") is not None
-        assert ONE_HOME[-2].pattern.search("CreateProcessA(a, b)") is not None
-        assert ONE_HOME[-2].pattern.search("ShellExecuteExW(&sei)") is None
-        assert ONE_HOME[-1].pattern.search("entry.path().filename().string()") is not None
-        assert ONE_HOME[-1].pattern.search("utf8FromPath(entry.path().filename())") is None
+        assert ONE_HOME[-3].pattern.search("ShellExecuteExA(&sei)") is not None
+        assert ONE_HOME[-3].pattern.search("CreateProcessA(a, b)") is not None
+        assert ONE_HOME[-3].pattern.search("ShellExecuteExW(&sei)") is None
+        assert ONE_HOME[-2].pattern.search("entry.path().filename().string()") is not None
+        assert ONE_HOME[-2].pattern.search("utf8FromPath(entry.path().filename())") is None
+        # Raw std::string / std::array secret declarations and hand-rolled wipeString are caught.
+        assert ONE_HOME[-1].pattern.search("std::string activePin_;") is not None
+        assert ONE_HOME[-1].pattern.search("std::string keyPem;") is not None
+        assert ONE_HOME[-1].pattern.search("std::string sharedKeyHex;") is not None
+        assert ONE_HOME[-1].pattern.search("std::array<uint8_t, 16> aesKey;") is not None
+        assert ONE_HOME[-1].pattern.search("void wipeString(std::string& s)") is not None
+        assert ONE_HOME[-1].pattern.search("SecretText activePin_;") is None
+        assert ONE_HOME[-1].pattern.search("SecretArray<16> aesKey;") is None
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"

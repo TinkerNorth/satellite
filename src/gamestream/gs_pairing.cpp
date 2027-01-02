@@ -14,11 +14,6 @@ namespace {
 
 constexpr uint32_t PENDING_SESSION_TTL_SEC = 120U;
 
-void wipeString(std::string& s) noexcept {
-    if (!s.empty()) OPENSSL_cleanse(s.data(), s.size());
-    s.clear();
-}
-
 bool randomBytes(std::span<uint8_t> out) {
     return RAND_bytes(out.data(), static_cast<int>(out.size())) == 1;
 }
@@ -30,17 +25,10 @@ bool constantTimeEqual(std::span<const uint8_t> a, std::span<const uint8_t> b) n
 
 } // namespace
 
-void GameStreamPairing::PendingSession::wipeSecrets() noexcept {
-    OPENSSL_cleanse(aesKey.data(), aesKey.size());
-    OPENSSL_cleanse(serverSecret.data(), serverSecret.size());
-    OPENSSL_cleanse(serverChallenge.data(), serverChallenge.size());
-    OPENSSL_cleanse(clientExpectedHash.data(), clientExpectedHash.size());
-}
-
-void GameStreamPairing::wipeWindowsAndPendingLocked() noexcept {
-    wipeString(activePin_);
-    wipeString(activeOtpPin_);
-    wipeString(activeOtpPassphrase_);
+void GameStreamPairing::clearWindowsAndPendingLocked() noexcept {
+    activePin_.clear();
+    activeOtpPin_.clear();
+    activeOtpPassphrase_.clear();
     pendingByUniqueId_.clear();
 }
 
@@ -48,61 +36,59 @@ GameStreamPairing::GameStreamPairing(GameStreamTrustStore& trustStore, ClockFn c
     : trustStore_(trustStore),
       clockFn_(clockFn ? std::move(clockFn) : [] { return std::chrono::steady_clock::now(); }) {}
 
-GameStreamPairing::~GameStreamPairing() { wipeWindowsAndPendingLocked(); }
-
 std::chrono::steady_clock::time_point GameStreamPairing::now() const { return clockFn_(); }
 
-std::array<uint8_t, 16> GameStreamPairing::derivePairingKey(const std::array<uint8_t, 16>& salt,
-                                                            std::string_view pin) {
-    std::vector<uint8_t> material;
+SecretArray<16> GameStreamPairing::derivePairingKey(const std::array<uint8_t, 16>& salt,
+                                                    std::string_view pin) {
+    SecretBytes material;
     material.reserve(salt.size() + pin.size());
-    material.insert(material.end(), salt.begin(), salt.end());
-    material.insert(material.end(), pin.begin(), pin.end());
-    const auto digest = sha256Bytes(material);
-    std::array<uint8_t, 16> key{};
+    material.append(salt);
+    material.append(pin);
+    const SecretArray<32> digest(sha256Bytes(material.span()));
+    SecretArray<16> key;
     std::memcpy(key.data(), digest.data(), key.size());
     return key;
 }
 
-std::array<uint8_t, 32> GameStreamPairing::deriveApolloOtpProof(std::string_view otpPin,
-                                                                std::string_view passphrase,
-                                                                std::span<const uint8_t> salt) {
-    std::vector<uint8_t> material;
+SecretArray<32> GameStreamPairing::deriveApolloOtpProof(std::string_view otpPin,
+                                                        std::string_view passphrase,
+                                                        std::span<const uint8_t> salt) {
+    SecretBytes material;
     material.reserve(otpPin.size() + passphrase.size() + salt.size());
-    material.insert(material.end(), otpPin.begin(), otpPin.end());
-    material.insert(material.end(), passphrase.begin(), passphrase.end());
-    material.insert(material.end(), salt.begin(), salt.end());
-    return sha256Bytes(material);
+    material.append(otpPin);
+    material.append(passphrase);
+    material.append(salt);
+    return SecretArray<32>(sha256Bytes(material.span()));
 }
 
 bool GameStreamPairing::openPinWindow(std::string pin, uint32_t ttlSec) {
-    if (pin.size() < 4U || pin.size() > 16U || ttlSec == 0U) { return false; }
+    SecretText ownedPin = SecretText::takeAndWipe(pin);
+    if (ownedPin.size() < 4U || ownedPin.size() > 16U || ttlSec == 0U) { return false; }
     std::lock_guard<TrackedMutex> lock(mutex_);
     const auto t = now();
     pruneExpiredLocked(t);
-    wipeString(activePin_);
-    activePin_ = std::move(pin);
+    activePin_ = std::move(ownedPin);
     pinExpiresAt_ = t + std::chrono::seconds(ttlSec);
     pendingByUniqueId_.clear();
     return true;
 }
 
 bool GameStreamPairing::openOtpWindow(std::string otpPin, std::string passphrase, uint32_t ttlSec) {
-    if (otpPin.size() < 4U || passphrase.size() < 4U || ttlSec == 0U) { return false; }
+    SecretText ownedPin = SecretText::takeAndWipe(otpPin);
+    SecretText ownedPass = SecretText::takeAndWipe(passphrase);
+    if (ownedPin.size() < 4U || ownedPass.size() < 4U || ttlSec == 0U) { return false; }
     std::lock_guard<TrackedMutex> lock(mutex_);
     const auto t = now();
     pruneExpiredLocked(t);
-    wipeString(activeOtpPin_);
-    wipeString(activeOtpPassphrase_);
-    activeOtpPin_ = std::move(otpPin);
-    activeOtpPassphrase_ = std::move(passphrase);
+    activeOtpPin_ = std::move(ownedPin);
+    activeOtpPassphrase_ = std::move(ownedPass);
     otpExpiresAt_ = t + std::chrono::seconds(ttlSec);
     return true;
 }
 
 void GameStreamPairing::closePairingWindows() {
     std::lock_guard<TrackedMutex> lock(mutex_);
-    wipeWindowsAndPendingLocked();
+    clearWindowsAndPendingLocked();
     phase4ReadyByFingerprint_.clear();
 }
 
@@ -130,15 +116,15 @@ uint32_t GameStreamPairing::recordFailureAndBurnLocked(std::string_view clientIp
                                                        std::chrono::steady_clock::time_point t) {
     // 1-guess burn: immediately invalidate both active pairing windows and any
     // in-flight unauthenticated pairing sessions.
-    wipeWindowsAndPendingLocked();
+    clearWindowsAndPendingLocked();
     return static_cast<uint32_t>(backoff_.recordFailure(clientIp, t));
 }
 
 void GameStreamPairing::pruneExpiredLocked(std::chrono::steady_clock::time_point t) {
-    if (!activePin_.empty() && t >= pinExpiresAt_) { wipeString(activePin_); }
+    if (!activePin_.empty() && t >= pinExpiresAt_) { activePin_.clear(); }
     if (!activeOtpPin_.empty() && t >= otpExpiresAt_) {
-        wipeString(activeOtpPin_);
-        wipeString(activeOtpPassphrase_);
+        activeOtpPin_.clear();
+        activeOtpPassphrase_.clear();
     }
     const auto isOver = [t](const auto& session) { return t >= session.second.expiresAt; };
     std::erase_if(pendingByUniqueId_, isOver);
@@ -202,7 +188,7 @@ PairReply GameStreamPairing::handleGetServerCert(std::string_view clientIp,
     session.clientCertFingerprint = clientFp;
     session.clientCertSig = *clientSig;
     std::memcpy(session.salt.data(), saltBytes->data(), 16U);
-    session.aesKey = derivePairingKey(session.salt, activePin_);
+    session.aesKey = derivePairingKey(session.salt, activePin_.view());
     if (!randomBytes(session.serverSecret) || !randomBytes(session.serverChallenge)) {
         reply.status = PairStatus::CryptoFailed;
         return reply;
@@ -243,11 +229,12 @@ PairReply GameStreamPairing::handleClientChallenge(std::string_view clientIp,
         return reply;
     }
 
-    const auto plainChallenge = aes128EcbDecrypt(it->second.aesKey, *encChallenge);
-    if (!plainChallenge || plainChallenge->size() != 16U) {
+    auto plainChallengeVec = aes128EcbDecrypt(it->second.aesKey, *encChallenge);
+    if (!plainChallengeVec || plainChallengeVec->size() != 16U) {
         reply.status = PairStatus::CryptoFailed;
         return reply;
     }
+    const SecretBytes plainChallenge = SecretBytes::takeAndWipe(*plainChallengeVec);
 
     const auto serverId = trustStore_.serverIdentity();
     const auto serverSig = certSignatureBytes(serverId.certPem);
@@ -256,19 +243,18 @@ PairReply GameStreamPairing::handleClientChallenge(std::string_view clientIp,
         return reply;
     }
 
-    std::vector<uint8_t> hashInput;
+    SecretBytes hashInput;
     hashInput.reserve(16U + serverSig->size() + 16U);
-    hashInput.insert(hashInput.end(), plainChallenge->begin(), plainChallenge->end());
-    hashInput.insert(hashInput.end(), serverSig->begin(), serverSig->end());
-    hashInput.insert(hashInput.end(), it->second.serverSecret.begin(),
-                     it->second.serverSecret.end());
-    const auto responseHash = sha256Bytes(hashInput);
+    hashInput.append(plainChallenge.span());
+    hashInput.append(*serverSig);
+    hashInput.append(it->second.serverSecret.span());
+    const SecretArray<32> responseHash(sha256Bytes(hashInput.span()));
 
-    std::array<uint8_t, 48> responsePlain{};
+    SecretArray<48> responsePlain;
     std::memcpy(responsePlain.data(), responseHash.data(), 32U);
     std::memcpy(responsePlain.data() + 32U, it->second.serverChallenge.data(), 16U);
 
-    const auto encResponse = aes128EcbEncrypt(it->second.aesKey, responsePlain);
+    const auto encResponse = aes128EcbEncrypt(it->second.aesKey, responsePlain.span());
     if (!encResponse) {
         reply.status = PairStatus::CryptoFailed;
         return reply;
@@ -306,31 +292,31 @@ PairReply GameStreamPairing::handleServerChallengeResp(std::string_view clientIp
         return reply;
     }
 
-    const auto plainHash = aes128EcbDecrypt(it->second.aesKey, *encResp);
+    auto plainHash = aes128EcbDecrypt(it->second.aesKey, *encResp);
     if (!plainHash || plainHash->size() != 32U) {
         reply.status = PairStatus::CryptoFailed;
         return reply;
     }
     std::memcpy(it->second.clientExpectedHash.data(), plainHash->data(), 32U);
+    secureWipe(plainHash->data(), plainHash->size());
 
     const auto serverId = trustStore_.serverIdentity();
-    const auto sig = signRsaSha256(serverId.keyPem, it->second.serverSecret);
+    const auto sig = signRsaSha256(serverId.keyPem.view(), it->second.serverSecret.span());
     if (!sig) {
         reply.status = PairStatus::CryptoFailed;
         return reply;
     }
 
-    std::vector<uint8_t> secretAndSig;
+    SecretBytes secretAndSig;
     secretAndSig.reserve(16U + sig->size());
-    secretAndSig.insert(secretAndSig.end(), it->second.serverSecret.begin(),
-                        it->second.serverSecret.end());
-    secretAndSig.insert(secretAndSig.end(), sig->begin(), sig->end());
+    secretAndSig.append(it->second.serverSecret.span());
+    secretAndSig.append(*sig);
 
     it->second.phase = 3;
     reply.status = PairStatus::Ok;
     reply.paired = true;
     reply.fieldName = "pairingsecret";
-    reply.fieldValue = toHexUpper(secretAndSig);
+    reply.fieldValue = toHexUpper(secretAndSig.span());
     return reply;
 }
 
@@ -373,30 +359,29 @@ PairReply GameStreamPairing::handleClientPairingSecret(std::string_view clientIp
 
     // 2) Verify Phase-3 hash commits to serverChallenge || clientCertSig || clientSecret.
     // A wrong PIN diverges here -> immediate 1-guess burn + backoff!
-    std::vector<uint8_t> hashInput;
+    SecretBytes hashInput;
     hashInput.reserve(16U + it->second.clientCertSig.size() + 16U);
-    hashInput.insert(hashInput.end(), it->second.serverChallenge.begin(),
-                     it->second.serverChallenge.end());
-    hashInput.insert(hashInput.end(), it->second.clientCertSig.begin(),
-                     it->second.clientCertSig.end());
-    hashInput.insert(hashInput.end(), clientSecret.begin(), clientSecret.end());
-    const auto computedHash = sha256Bytes(hashInput);
+    hashInput.append(it->second.serverChallenge.span());
+    hashInput.append(it->second.clientCertSig);
+    hashInput.append(clientSecret);
+    const SecretArray<32> computedHash(sha256Bytes(hashInput.span()));
 
-    if (!constantTimeEqual(computedHash, it->second.clientExpectedHash)) {
+    if (!constantTimeEqual(computedHash.span(), it->second.clientExpectedHash.span())) {
         const uint32_t wait = recordFailureAndBurnLocked(clientIp, t);
         reply.status = PairStatus::PinBurned;
         reply.retryAfterSec = wait;
         return reply;
     }
 
-    // Phase 4 verified! Move to pending-mTLS stage and consume the PIN window.
+    // Phase 4 verified! Move to pending-mTLS stage (SecretArray move wipes `it->second`
+    // in place) and consume the PIN window.
     PendingSession ready = std::move(it->second);
     ready.phase = 4;
     ready.expiresAt = t + std::chrono::seconds(PENDING_SESSION_TTL_SEC);
     const std::string fp = ready.clientCertFingerprint;
     pendingByUniqueId_.erase(it);
-    wipeString(activePin_);
-    ready.wipeSecrets();
+    activePin_.clear();
+    ready.clearSecrets();
     phase4ReadyByFingerprint_[fp] = std::move(ready);
 
     // Reset backoff for this IP on successful proof of PIN.
@@ -494,8 +479,8 @@ GameStreamPairing::handleApolloOtpPair(std::string_view clientIp, std::string_vi
 
     // 1) Verify OTP proof in constant time; burn window on first wrong guess.
     const auto expectedProof =
-        deriveApolloOtpProof(activeOtpPin_, activeOtpPassphrase_, *saltBytes);
-    if (!constantTimeEqual(expectedProof, *proofBytes)) {
+        deriveApolloOtpProof(activeOtpPin_.view(), activeOtpPassphrase_.view(), *saltBytes);
+    if (!constantTimeEqual(expectedProof.span(), *proofBytes)) {
         const uint32_t wait = recordFailureAndBurnLocked(clientIp, t);
         reply.status = PairStatus::PinBurned;
         reply.retryAfterSec = wait;
@@ -519,8 +504,8 @@ GameStreamPairing::handleApolloOtpPair(std::string_view clientIp, std::string_vi
     }
 
     // Single-use OTP: burn immediately after successful pairing.
-    wipeString(activeOtpPin_);
-    wipeString(activeOtpPassphrase_);
+    activeOtpPin_.clear();
+    activeOtpPassphrase_.clear();
     backoff_.recordSuccess(clientIp);
 
     const auto serverId = trustStore_.serverIdentity();

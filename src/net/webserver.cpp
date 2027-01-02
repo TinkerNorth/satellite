@@ -13,8 +13,6 @@
 #include "net/config_io.h"
 #include "net/tls.h"
 
-#include <openssl/crypto.h>
-
 ClientServerStart openClientServer(HttpServers& servers) {
     using satellite::FileTrouble;
     const std::filesystem::path folder = configFolder();
@@ -24,9 +22,9 @@ ClientServerStart openClientServer(HttpServers& servers) {
         satellite::utf8FromPath(own.keptAs.empty() ? folder / "server-cert.pem" : own.keptAs);
     if (!own.pair) return {false, satellite::FileNotice{FileTrouble::CertificateUnread, path}};
 
-    std::string& key = own.pair->keyPem;
-    const bool isTaken = servers.client.update_certs_pem(own.pair->certPem.c_str(), key.c_str());
-    OPENSSL_cleanse(key.data(), key.size());
+    const bool isTaken =
+        servers.client.update_certs_pem(own.pair->certPem.c_str(), own.pair->keyPem.c_str());
+    own.pair->keyPem.clear();
     if (!isTaken) {
         logMsg(LogLevel::ERR, "client", "TLS server context invalid; client API disabled");
         return {};

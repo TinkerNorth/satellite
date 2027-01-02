@@ -37,7 +37,7 @@ template <typename Journal> class JournalFile {
             return out;
         }
         const auto isWhole = [this](const OwnFiles::Contents& contents) {
-            return parse_(contents.front()).has_value();
+            return parse_(contents.front().view()).has_value();
         };
         OwnFiles::Found found = file_.read(isWhole);
         for (int tries = 1; !file_.isSettled() && tries < TRIES_AT_ONCE; ++tries) {
@@ -45,7 +45,7 @@ template <typename Journal> class JournalFile {
             found = file_.read(isWhole);
         }
         out.isRead = file_.isSettled();
-        if (!found.contents.empty()) out.journal = parse_(found.contents.front());
+        if (!found.contents.empty()) out.journal = parse_(found.contents.front().view());
         out.keptAs = std::move(found.keptAs);
         return out;
     }
@@ -60,7 +60,7 @@ template <typename Journal> class JournalFile {
         if (!found.isRead) return false;
         Journal next = found.journal.value_or(Journal{});
         change(next);
-        return file_.save({serialize_(next)});
+        return file_.save({SecretText(serialize_(next))});
     }
 
   private:

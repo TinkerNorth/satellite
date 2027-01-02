@@ -48,8 +48,8 @@ fs::path withEnd(fs::path path, const char* end) { return path += end; }
 fs::path copyOf(const fs::path& path) { return withEnd(path, ".bak"); }
 
 bool isGood(const Contents& contents) {
-    for (const std::string& one : contents) {
-        if (!one.starts_with("good")) return false;
+    for (const satellite::SecretText& one : contents) {
+        if (!one.view().starts_with("good")) return false;
     }
     return true;
 }
@@ -338,7 +338,7 @@ void testCopies() {
 
 // Two that are of use only together.
 bool areOfOneKind(const Contents& contents) {
-    return contents[0].starts_with("good") && contents[0] == contents[1];
+    return contents[0].view().starts_with("good") && contents[0] == contents[1];
 }
 
 void testFilesThatBelongTogether() {

@@ -6,6 +6,8 @@
 // and TinkerNorth D-98 specifications.
 #pragma once
 
+#include "core/secret.h"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -176,7 +178,7 @@ struct LaunchRequest {
     bool localAudioPlayMode = false;
     uint32_t surroundAudioInfo = SURROUND_INFO_STEREO;
     uint32_t remoteControllersBitmap = 0;
-    std::array<uint8_t, 16> riKey{};
+    SecretArray<16> riKey{};
     uint32_t riKeyId = 0;
     bool virtualDisplay = false;
     bool doubleRefresh = false;

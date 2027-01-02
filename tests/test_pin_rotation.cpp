@@ -30,10 +30,10 @@
 // Returns a 4-digit PIN guaranteed != both snapshot PINs (flips the first
 // digit of current; if that collides with previous, flips one more step).
 static std::string wrongPinFor(const PinSnapshot& s) {
-    std::string w = s.currentPin;
+    std::string w(s.currentPin.view());
     for (int step = 1; step <= 2; step++) {
         w[0] = static_cast<char>('0' + ((s.currentPin[0] - '0') + step) % 10);
-        if (w != s.previousPin) return w;
+        if (w != s.previousPin.view()) return w;
     }
     return w;
 }
@@ -141,7 +141,7 @@ static void testPinSnapshotInitial() {
     EXPECT(s.state == PinState::PinActive);
     EXPECT(s.windowOpen);
     EXPECT_EQ(s.currentPin.size(), size_t{4});
-    EXPECT(s.currentPin.find_first_not_of("0123456789") == std::string::npos);
+    EXPECT(s.currentPin.view().find_first_not_of("0123456789") == std::string_view::npos);
     EXPECT_EQ(s.qrSecret.size(), size_t{32});
     EXPECT(s.secondsRemaining > 0 && s.secondsRemaining <= 120);
 
@@ -149,7 +149,7 @@ static void testPinSnapshotInitial() {
     PinSnapshot s6 = pins.openWindow(6);
     EXPECT_EQ(s6.currentPin.size(), size_t{6});
     EXPECT_EQ(s6.pinDigits, 6);
-    EXPECT(s6.currentPin.find_first_not_of("0123456789") == std::string::npos);
+    EXPECT(s6.currentPin.view().find_first_not_of("0123456789") == std::string_view::npos);
 
     TEST("buildQrPairingUri: emits v7 contract parameters");
     const std::string uri =
@@ -159,7 +159,7 @@ static void testPinSnapshotInitial() {
                "dish://pair?v=7&mid=0123456789abcdef0123456789abcdef&ip=192.168.1.20&port=9443") ==
            0);
     EXPECT(uri.find("&fp=abcdef0123456789") != std::string::npos);
-    EXPECT(uri.find("&s=" + s6.qrSecret) != std::string::npos);
+    EXPECT(uri.find("&s=" + std::string(s6.qrSecret.view())) != std::string::npos);
     EXPECT(uri.find("&mac=AA:BB:CC:DD:EE:FF") != std::string::npos);
 
     TEST("buildQrPairingUri: percent-encodes query delimiters to prevent parameter injection");
@@ -243,11 +243,11 @@ static void testVerifyPinConsumesAndFlashes() {
                                       clientKeyHex, &confirmClientHex));
     EXPECT_EQ(clientKeyHex.size(), size_t{64});
     EXPECT_EQ(confirmClientHex.size(), size_t{64});
-    std::string confirmedKeyHex;
+    satellite::SecretText confirmedKeyHex;
     EXPECT(pins.confirmPake("spake2plus-x25519", srv.pakeSessionId, confirmClientHex, "dev-pake",
                             fp, "192.168.1.8", confirmedKeyHex)
                .status == PinVerifyStatus::Ok);
-    EXPECT_EQ(clientKeyHex, confirmedKeyHex);
+    EXPECT_EQ(confirmedKeyHex, clientKeyHex);
     EXPECT(!pins.isWindowOpen());
 
     // Wrong confirmClient burns the PIN immediately and enforces backoff!
@@ -257,7 +257,7 @@ static void testVerifyPinConsumesAndFlashes() {
     Spake2PlusServerResult srv2;
     EXPECT(pins.beginPake("spake2plus-x25519", badMsg1, "dev-bad", "Bad", fp, "192.168.1.9", srv2)
                .status == PinVerifyStatus::Ok);
-    std::string dummyKey;
+    satellite::SecretText dummyKey;
     const PinVerifyResult badConfirm =
         pins.confirmPake("spake2plus-x25519", srv2.pakeSessionId, std::string(64, '0'), "dev-bad",
                          fp, "192.168.1.9", dummyKey);
@@ -318,19 +318,14 @@ static void testEachRotationOwnsItsState() {
 }
 
 static void testDestructionWipesAnOpenWindow() {
-    TEST("~PinRotation: the PIN of a window still open is wiped from the memory it leaves");
-    alignas(PinRotation) std::array<unsigned char, sizeof(PinRotation)> memory{};
-    auto* const pins = new (memory.data()) PinRotation;
-    // Without its first digit, which the string's own destructor may clear.
-    const std::string pin = pins->openWindow(6).currentPin.substr(1);
-    const auto holdsPin = [&memory, &pin] {
-        return std::search(memory.begin(), memory.end(), pin.begin(), pin.end()) != memory.end();
-    };
-    EXPECT(holdsPin());
-    // Called where the compiler cannot look inside, or it may take the memory for dead.
-    void (*volatile const destroy)(PinRotation*) = [](PinRotation* gone) { gone->~PinRotation(); };
-    destroy(pins);
-    EXPECT(!holdsPin());
+    TEST("~PinRotation: the PIN of a window still open is wiped from freed memory (and never "
+         "held in inline SSO storage)");
+    auto pins = std::make_unique<PinRotation>();
+    const std::string pin(pins->openWindow(6).currentPin.view());
+    EXPECT_EQ(pin.size(), size_t{6});
+    const satellite::test::GivenBackMemory watched(pin);
+    pins.reset();
+    EXPECT_EQ(watched.blocksWithTheSecret(), 0);
 }
 
 using satellite::test::GivenBackMemory;
@@ -349,7 +344,7 @@ static void testWatchOverMemory() {
 // Satellite hands it to nobody yet.
 static std::string beginAPake(PinRotation& pins, Spake2PlusServerResult& answer) {
     const std::string channel(64, 'c');
-    const std::string pin = pins.openWindow(6).currentPin;
+    const std::string pin(pins.openWindow(6).currentPin.view());
     std::string state;
     std::string message;
     std::string key;
@@ -367,8 +362,7 @@ static void testAnswerOfAPakeHasNoKey() {
     const std::string key = beginAPake(pins, *answer);
     EXPECT_EQ(key.size(), size_t{64});
     EXPECT(answer->sharedKeyHex.empty());
-    // Without its first digit, which clearing a string overwrites.
-    const GivenBackMemory watched(std::string_view(key).substr(1));
+    const GivenBackMemory watched(key);
     answer.reset();
     EXPECT_EQ(watched.blocksWithTheSecret(), 0);
 }
@@ -382,7 +376,9 @@ static void testDestructionWipesWhatItHasElsewhere() {
         return watched.blocksWithTheSecret();
     };
     TEST("~PinRotation: the QR secret of an open window is wiped");
-    EXPECT_EQ(blocksLeft([](PinRotation& pins) { return pins.openWindow(4).qrSecret; }), 0);
+    EXPECT_EQ(
+        blocksLeft([](PinRotation& pins) { return std::string(pins.openWindow(4).qrSecret.view()); }),
+        0);
 
     TEST("~PinRotation: the key of a handshake that is halfway is wiped");
     EXPECT_EQ(blocksLeft([](PinRotation& pins) {

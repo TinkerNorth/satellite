@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "session_crypto.h"
 #include "core/bits.h"
+#include "core/secret.h"
 #include "net/hkdf_sha256.h"
 
 #include <sodium.h>
@@ -10,6 +11,7 @@
 #include <span>
 
 namespace bits = satellite::bits;
+using satellite::SecretArray;
 
 void fillRandomBytes(uint8_t* dst, size_t len) noexcept {
     if (dst != nullptr && len > 0U) randombytes_buf(dst, len);
@@ -22,11 +24,9 @@ void deriveSessionKeyEx(const uint8_t pairingKey[CRYPTO_KEY_SIZE], const uint8_t
     std::memcpy(info.data(), INFO_LABEL, sizeof(INFO_LABEL) - 1);
     bits::storeBe32(info.data() + sizeof(INFO_LABEL) - 1, token);
 
-    auto okm = satellite::net::hkdfSha256SingleBlock({sessionSalt, saltLen},
-                                                     {pairingKey, CRYPTO_KEY_SIZE}, info);
-    static_assert(okm.size() == CRYPTO_KEY_SIZE, "one HKDF block fills the session key");
+    const SecretArray<CRYPTO_KEY_SIZE> okm(satellite::net::hkdfSha256SingleBlock(
+        {sessionSalt, saltLen}, {pairingKey, CRYPTO_KEY_SIZE}, info));
     std::memcpy(outSessionKey, okm.data(), CRYPTO_KEY_SIZE);
-    sodium_memzero(okm.data(), okm.size());
 }
 
 void deriveSessionKey(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
@@ -38,33 +38,28 @@ void deriveSessionKey(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
 std::string computeHmacProof(const uint8_t pairingKey[CRYPTO_KEY_SIZE],
                              const std::string& deviceId) {
     const std::string msg = "satellite-proof:" + deviceId;
-    auto mac = satellite::net::hmacSha256(
-        {pairingKey, CRYPTO_KEY_SIZE}, {reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
+    const SecretArray<crypto_auth_hmacsha256_BYTES> mac(satellite::net::hmacSha256(
+        {pairingKey, CRYPTO_KEY_SIZE}, {reinterpret_cast<const uint8_t*>(msg.data()), msg.size()}));
     char hex[crypto_auth_hmacsha256_BYTES * 2 + 1];
     sodium_bin2hex(hex, sizeof(hex), mac.data(), mac.size());
-    sodium_memzero(mac.data(), mac.size());
     return {hex};
 }
 
 bool verifyHmacProof(const uint8_t pairingKey[CRYPTO_KEY_SIZE], const std::string& deviceId,
                      const std::string& proofHex) {
     if (proofHex.size() != size_t{crypto_auth_hmacsha256_BYTES} * 2) return false;
-    uint8_t supplied[crypto_auth_hmacsha256_BYTES];
+    SecretArray<crypto_auth_hmacsha256_BYTES> supplied;
     size_t binLen = 0;
     const char* hexEnd = nullptr;
-    if (sodium_hex2bin(supplied, sizeof(supplied), proofHex.data(), proofHex.size(), nullptr,
+    if (sodium_hex2bin(supplied.data(), supplied.size(), proofHex.data(), proofHex.size(), nullptr,
                        &binLen, &hexEnd) != 0 ||
-        binLen != sizeof(supplied) || hexEnd != proofHex.data() + proofHex.size()) {
-        sodium_memzero(supplied, sizeof(supplied));
+        binLen != supplied.size() || hexEnd != proofHex.data() + proofHex.size()) {
         return false;
     }
     const std::string msg = "satellite-proof:" + deviceId;
-    auto expected = satellite::net::hmacSha256(
-        {pairingKey, CRYPTO_KEY_SIZE}, {reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
-    const bool ok = sodium_memcmp(supplied, expected.data(), expected.size()) == 0;
-    sodium_memzero(supplied, sizeof(supplied));
-    sodium_memzero(expected.data(), expected.size());
-    return ok;
+    const SecretArray<crypto_auth_hmacsha256_BYTES> expected(satellite::net::hmacSha256(
+        {pairingKey, CRYPTO_KEY_SIZE}, {reinterpret_cast<const uint8_t*>(msg.data()), msg.size()}));
+    return sodium_memcmp(supplied.data(), expected.data(), expected.size()) == 0;
 }
 
 namespace {

@@ -14,8 +14,8 @@ struct PendingPair {
     std::string deviceId;
     std::string deviceName;
     std::string clientIP;
-    std::string clientPin; // the PIN the dish is showing; the operator confirms it by sight
-    std::string keyHex;    // staged session key, set on Approved
+    satellite::SecretText clientPin; // the PIN the dish is showing; the operator confirms by sight
+    satellite::SecretText keyHex;    // staged session key, set on Approved
     PairRequestState state = PairRequestState::Pending;
     std::chrono::steady_clock::time_point createdAt;
 };
@@ -128,7 +128,7 @@ const char* pairRequestStateName(PairRequestState s) {
 }
 
 bool trySubmitPairRequest(const std::string& deviceId, const std::string& deviceName,
-                          const std::string& clientIP, const std::string& clientPin,
+                          const std::string& clientIP, std::string_view clientPin,
                           int& outRetryAfterSec) {
     outRetryAfterSec = 0;
     std::function<void(const std::string&)> notify;
@@ -168,7 +168,7 @@ bool trySubmitPairRequest(const std::string& deviceId, const std::string& device
 }
 
 void submitPairRequest(const std::string& deviceId, const std::string& deviceName,
-                       const std::string& clientIP, const std::string& clientPin) {
+                       const std::string& clientIP, std::string_view clientPin) {
     int ignoredRetry = 0;
     (void)trySubmitPairRequest(deviceId, deviceName, clientIP, clientPin, ignoredRetry);
 }
@@ -189,7 +189,8 @@ bool denyPairRequest(const std::string& deviceId) {
     return removed;
 }
 
-PairRequestState pollPairRequest(const std::string& deviceId, std::string& outSharedKeyHex) {
+PairRequestState pollPairRequest(const std::string& deviceId,
+                                 satellite::SecretText& outSharedKeyHex) {
     std::function<void()> onChange;
     PairRequestState result = PairRequestState::None;
     {
@@ -200,7 +201,7 @@ PairRequestState pollPairRequest(const std::string& deviceId, std::string& outSh
         if (p == nullptr) return PairRequestState::None;
 
         if (p->state == PairRequestState::Approved) {
-            outSharedKeyHex = p->keyHex;
+            outSharedKeyHex = std::move(p->keyHex);
             // Single-use: hand back the key once and forget, so a replayed poll can't
             // re-read it and a later id reuse starts clean.
             eraseLocked(deviceId);
@@ -225,7 +226,8 @@ std::vector<PairRequestView> pendingPairRequests() {
         const int rem = static_cast<int>(
             std::chrono::duration_cast<std::chrono::seconds>(kPairTtl - (now - p.createdAt))
                 .count());
-        out.push_back({p.deviceId, p.deviceName, p.clientIP, p.clientPin, rem < 0 ? 0 : rem});
+        out.push_back({p.deviceId, p.deviceName, p.clientIP, std::string(p.clientPin.view()),
+                       rem < 0 ? 0 : rem});
     }
     return out;
 }
@@ -238,7 +240,7 @@ bool pairRequestSnapshot(const std::string& deviceId, std::string& outDeviceName
     if (p == nullptr || p->state != PairRequestState::Pending) return false;
     outDeviceName = p->deviceName;
     outClientIP = p->clientIP;
-    outPin = p->clientPin;
+    outPin.assign(p->clientPin.view());
     const int rem =
         static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
                              kPairTtl - (std::chrono::steady_clock::now() - p->createdAt))
@@ -247,7 +249,7 @@ bool pairRequestSnapshot(const std::string& deviceId, std::string& outDeviceName
     return true;
 }
 
-bool acceptPairRequestConfirmed(const std::string& deviceId, const std::string& mintedKeyHex,
+bool acceptPairRequestConfirmed(const std::string& deviceId, std::string_view mintedKeyHex,
                                 std::string& outDeviceName, std::string& outClientIP) {
     std::function<void()> onChange;
     bool accepted = false;

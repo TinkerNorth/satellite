@@ -198,7 +198,7 @@ void GameStreamHost::onSessionLaunched(const ActiveSessionLaunchEvent& ev) {
     rtspHandler_.resetSession(ev.request, tokens);
 
     ControlSessionConfig ctrlCfg;
-    ctrlCfg.riKey = ev.request.riKey;
+    ctrlCfg.riKey = ev.request.riKey.raw();
     ctrlCfg.connectData = tokens.controlConnectData;
     ctrlCfg.initialPermissions = ev.client.permissions;
     ctrlCfg.encryptControl = true;
@@ -227,7 +227,7 @@ void GameStreamHost::onStreamReady(const RtspSessionParams& params, const RtspSe
     vidCfg.minParityShards = params.minRequiredFecPackets;
     vidCfg.baseFecPercent = params.fecRepairPercent;
     vidCfg.encryptVideo = (params.encryptionEnabled & SS_ENC_VIDEO) != 0U;
-    vidCfg.riKey = launchCopy.riKey;
+    vidCfg.riKey = launchCopy.riKey.raw();
     vidCfg.riKeyId = launchCopy.riKeyId;
     vidCfg.pingPayload = tokens.videoPingPayload;
     videoSender_.configure(vidCfg);
@@ -235,13 +235,13 @@ void GameStreamHost::onStreamReady(const RtspSessionParams& params, const RtspSe
     AudioSenderConfig audCfg;
     audCfg.channels = params.audioNumChannels;
     audCfg.encryptAudio = (params.encryptionEnabled & SS_ENC_AUDIO) != 0U;
-    audCfg.riKey = launchCopy.riKey;
+    audCfg.riKey = launchCopy.riKey.raw();
     audCfg.riKeyId = launchCopy.riKeyId;
     audCfg.pingPayload = tokens.audioPingPayload;
     audioSender_.configure(audCfg);
 
     ControlSessionConfig ctrlCfg;
-    ctrlCfg.riKey = launchCopy.riKey;
+    ctrlCfg.riKey = launchCopy.riKey.raw();
     ctrlCfg.connectData = tokens.controlConnectData;
     ctrlCfg.initialPermissions = controlSession_.permissions();
     ctrlCfg.encryptControl = (params.encryptionEnabled & SS_ENC_CONTROL_V2) != 0U;

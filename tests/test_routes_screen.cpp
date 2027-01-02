@@ -811,7 +811,8 @@ void testEveryDoor() {
     EXPECT(phone.shows());
     pc.pins.openWindow(4);
     takeKey(read(cli.Post("/api/pair",
-                          pairBody + R"("pin":")" + pc.pins.snapshot().currentPin + R"("})",
+                          pairBody + R"("pin":")" +
+                              std::string(pc.pins.snapshot().currentPin.view()) + R"("})",
                           JSON_TYPE)));
     ends(EndReason::SessionClosed);
 

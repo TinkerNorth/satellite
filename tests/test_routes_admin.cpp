@@ -190,7 +190,7 @@ static Json parseJson(const std::string& body) {
 static std::string storedKeyHex(const std::string& id) {
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     for (const auto& d : cfg->pairedDevices) {
-        if (d.id == id) return d.sharedKeyHex;
+        if (d.id == id) return std::string(d.sharedKeyHex.view());
     }
     return "";
 }

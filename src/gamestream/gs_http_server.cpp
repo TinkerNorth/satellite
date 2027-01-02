@@ -354,17 +354,21 @@ GsHttpResponse GameStreamHttpRouter::handleLaunchOrResume(const GsHttpRequest& r
                                       : "Permission denied: launch apps");
     }
 
-    const auto riKeyBytes = fromHex(req.param("rikey"));
+    auto riKeyBytes = fromHex(req.param("rikey"));
     if (!riKeyBytes || riKeyBytes->size() != 16U) { return xmlError(400, "Missing or bad rikey"); }
 
     LaunchRequest launch;
     launch.resume = isResume;
     launch.appId = parseU32(req.param("appid")).value_or(0U);
-    if (!isResume && launch.appId == 0U) { return xmlError(400, "Missing appid"); }
+    if (!isResume && launch.appId == 0U) {
+        secureWipe(riKeyBytes->data(), riKeyBytes->size());
+        return xmlError(400, "Missing appid");
+    }
     launch.clientUuid = caller.uuid;
     launch.clientName = req.param("clientName").empty() ? caller.name : req.param("clientName");
     launch.clientPermissions = caller.permissions;
     std::memcpy(launch.riKey.data(), riKeyBytes->data(), 16U);
+    secureWipe(riKeyBytes->data(), riKeyBytes->size());
     launch.riKeyId = parseU32(req.param("rikeyid")).value_or(0U);
     parseModeString(req.param("mode"), launch.width, launch.height, launch.fps);
     launch.refreshRateX100 = parseU32(req.param("refreshRateX100")).value_or(launch.fps * 100U);

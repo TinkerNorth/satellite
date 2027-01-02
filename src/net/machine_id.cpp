@@ -15,8 +15,8 @@ TrackedMutex g_machineIdMtx("machine.id");
 std::string g_machineId;
 
 // What an editor leaves behind the id, a blank or other line ends, is no part of it.
-std::string idIn(const std::string& bytes) {
-    std::string id = bytes.substr(0, bytes.find('\n'));
+std::string idIn(std::string_view bytes) {
+    std::string id(bytes.substr(0, bytes.find('\n')));
     while (!id.empty() && (id.back() == '\r' || id.back() == ' ')) id.pop_back();
     return isValidMachineId(id) ? id : std::string();
 }
@@ -33,10 +33,10 @@ std::string machineIdIn(const std::filesystem::path& file) {
     using satellite::OwnFiles;
     OwnFiles files({{file, /*isSecret=*/false}});
     const OwnFiles::Found found = files.read(
-        [](const OwnFiles::Contents& contents) { return !idIn(contents.front()).empty(); });
-    if (!found.contents.empty()) return idIn(found.contents.front());
+        [](const OwnFiles::Contents& contents) { return !idIn(contents.front().view()).empty(); });
+    if (!found.contents.empty()) return idIn(found.contents.front().view());
     const std::string id = newId();
-    return files.save({id + "\n"}) ? id : std::string();
+    return files.save({satellite::SecretText(id + "\n")}) ? id : std::string();
 }
 
 std::string ensureMachineId() {

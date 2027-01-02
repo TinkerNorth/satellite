@@ -6,15 +6,17 @@
 // (net/pairing.cpp is the pure request registry.)
 #pragma once
 
+#include "core/secret.h"
 #include "core/types.h"
 
 #include <string>
+#include <string_view>
 
 // Persist (or replace) a paired device. Both pairing paths land here.
 // Returns the assigned DeviceRole (Admin for the first paired device, Guest for
 // subsequent newly paired devices; preserves existing role on re-pair).
 DeviceRole upsertPairedDevice(const std::string& deviceId, const std::string& deviceName,
-                              const std::string& clientIP, const std::string& sharedKeyHex);
+                              const std::string& clientIP, std::string_view sharedKeyHex);
 
 // Updates the trust role for an already-paired device (Admin operator action).
 bool setPairedDeviceRole(const std::string& deviceId, DeviceRole role);
@@ -22,7 +24,7 @@ bool setPairedDeviceRole(const std::string& deviceId, DeviceRole role);
 // Mint and persist a fresh pairing key for an already-paired device (the
 // hmacProof-authed rotation path). False when the device isn't paired.
 bool rotatePairedDeviceKey(const std::string& deviceId, const std::string& clientIP,
-                           std::string& outKeyHex);
+                           satellite::SecretText& outKeyHex);
 
 // Accept (dashboard or native prompt): the operator confirmed by sight that
 // the shown PIN matches the dish. Mints a key, persists. False when no

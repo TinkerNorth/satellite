@@ -158,7 +158,7 @@ static void putPairedDevice(const std::string& id, const std::string& keyHex) {
 static std::string storedKeyHex(const std::string& id) {
     const std::shared_ptr<const Config> cfg = g_configStore->current();
     for (const auto& d : cfg->pairedDevices) {
-        if (d.id == id) return d.sharedKeyHex;
+        if (d.id == id) return std::string(d.sharedKeyHex.view());
     }
     return "";
 }
@@ -166,10 +166,10 @@ static std::string storedKeyHex(const std::string& id) {
 // Returns a 4-digit PIN guaranteed != both live PINs (same construction as the
 // platform suites).
 static std::string wrongPinFor(const PinSnapshot& s) {
-    std::string w = s.currentPin;
+    std::string w(s.currentPin.view());
     for (int step = 1; step <= 2; step++) {
         w[0] = static_cast<char>('0' + ((s.currentPin[0] - '0') + step) % 10);
-        if (w != s.previousPin) return w;
+        if (w != s.previousPin.view()) return w;
     }
     return w;
 }
@@ -829,7 +829,7 @@ int main() {
         {
             TEST("path A: correct server PIN pairs and returns a random sharedKey");
             pins.openWindow(4);
-            std::string pin = pins.snapshot().currentPin;
+            std::string pin(pins.snapshot().currentPin.view());
             auto res = cli.Post(
                 "/api/pair",
                 std::string(R"({"deviceId":"dev-a-pin","deviceName":"PinDev","pin":")") + pin +
@@ -852,7 +852,7 @@ int main() {
             uint8_t clientPk[32], clientSk[32];
             crypto_kx_keypair(clientPk, clientSk);
             pins.openWindow(4);
-            std::string pin = pins.snapshot().currentPin;
+            std::string pin(pins.snapshot().currentPin.view());
             auto res =
                 cli.Post("/api/pair",
                          std::string(R"({"protocolVersion":2,"deviceId":"dev-a-kx","pin":")") +
@@ -876,7 +876,7 @@ int main() {
         {
             TEST("path A with an unusable client key: rejected, nothing persisted");
             pins.openWindow(4);
-            std::string pin = pins.snapshot().currentPin;
+            std::string pin(pins.snapshot().currentPin.view());
             auto res =
                 cli.Post("/api/pair",
                          std::string(R"({"protocolVersion":2,"deviceId":"dev-a-badkey","pin":")") +
@@ -904,7 +904,8 @@ int main() {
                 "/api/pair",
                 std::string(R"({"protocolVersion":7,"deviceId":"dev-v7-qr","deviceName":"QR",)"
                             R"("qrSecret":")") +
-                    snap.qrSecret + R"(","publicKey":")" + hexEncode(clientPk, 32) + R"("})",
+                    std::string(snap.qrSecret.view()) + R"(","publicKey":")" +
+                    hexEncode(clientPk, 32) + R"("})",
                 "application/json");
             EXPECT(res && res->status == 200);
             if (res) {

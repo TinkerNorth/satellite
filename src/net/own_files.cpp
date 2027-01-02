@@ -30,7 +30,7 @@ namespace fs = std::filesystem;
 constexpr uint64_t MAX_OWN_FILE_BYTES = 16ULL * 1024ULL * 1024ULL;
 
 // Nobody has to be kept from making two contents of one digest: who can write the file needs none.
-size_t digestOf(const std::string& bytes) { return std::hash<std::string_view>{}(bytes); }
+size_t digestOf(const SecretText& bytes) { return std::hash<std::string_view>{}(bytes.view()); }
 
 bool isNoEntry(const fs::path& path) {
     std::error_code ignored;
@@ -40,7 +40,7 @@ bool isNoEntry(const fs::path& path) {
 // Absent, Read or Unreadable. In a folder that cannot be looked into nothing is known to be absent,
 // a name without a folder is a file of whoever owns the current one, and symbolic links, pipes,
 // directories and oversized files are never followed or read.
-FileState readOne(const fs::path& path, std::string& bytes) {
+FileState readOne(const fs::path& path, SecretText& bytes) {
     bytes.clear();
     if (!path.is_absolute()) return FileState::Unreadable;
 #ifdef _WIN32
@@ -66,9 +66,9 @@ FileState readOne(const fs::path& path, std::string& bytes) {
         CloseHandle(h);
         return FileState::Unreadable;
     }
-    std::string out;
+    SecretText out;
     out.reserve(static_cast<size_t>(fileSize));
-    std::array<char, 8192> chunk{};
+    SecretArray<8192> chunk{};
     for (;;) {
         DWORD got = 0;
         if (ReadFile(h, chunk.data(), static_cast<DWORD>(chunk.size()), &got, nullptr) == FALSE) {
@@ -80,7 +80,7 @@ FileState readOne(const fs::path& path, std::string& bytes) {
             CloseHandle(h);
             return FileState::Unreadable;
         }
-        out.append(chunk.data(), got);
+        out.append(reinterpret_cast<const char*>(chunk.data()), got);
     }
     CloseHandle(h);
     bytes = std::move(out);
@@ -101,9 +101,9 @@ FileState readOne(const fs::path& path, std::string& bytes) {
         ::close(fd);
         return FileState::Unreadable;
     }
-    std::string out;
+    SecretText out;
     out.reserve(static_cast<size_t>(st.st_size));
-    std::array<char, 8192> chunk{};
+    SecretArray<8192> chunk{};
     for (;;) {
         const ssize_t got = ::read(fd, chunk.data(), chunk.size());
         if (got < 0) {
@@ -117,7 +117,7 @@ FileState readOne(const fs::path& path, std::string& bytes) {
             ::close(fd);
             return FileState::Unreadable;
         }
-        out.append(chunk.data(), count);
+        out.append(reinterpret_cast<const char*>(chunk.data()), count);
     }
     ::close(fd);
     bytes = std::move(out);
@@ -212,7 +212,9 @@ bool OwnFiles::save(const Contents& contents) {
     if (!isSettled_ || contents.size() != files_.size() || !isWhatWasLeft()) return false;
     size_t written = 0;
     for (; written < files_.size(); ++written) {
-        if (!atomicWriteFilePath(files_[written], contents[written], isSecret_[written])) break;
+        if (!atomicWriteFilePath(files_[written], contents[written].view(), isSecret_[written])) {
+            break;
+        }
     }
     if (written < files_.size()) {
         for (size_t i = 0; i < written; ++i) {
@@ -243,7 +245,7 @@ bool OwnFiles::areCopiesUpToDate() const {
 }
 
 bool OwnFiles::isWhatWasLeft() {
-    std::string bytes;
+    SecretText bytes;
     for (size_t i = 0; i < files_.size(); ++i) {
         const FileState now = readOne(files_[i], bytes);
         if (now == FileState::Unreadable) return false;
@@ -259,7 +261,7 @@ bool OwnFiles::isWhatWasLeft() {
 bool OwnFiles::replace(const std::vector<fs::path>& paths, const Contents& contents) const {
     if (contents.size() != paths.size() || paths.size() > isSecret_.size()) return false;
     for (size_t i = 0; i < paths.size(); ++i) {
-        if (!atomicWriteFilePath(paths[i], contents[i], isSecret_[i])) return false;
+        if (!atomicWriteFilePath(paths[i], contents[i].view(), isSecret_[i])) return false;
     }
     return true;
 }

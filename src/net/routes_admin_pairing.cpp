@@ -31,13 +31,13 @@ std::string buildPinJson(const RouteServices& services) {
     JsonOut j;
     j["state"] = pinStateName(s.state);
     j["windowOpen"] = s.windowOpen;
-    j["currentPin"] = s.currentPin;
-    j["previousPin"] = s.previousPin;
+    j["currentPin"] = s.currentPin.view();
+    j["previousPin"] = s.previousPin.view();
     j["pinDigits"] = s.pinDigits;
     j["secondsRemaining"] = s.secondsRemaining;
     j["retryAfterSec"] = s.retryAfterSec;
     if (s.windowOpen && !s.qrSecret.empty()) {
-        j["qrSecret"] = s.qrSecret;
+        j["qrSecret"] = s.qrSecret.view();
         const std::shared_ptr<const Config> cfg = g_configStore->current();
         const auto ifaces = enumerateInterfaces(false);
         const int idx = chooseInterface(ifaces, cfg->networkInterface);
@@ -46,8 +46,8 @@ std::string buildPinJson(const RouteServices& services) {
         const std::string fp =
             services.certFingerprint != nullptr ? services.certFingerprint() : std::string();
         const std::string mac = primaryMacAddress(cfg->networkInterface);
-        j["qrUri"] =
-            buildQrPairingUri(hostIp, DEFAULT_CLIENT_PORT, fp, s.qrSecret, ensureMachineId(), mac);
+        j["qrUri"] = buildQrPairingUri(hostIp, DEFAULT_CLIENT_PORT, fp, s.qrSecret.view(),
+                                       ensureMachineId(), mac);
     } else {
         j["qrSecret"] = "";
         j["qrUri"] = "";

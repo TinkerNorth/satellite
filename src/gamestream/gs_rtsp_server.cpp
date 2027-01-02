@@ -103,7 +103,7 @@ std::optional<std::string> ParsedRtspRequest::header(std::string_view name) cons
 }
 
 // ── RtspEncCodec ─────────────────────────────────────────────────────────────
-std::optional<std::vector<uint8_t>> RtspEncCodec::seal(const std::array<uint8_t, 16>& riKey,
+std::optional<std::vector<uint8_t>> RtspEncCodec::seal(std::span<const uint8_t, 16> riKey,
                                                        uint32_t seq, char direction,
                                                        std::string_view plaintext) {
     net::OpensslHandle<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free> ctx(EVP_CIPHER_CTX_new());
@@ -144,7 +144,7 @@ std::optional<std::vector<uint8_t>> RtspEncCodec::seal(const std::array<uint8_t,
     return out;
 }
 
-std::optional<RtspEncCodec::OpenedMessage> RtspEncCodec::open(const std::array<uint8_t, 16>& riKey,
+std::optional<RtspEncCodec::OpenedMessage> RtspEncCodec::open(std::span<const uint8_t, 16> riKey,
                                                               char direction,
                                                               std::span<const uint8_t> frame) {
     if (frame.size() < HEADER_BYTES + TAG_BYTES) { return std::nullopt; }
@@ -223,7 +223,7 @@ void RtspSessionHandler::updateIdentity(HostIdentity identity) {
     identity_ = std::move(identity);
 }
 
-std::array<uint8_t, 16> RtspSessionHandler::activeRiKey() const {
+SecretArray<16> RtspSessionHandler::activeRiKey() const {
     std::lock_guard<TrackedMutex> lock(mutex_);
     return riKey_;
 }
@@ -499,7 +499,7 @@ std::string RtspSessionHandler::handleRequest(std::string_view rawRequest) {
 
 std::optional<std::vector<uint8_t>>
 RtspSessionHandler::handleEncryptedFrame(std::span<const uint8_t> frame) {
-    std::array<uint8_t, 16> key{};
+    SecretArray<16> key;
     uint32_t replySeq = 0;
     {
         std::lock_guard<TrackedMutex> lock(mutex_);

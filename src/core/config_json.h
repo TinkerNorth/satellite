@@ -66,7 +66,7 @@ inline JsonOut serializeConfigObj(const Config& cfg) {
         o["name"] = d.name;
         o["lastIP"] = d.lastIP;
         o["pairedAt"] = d.pairedAt;
-        o["sharedKey"] = d.sharedKeyHex;
+        o["sharedKey"] = d.sharedKeyHex.view();
         o["role"] = deviceRoleName(d.role);
         if (!d.formFactor.empty()) o["formFactor"] = d.formFactor;
         if (!d.platform.empty()) o["platform"] = d.platform;
@@ -92,7 +92,8 @@ inline void parsePairedDevicesInto(const Json& j, Config& cfg) {
         dev.name = jsonStr(d, "name");
         dev.lastIP = jsonStr(d, "lastIP");
         dev.pairedAt = jsonStr(d, "pairedAt");
-        dev.sharedKeyHex = jsonStr(d, "sharedKey");
+        std::string rawKey = jsonStr(d, "sharedKey");
+        dev.sharedKeyHex = SecretText::takeAndWipe(rawKey);
         dev.role = parseDeviceRole(jsonStr(d, "role"), DeviceRole::Admin);
         dev.formFactor = jsonStr(d, "formFactor");
         dev.platform = jsonStr(d, "platform");
@@ -105,7 +106,7 @@ inline void parsePairedDevicesInto(const Json& j, Config& cfg) {
 // struct default, which is what lets a config written by an older build load.
 // False, and `cfg` as it was, where the text is no settings: then nobody may
 // take it for settings without a value, and least of all for no paired devices.
-inline bool parseConfigInto(const std::string& text, Config& cfg) {
+inline bool parseConfigInto(std::string_view text, Config& cfg) {
     Json j;
     if (!jsonParse(text, j) || !j.is_object()) return false;
     const auto devices = j.find("pairedDevices");

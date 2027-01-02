@@ -26,29 +26,27 @@ constexpr int PIN_PAIRED_HOLD_SEC = 5;
 constexpr auto PIN_WINDOW_DURATION = std::chrono::seconds(PinRotation::WINDOW_DURATION_SEC);
 constexpr const char* PAKE_SUITE_V7 = "spake2plus-x25519";
 
-void wipeString(std::string& s) noexcept {
-    if (!s.empty()) sodium_memzero(s.data(), s.size());
-    s.clear();
-}
+using satellite::SecretArray;
+using satellite::SecretBytes;
+using satellite::SecretText;
 
 // Constant-time compare so timing cannot leak how many leading characters matched.
-bool constantTimeEqual(const std::string& a, const std::string& b) noexcept {
+bool constantTimeEqual(std::string_view a, std::string_view b) noexcept {
     return !b.empty() && a.size() == b.size() && sodium_memcmp(a.data(), b.data(), b.size()) == 0;
 }
 
 void hashToPoint(const char* label, uint8_t outPoint[crypto_core_ristretto255_BYTES]) {
-    uint8_t h[crypto_core_ristretto255_HASHBYTES];
-    crypto_generichash(h, sizeof(h), reinterpret_cast<const unsigned char*>(label),
+    SecretArray<crypto_core_ristretto255_HASHBYTES> h;
+    crypto_generichash(h.data(), h.size(), reinterpret_cast<const unsigned char*>(label),
                        std::strlen(label), nullptr, 0);
-    crypto_core_ristretto255_from_hash(outPoint, h);
-    sodium_memzero(h, sizeof(h));
+    crypto_core_ristretto255_from_hash(outPoint, h.data());
 }
 
-void derivePasswordScalar(const std::string& pin, const std::string& channelBinding,
+void derivePasswordScalar(std::string_view pin, const std::string& channelBinding,
                           uint8_t outScalar[crypto_core_ristretto255_SCALARBYTES]) {
     crypto_generichash_state st;
-    uint8_t h[crypto_core_ristretto255_HASHBYTES];
-    crypto_generichash_init(&st, nullptr, 0, sizeof(h));
+    SecretArray<crypto_core_ristretto255_HASHBYTES> h;
+    crypto_generichash_init(&st, nullptr, 0, h.size());
     static constexpr char DOMAIN_SEP[] = "satellite-spake2plus-v7-w:";
     crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(DOMAIN_SEP),
                               sizeof(DOMAIN_SEP) - 1);
@@ -57,9 +55,8 @@ void derivePasswordScalar(const std::string& pin, const std::string& channelBind
     crypto_generichash_update(&st, &sep, 1);
     crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(channelBinding.data()),
                               channelBinding.size());
-    crypto_generichash_final(&st, h, sizeof(h));
-    crypto_core_ristretto255_scalar_reduce(outScalar, h);
-    sodium_memzero(h, sizeof(h));
+    crypto_generichash_final(&st, h.data(), h.size());
+    crypto_core_ristretto255_scalar_reduce(outScalar, h.data());
 }
 
 void derivePakeKeys(const uint8_t z[crypto_core_ristretto255_BYTES],
@@ -67,9 +64,9 @@ void derivePakeKeys(const uint8_t z[crypto_core_ristretto255_BYTES],
                     const uint8_t msg2[crypto_core_ristretto255_BYTES],
                     const std::string& channelBinding, uint8_t outSharedKey[CRYPTO_KEY_SIZE],
                     uint8_t outServerConfirm[32], uint8_t outClientConfirm[32]) {
-    uint8_t transcript[32];
+    SecretArray<32> transcript;
     crypto_generichash_state st;
-    crypto_generichash_init(&st, nullptr, 0, sizeof(transcript));
+    crypto_generichash_init(&st, nullptr, 0, transcript.size());
     static constexpr char DOMAIN_T[] = "satellite-spake2plus-v7-transcript:";
     crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(DOMAIN_T),
                               sizeof(DOMAIN_T) - 1);
@@ -78,10 +75,10 @@ void derivePakeKeys(const uint8_t z[crypto_core_ristretto255_BYTES],
     crypto_generichash_update(&st, msg2, crypto_core_ristretto255_BYTES);
     crypto_generichash_update(&st, reinterpret_cast<const unsigned char*>(channelBinding.data()),
                               channelBinding.size());
-    crypto_generichash_final(&st, transcript, sizeof(transcript));
+    crypto_generichash_final(&st, transcript.data(), transcript.size());
 
     crypto_auth_hmacsha256_state h1;
-    crypto_auth_hmacsha256_init(&h1, transcript, sizeof(transcript));
+    crypto_auth_hmacsha256_init(&h1, transcript.data(), transcript.size());
     static constexpr char LABEL_KEY[] = "satellite-pake-v7-key";
     crypto_auth_hmacsha256_update(&h1, reinterpret_cast<const unsigned char*>(LABEL_KEY),
                                   sizeof(LABEL_KEY) - 1);
@@ -92,7 +89,7 @@ void derivePakeKeys(const uint8_t z[crypto_core_ristretto255_BYTES],
     static constexpr char LABEL_CONFIRM[] = "satellite-pake-v7-server-confirm";
     crypto_auth_hmacsha256_update(&h2, reinterpret_cast<const unsigned char*>(LABEL_CONFIRM),
                                   sizeof(LABEL_CONFIRM) - 1);
-    crypto_auth_hmacsha256_update(&h2, transcript, sizeof(transcript));
+    crypto_auth_hmacsha256_update(&h2, transcript.data(), transcript.size());
     crypto_auth_hmacsha256_final(&h2, outServerConfirm);
 
     crypto_auth_hmacsha256_state h3;
@@ -100,21 +97,17 @@ void derivePakeKeys(const uint8_t z[crypto_core_ristretto255_BYTES],
     static constexpr char LABEL_CLIENT_CONFIRM[] = "satellite-pake-v7-client-confirm";
     crypto_auth_hmacsha256_update(&h3, reinterpret_cast<const unsigned char*>(LABEL_CLIENT_CONFIRM),
                                   sizeof(LABEL_CLIENT_CONFIRM) - 1);
-    crypto_auth_hmacsha256_update(&h3, transcript, sizeof(transcript));
+    crypto_auth_hmacsha256_update(&h3, transcript.data(), transcript.size());
     crypto_auth_hmacsha256_final(&h3, outClientConfirm);
-
-    sodium_memzero(transcript, sizeof(transcript));
 }
 
 } // namespace
 
 std::string randomHex(int bytes) {
     if (bytes <= 0) return {};
-    std::vector<uint8_t> raw(static_cast<size_t>(bytes));
+    SecretBytes raw(static_cast<size_t>(bytes));
     randombytes_buf(raw.data(), raw.size());
-    std::string out = hexEncode(raw.data(), raw.size());
-    sodium_memzero(raw.data(), raw.size());
-    return out;
+    return hexEncode(raw.data(), raw.size());
 }
 
 std::string randomDigits(int n) {
@@ -124,33 +117,38 @@ std::string randomDigits(int n) {
     return out;
 }
 
-PinRotation::~PinRotation() { wipeSecretsLocked(); }
+SecretText randomSecretHex(int bytes) {
+    if (bytes <= 0) return {};
+    SecretBytes raw(static_cast<size_t>(bytes));
+    randombytes_buf(raw.data(), raw.size());
+    return satellite::hexEncodeSecret(raw.data(), raw.size());
+}
 
-void PinRotation::wipeSecretsLocked() noexcept {
-    wipeString(current_);
-    wipeString(qrSecret_);
-    for (PendingPakeEntry& e : pendingPake_) {
-        wipeString(e.expectedConfirmClientHex);
-        wipeString(e.sharedKeyHex);
+SecretText randomSecretDigits(int n) {
+    SecretText out;
+    if (n <= 0) return out;
+    out.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        out.push_back(static_cast<char>('0' + randombytes_uniform(10)));
     }
+    return out;
+}
+
+void PinRotation::clearSecretsLocked() noexcept {
+    current_.clear();
+    qrSecret_.clear();
     pendingPake_.clear();
 }
 
 void PinRotation::expireIfDueLocked(std::chrono::steady_clock::time_point now) {
     if (windowOpen_ && now >= windowExpiresAt_) {
         windowOpen_ = false;
-        wipeSecretsLocked();
+        clearSecretsLocked();
     }
     prunePendingPakeLocked(now);
 }
 
 void PinRotation::prunePendingPakeLocked(std::chrono::steady_clock::time_point now) {
-    for (PendingPakeEntry& e : pendingPake_) {
-        if (now >= e.expiresAt) {
-            wipeString(e.expectedConfirmClientHex);
-            wipeString(e.sharedKeyHex);
-        }
-    }
     pendingPake_.erase(
         std::remove_if(pendingPake_.begin(), pendingPake_.end(),
                        [now](const PendingPakeEntry& e) { return now >= e.expiresAt; }),
@@ -163,7 +161,7 @@ int PinRotation::recordFailureAndBurnLocked(const std::string& clientIP,
     // pending SPAKE2+ handshake sessions tied to it.
     windowOpen_ = false;
     burned_ = true;
-    wipeSecretsLocked();
+    clearSecretsLocked();
     return backoff_.recordFailure(clientIP, now);
 }
 
@@ -171,7 +169,7 @@ void PinRotation::recordSuccessLocked(const std::string& clientIP,
                                       std::chrono::steady_clock::time_point now) {
     windowOpen_ = false;
     burned_ = false;
-    wipeSecretsLocked();
+    clearSecretsLocked();
     pairedAt_ = now;
     pairedValid_ = true;
     backoff_.recordSuccess(clientIP);
@@ -205,10 +203,10 @@ PinSnapshot PinRotation::buildSnapshotLocked(std::chrono::steady_clock::time_poi
 PinSnapshot PinRotation::openWindow(int digits) {
     std::lock_guard<TrackedMutex> lk(mtx_);
     const auto now = std::chrono::steady_clock::now();
-    wipeSecretsLocked();
+    clearSecretsLocked();
     pinDigits_ = (digits == 6) ? 6 : 4;
-    current_ = randomDigits(pinDigits_);
-    qrSecret_ = randomHex(QR_SECRET_BYTES);
+    current_ = randomSecretDigits(pinDigits_);
+    qrSecret_ = randomSecretHex(QR_SECRET_BYTES);
     windowOpen_ = true;
     burned_ = false;
     windowExpiresAt_ = now + PIN_WINDOW_DURATION;
@@ -218,7 +216,7 @@ PinSnapshot PinRotation::openWindow(int digits) {
 void PinRotation::closeWindow() {
     std::lock_guard<TrackedMutex> lk(mtx_);
     windowOpen_ = false;
-    wipeSecretsLocked();
+    clearSecretsLocked();
 }
 
 bool PinRotation::isWindowOpen() {
@@ -227,7 +225,7 @@ bool PinRotation::isWindowOpen() {
     return windowOpen_;
 }
 
-PinVerifyResult PinRotation::verifyPin(const std::string& pin, const std::string& clientIP) {
+PinVerifyResult PinRotation::verifyPin(std::string_view pin, const std::string& clientIP) {
     std::lock_guard<TrackedMutex> lk(mtx_);
     const auto now = std::chrono::steady_clock::now();
     expireIfDueLocked(now);
@@ -236,7 +234,7 @@ PinVerifyResult PinRotation::verifyPin(const std::string& pin, const std::string
     if (waitSec > 0) return {PinVerifyStatus::Backoff, waitSec};
     if (!windowOpen_) return {PinVerifyStatus::WindowClosed, 0};
 
-    if (constantTimeEqual(pin, current_)) {
+    if (constantTimeEqual(pin, current_.view())) {
         recordSuccessLocked(clientIP, now);
         return {PinVerifyStatus::Ok, 0};
     }
@@ -244,7 +242,7 @@ PinVerifyResult PinRotation::verifyPin(const std::string& pin, const std::string
     return {PinVerifyStatus::PinBurned, retryAfter};
 }
 
-PinVerifyResult PinRotation::verifyQrSecret(const std::string& qrSecretHex,
+PinVerifyResult PinRotation::verifyQrSecret(std::string_view qrSecretHex,
                                             const std::string& clientIP) {
     std::lock_guard<TrackedMutex> lk(mtx_);
     const auto now = std::chrono::steady_clock::now();
@@ -254,7 +252,7 @@ PinVerifyResult PinRotation::verifyQrSecret(const std::string& qrSecretHex,
     if (waitSec > 0) return {PinVerifyStatus::Backoff, waitSec};
     if (!windowOpen_) return {PinVerifyStatus::WindowClosed, 0};
 
-    if (constantTimeEqual(qrSecretHex, qrSecret_)) {
+    if (constantTimeEqual(qrSecretHex, qrSecret_.view())) {
         recordSuccessLocked(clientIP, now);
         return {PinVerifyStatus::Ok, 0};
     }
@@ -280,7 +278,7 @@ PinVerifyResult PinRotation::beginPake(const std::string& suite, const std::stri
         return {PinVerifyStatus::PinBurned, retryAfter};
     }
 
-    outServer = pakeSpake2PlusServerStep(current_, channelBinding, msg1Hex);
+    outServer = pakeSpake2PlusServerStep(current_.view(), channelBinding, msg1Hex);
     if (!outServer.ok) {
         const int retryAfter = recordFailureAndBurnLocked(clientIP, now);
         return {PinVerifyStatus::PinBurned, retryAfter};
@@ -296,23 +294,21 @@ PinVerifyResult PinRotation::beginPake(const std::string& suite, const std::stri
     entry.deviceName = deviceName;
     entry.clientIP = clientIP;
     entry.channelBinding = channelBinding;
-    entry.expectedConfirmClientHex = outServer.confirmClientHex;
-    entry.sharedKeyHex = outServer.sharedKeyHex;
+    entry.expectedConfirmClientHex = std::move(outServer.confirmClientHex);
+    entry.sharedKeyHex = std::move(outServer.sharedKeyHex);
     entry.expiresAt = now + std::chrono::seconds(PENDING_PAKE_TTL_SEC);
     outServer.pakeSessionId = entry.pakeSessionId;
-    // Do NOT hand the unconfirmed key out before Step 2 completes; callers
-    // receive it only from confirmPake() after the client proves PIN knowledge.
-    wipeString(outServer.sharedKeyHex);
+    // Both confirmClientHex and sharedKeyHex were moved into `entry`; outServer holds neither.
     pendingPake_.push_back(std::move(entry));
     return {PinVerifyStatus::Ok, 0};
 }
 
 PinVerifyResult PinRotation::confirmPake(const std::string& suite, const std::string& pakeSessionId,
-                                         const std::string& confirmClientHex,
+                                         std::string_view confirmClientHex,
                                          const std::string& deviceId,
                                          const std::string& channelBinding,
                                          const std::string& clientIP,
-                                         std::string& outSharedKeyHex) {
+                                         SecretText& outSharedKeyHex) {
     outSharedKeyHex.clear();
     std::lock_guard<TrackedMutex> lk(mtx_);
     const auto now = std::chrono::steady_clock::now();
@@ -338,10 +334,10 @@ PinVerifyResult PinRotation::confirmPake(const std::string& suite, const std::st
     const bool matched = suite == PAKE_SUITE_V7 && now < entry.expiresAt &&
                          entry.deviceId == deviceId && entry.clientIP == clientIP &&
                          entry.channelBinding == channelBinding &&
-                         constantTimeEqual(confirmClientHex, entry.expectedConfirmClientHex);
-    wipeString(entry.expectedConfirmClientHex);
+                         constantTimeEqual(confirmClientHex, entry.expectedConfirmClientHex.view());
+    entry.expectedConfirmClientHex.clear();
     if (!matched) {
-        wipeString(entry.sharedKeyHex);
+        entry.sharedKeyHex.clear();
         const int retryAfter = recordFailureAndBurnLocked(clientIP, now);
         return {PinVerifyStatus::PinBurned, retryAfter};
     }
@@ -351,7 +347,7 @@ PinVerifyResult PinRotation::confirmPake(const std::string& suite, const std::st
     return {PinVerifyStatus::Ok, 0};
 }
 
-bool PinRotation::verify(const std::string& pin) {
+bool PinRotation::verify(std::string_view pin) {
     return verifyPin(pin, "").status == PinVerifyStatus::Ok;
 }
 
@@ -375,7 +371,7 @@ PinSnapshot PinRotation::snapshot() {
 
 std::string buildQrPairingUri(const std::string& hostIp, int port,
                               const std::string& certFingerprintSha256,
-                              const std::string& qrSecretHex, const std::string& machineId,
+                              std::string_view qrSecretHex, const std::string& machineId,
                               const std::string& macAddress) {
     if (qrSecretHex.empty()) return {};
     auto encodeParam = [](std::string_view value) {
@@ -406,36 +402,33 @@ std::string buildQrPairingUri(const std::string& hostIp, int port,
     return uri;
 }
 
-bool pakeSpake2PlusClientInit(const std::string& pin, const std::string& channelBinding,
+bool pakeSpake2PlusClientInit(std::string_view pin, const std::string& channelBinding,
                               std::string& outClientStateHex, std::string& outMsg1Hex) {
-    uint8_t x[crypto_core_ristretto255_SCALARBYTES];
-    uint8_t w[crypto_core_ristretto255_SCALARBYTES];
+    SecretArray<crypto_core_ristretto255_SCALARBYTES> x;
+    SecretArray<crypto_core_ristretto255_SCALARBYTES> w;
     uint8_t xB[crypto_core_ristretto255_BYTES];
     uint8_t mPoint[crypto_core_ristretto255_BYTES];
     uint8_t wM[crypto_core_ristretto255_BYTES];
     uint8_t msg1[crypto_core_ristretto255_BYTES];
 
-    crypto_core_ristretto255_scalar_random(x);
-    derivePasswordScalar(pin, channelBinding, w);
+    crypto_core_ristretto255_scalar_random(x.data());
+    derivePasswordScalar(pin, channelBinding, w.data());
     hashToPoint("satellite-spake2plus-v7-M", mPoint);
 
-    const bool ok = crypto_scalarmult_ristretto255_base(xB, x) == 0 &&
-                    crypto_scalarmult_ristretto255(wM, w, mPoint) == 0 &&
+    const bool ok = crypto_scalarmult_ristretto255_base(xB, x.data()) == 0 &&
+                    crypto_scalarmult_ristretto255(wM, w.data(), mPoint) == 0 &&
                     crypto_core_ristretto255_add(msg1, xB, wM) == 0;
     if (ok) {
-        uint8_t state[crypto_core_ristretto255_SCALARBYTES + crypto_core_ristretto255_BYTES];
-        std::memcpy(state, x, sizeof(x));
-        std::memcpy(state + sizeof(x), msg1, sizeof(msg1));
-        outClientStateHex = hexEncode(state, sizeof(state));
+        SecretArray<crypto_core_ristretto255_SCALARBYTES + crypto_core_ristretto255_BYTES> state;
+        std::memcpy(state.data(), x.data(), x.size());
+        std::memcpy(state.data() + x.size(), msg1, sizeof(msg1));
+        outClientStateHex = hexEncode(state.data(), state.size());
         outMsg1Hex = hexEncode(msg1, sizeof(msg1));
-        sodium_memzero(state, sizeof(state));
     }
-    sodium_memzero(x, sizeof(x));
-    sodium_memzero(w, sizeof(w));
     return ok;
 }
 
-Spake2PlusServerResult pakeSpake2PlusServerStep(const std::string& pin,
+Spake2PlusServerResult pakeSpake2PlusServerStep(std::string_view pin,
                                                 const std::string& channelBinding,
                                                 const std::string& msg1Hex) {
     Spake2PlusServerResult out;
@@ -445,8 +438,8 @@ Spake2PlusServerResult pakeSpake2PlusServerStep(const std::string& pin,
         return out;
     }
 
-    uint8_t y[crypto_core_ristretto255_SCALARBYTES];
-    uint8_t w[crypto_core_ristretto255_SCALARBYTES];
+    SecretArray<crypto_core_ristretto255_SCALARBYTES> y;
+    SecretArray<crypto_core_ristretto255_SCALARBYTES> w;
     uint8_t mPoint[crypto_core_ristretto255_BYTES];
     uint8_t nPoint[crypto_core_ristretto255_BYTES];
     uint8_t wM[crypto_core_ristretto255_BYTES];
@@ -454,94 +447,83 @@ Spake2PlusServerResult pakeSpake2PlusServerStep(const std::string& pin,
     uint8_t unblinded[crypto_core_ristretto255_BYTES];
     uint8_t yB[crypto_core_ristretto255_BYTES];
     uint8_t msg2[crypto_core_ristretto255_BYTES];
-    uint8_t z[crypto_core_ristretto255_BYTES];
+    SecretArray<crypto_core_ristretto255_BYTES> z;
 
-    crypto_core_ristretto255_scalar_random(y);
-    derivePasswordScalar(pin, channelBinding, w);
+    crypto_core_ristretto255_scalar_random(y.data());
+    derivePasswordScalar(pin, channelBinding, w.data());
     hashToPoint("satellite-spake2plus-v7-M", mPoint);
     hashToPoint("satellite-spake2plus-v7-N", nPoint);
 
-    const bool ok = crypto_scalarmult_ristretto255(wM, w, mPoint) == 0 &&
+    const bool ok = crypto_scalarmult_ristretto255(wM, w.data(), mPoint) == 0 &&
                     crypto_core_ristretto255_sub(unblinded, msg1, wM) == 0 &&
-                    crypto_scalarmult_ristretto255(z, y, unblinded) == 0 &&
-                    crypto_scalarmult_ristretto255_base(yB, y) == 0 &&
-                    crypto_scalarmult_ristretto255(wN, w, nPoint) == 0 &&
+                    crypto_scalarmult_ristretto255(z.data(), y.data(), unblinded) == 0 &&
+                    crypto_scalarmult_ristretto255_base(yB, y.data()) == 0 &&
+                    crypto_scalarmult_ristretto255(wN, w.data(), nPoint) == 0 &&
                     crypto_core_ristretto255_add(msg2, yB, wN) == 0;
     if (ok) {
-        uint8_t sharedKey[CRYPTO_KEY_SIZE];
-        uint8_t confirmServer[32];
-        uint8_t confirmClient[32];
-        derivePakeKeys(z, msg1, msg2, channelBinding, sharedKey, confirmServer, confirmClient);
+        SecretArray<CRYPTO_KEY_SIZE> sharedKey;
+        SecretArray<32> confirmServer;
+        SecretArray<32> confirmClient;
+        derivePakeKeys(z.data(), msg1, msg2, channelBinding, sharedKey.data(), confirmServer.data(),
+                       confirmClient.data());
         out.ok = true;
         out.msg2Hex = hexEncode(msg2, sizeof(msg2));
-        out.confirmHex = hexEncode(confirmServer, sizeof(confirmServer));
-        out.confirmClientHex = hexEncode(confirmClient, sizeof(confirmClient));
-        out.sharedKeyHex = hexEncode(sharedKey, sizeof(sharedKey));
-        sodium_memzero(sharedKey, sizeof(sharedKey));
-        sodium_memzero(confirmServer, sizeof(confirmServer));
-        sodium_memzero(confirmClient, sizeof(confirmClient));
+        out.confirmHex = hexEncode(confirmServer.data(), confirmServer.size());
+        out.confirmClientHex =
+            satellite::hexEncodeSecret(confirmClient.data(), confirmClient.size());
+        out.sharedKeyHex = satellite::hexEncodeSecret(sharedKey.data(), sharedKey.size());
     }
-    sodium_memzero(y, sizeof(y));
-    sodium_memzero(w, sizeof(w));
-    sodium_memzero(z, sizeof(z));
     return out;
 }
 
-bool pakeSpake2PlusClientFinish(const std::string& pin, const std::string& channelBinding,
+bool pakeSpake2PlusClientFinish(std::string_view pin, const std::string& channelBinding,
                                 const std::string& clientStateHex, const std::string& msg2Hex,
                                 const std::string& serverConfirmHex, std::string& outSharedKeyHex,
                                 std::string* outClientConfirmHex) {
-    uint8_t state[crypto_core_ristretto255_SCALARBYTES + crypto_core_ristretto255_BYTES];
+    SecretArray<crypto_core_ristretto255_SCALARBYTES + crypto_core_ristretto255_BYTES> state;
     uint8_t msg2[crypto_core_ristretto255_BYTES];
     uint8_t expectedConfirm[32];
-    if (!hexDecode(clientStateHex, state, sizeof(state)) ||
+    if (!hexDecode(clientStateHex, state.data(), state.size()) ||
         !hexDecode(msg2Hex, msg2, sizeof(msg2)) ||
         crypto_core_ristretto255_is_valid_point(msg2) != 1 ||
         !hexDecode(serverConfirmHex, expectedConfirm, sizeof(expectedConfirm))) {
-        sodium_memzero(state, sizeof(state));
         return false;
     }
 
-    const uint8_t* x = state;
-    const uint8_t* msg1 = state + crypto_core_ristretto255_SCALARBYTES;
-    uint8_t w[crypto_core_ristretto255_SCALARBYTES];
+    const uint8_t* x = state.data();
+    const uint8_t* msg1 = state.data() + crypto_core_ristretto255_SCALARBYTES;
+    SecretArray<crypto_core_ristretto255_SCALARBYTES> w;
     uint8_t nPoint[crypto_core_ristretto255_BYTES];
     uint8_t wN[crypto_core_ristretto255_BYTES];
     uint8_t unblinded[crypto_core_ristretto255_BYTES];
-    uint8_t z[crypto_core_ristretto255_BYTES];
+    SecretArray<crypto_core_ristretto255_BYTES> z;
 
-    derivePasswordScalar(pin, channelBinding, w);
+    derivePasswordScalar(pin, channelBinding, w.data());
     hashToPoint("satellite-spake2plus-v7-N", nPoint);
 
     bool ok = false;
-    if (crypto_scalarmult_ristretto255(wN, w, nPoint) == 0 &&
+    if (crypto_scalarmult_ristretto255(wN, w.data(), nPoint) == 0 &&
         crypto_core_ristretto255_sub(unblinded, msg2, wN) == 0 &&
-        crypto_scalarmult_ristretto255(z, x, unblinded) == 0) {
-        uint8_t sharedKey[CRYPTO_KEY_SIZE];
-        uint8_t computedServerConfirm[32];
-        uint8_t computedClientConfirm[32];
-        derivePakeKeys(z, msg1, msg2, channelBinding, sharedKey, computedServerConfirm,
-                       computedClientConfirm);
-        if (sodium_memcmp(computedServerConfirm, expectedConfirm, sizeof(computedServerConfirm)) ==
-            0) {
-            outSharedKeyHex = hexEncode(sharedKey, sizeof(sharedKey));
+        crypto_scalarmult_ristretto255(z.data(), x, unblinded) == 0) {
+        SecretArray<CRYPTO_KEY_SIZE> sharedKey;
+        SecretArray<32> computedServerConfirm;
+        SecretArray<32> computedClientConfirm;
+        derivePakeKeys(z.data(), msg1, msg2, channelBinding, sharedKey.data(),
+                       computedServerConfirm.data(), computedClientConfirm.data());
+        if (sodium_memcmp(computedServerConfirm.data(), expectedConfirm,
+                          computedServerConfirm.size()) == 0) {
+            outSharedKeyHex = hexEncode(sharedKey.data(), sharedKey.size());
             if (outClientConfirmHex != nullptr) {
                 *outClientConfirmHex =
-                    hexEncode(computedClientConfirm, sizeof(computedClientConfirm));
+                    hexEncode(computedClientConfirm.data(), computedClientConfirm.size());
             }
             ok = true;
         }
-        sodium_memzero(sharedKey, sizeof(sharedKey));
-        sodium_memzero(computedServerConfirm, sizeof(computedServerConfirm));
-        sodium_memzero(computedClientConfirm, sizeof(computedClientConfirm));
     }
-    sodium_memzero(state, sizeof(state));
-    sodium_memzero(w, sizeof(w));
-    sodium_memzero(z, sizeof(z));
     return ok;
 }
 
-bool hexDecode(const std::string& hex, uint8_t* out, size_t outLen) {
+bool hexDecode(std::string_view hex, uint8_t* out, size_t outLen) {
     if (hex.size() != outLen * 2U) return false;
     if (outLen == 0U) return true;
     size_t binLen = 0U;
@@ -558,13 +540,12 @@ void generateKeyPair(uint8_t pk[32], uint8_t sk[32]) { crypto_kx_keypair(pk, sk)
 
 bool computeSharedKey(uint8_t sharedKey[32], const uint8_t clientPk[32], const uint8_t serverSk[32],
                       const uint8_t serverPk[32]) {
-    uint8_t rx[32], tx[32];
-    const int rc = crypto_kx_server_session_keys(rx, tx, serverPk, serverSk, clientPk);
+    SecretArray<32> rx;
+    SecretArray<32> tx;
+    const int rc = crypto_kx_server_session_keys(rx.data(), tx.data(), serverPk, serverSk, clientPk);
     if (rc == 0) {
         // Symmetric: both directions key off rx, so the client's tx matches.
-        std::memcpy(sharedKey, rx, 32);
+        std::memcpy(sharedKey, rx.data(), 32);
     }
-    sodium_memzero(rx, sizeof(rx));
-    sodium_memzero(tx, sizeof(tx));
     return rc == 0;
 }
