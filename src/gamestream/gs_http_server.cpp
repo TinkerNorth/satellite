@@ -290,6 +290,7 @@ GsHttpResponse GameStreamHttpRouter::handleUnpairHttps(const GsHttpRequest& req,
         return xmlError(403, "Permission denied");
     }
     const bool removed = trustStore_.removeClient(uuidToRemove);
+    if (onUnpair_) { onUnpair_(uuidToRemove); }
     GsHttpResponse resp;
     resp.statusCode = 200;
     resp.contentType = "application/xml";

@@ -278,6 +278,56 @@ void testDerivationWipesSecretInputs() {
     }
 }
 
+void testForgetClientPurgesAndWipesPendingSessions() {
+    TEST("X-18: GameStreamPairing::forgetClient purges and wipes pending phases 1..4");
+    GameStreamTrustStore store;
+    EXPECT(store.initialize());
+    GameStreamPairing pairing(store);
+    const TestClientCreds victim = makeClient("uuid-forget-me", "OldTV");
+    const TestClientCreds keeper = makeClient("uuid-keep-me", "NewTV");
+    EXPECT(pairing.openPinWindow("4821"));
+    const auto key = GameStreamPairing::derivePairingKey(clientSalt(), "4821");
+
+    // Advance victim to Phase 3 (AES key + server secret live in pendingByUniqueId_).
+    std::array<uint8_t, 16> srvSecret{};
+    EXPECT(runFivePhaseClient(pairing, victim, "192.168.1.50", "4821", false, &srvSecret).status ==
+           PairStatus::Ok);
+    // Advance keeper to Phase 1 (also in pendingByUniqueId_).
+    const std::string keeperCertHex = toHexUpper(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(keeper.id.certPem.data()), keeper.id.certPem.size()));
+    EXPECT(pairing
+               .handleGetServerCert("192.168.1.51", keeper.uuid, keeper.name,
+                                    toHexUpper(clientSalt()), keeperCertHex)
+               .status == PairStatus::Ok);
+
+    {
+        const GivenBackMemory watched(textOf(key));
+        EXPECT_EQ(pairing.forgetClient(victim.uuid), size_t{1});
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+    EXPECT_EQ(pairing.forgetClient(victim.uuid), size_t{0});
+    EXPECT(!store.findByUuid(victim.uuid).has_value());
+    // Keeper's pending session was untouched.
+    EXPECT_EQ(pairing.forgetClient(keeper.uuid), size_t{1});
+
+    // Also test Phase-4 staged entry in phase4ReadyByFingerprint_ (cannot complete Phase-5 mTLS
+    // once forgotten).
+    EXPECT(pairing.openPinWindow("4821"));
+    std::array<uint8_t, 16> clientSecret{};
+    for (size_t i = 0U; i < 16U; ++i) { clientSecret[i] = static_cast<uint8_t>(0x80U + i); }
+    EXPECT(runFivePhaseClient(pairing, victim, "192.168.1.50", "4821", false, &srvSecret).status ==
+           PairStatus::Ok);
+    const auto sig = signRsaSha256(victim.id.keyPem, clientSecret);
+    EXPECT(sig.has_value());
+    std::vector<uint8_t> secretAndSig(clientSecret.begin(), clientSecret.end());
+    if (sig) { secretAndSig.insert(secretAndSig.end(), sig->begin(), sig->end()); }
+    EXPECT(pairing.handleClientPairingSecret("192.168.1.50", victim.uuid, toHexUpper(secretAndSig))
+               .status == PairStatus::Ok);
+    EXPECT_EQ(pairing.forgetClient(victim.uuid), size_t{1});
+    EXPECT(pairing.handlePairChallengeMtls(victim.fp, victim.uuid).status != PairStatus::Ok);
+    EXPECT(!store.findByUuid(victim.uuid).has_value());
+}
+
 } // namespace
 
 int main() {
@@ -421,5 +471,6 @@ int main() {
         testLockedOutAtEveryStep();
         testOtpSignedByAnother();
         testDerivationWipesSecretInputs();
+        testForgetClientPurgesAndWipesPendingSessions();
     });
 }

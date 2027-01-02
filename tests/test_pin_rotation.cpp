@@ -388,6 +388,47 @@ static void testDestructionWipesWhatItHasElsewhere() {
               0);
 }
 
+static void testForgetDevicePurgesAndWipesStagedPake() {
+    TEST("X-18: PinRotation::forgetDevice purges and wipes staged SPAKE2+ state for one device");
+    PinRotation pins;
+    const std::string pin(pins.openWindow(6).currentPin.view());
+    const std::string channel = "deadbeef";
+
+    std::string stateA, msg1A;
+    EXPECT(pakeSpake2PlusClientInit(pin, channel, stateA, msg1A));
+    Spake2PlusServerResult srvA;
+    EXPECT(pins.beginPake("spake2plus-x25519", msg1A, "dev-forget", "PhoneA", channel,
+                          "192.168.1.10", srvA)
+               .status == PinVerifyStatus::Ok);
+    std::string keyA, confirmA;
+    EXPECT(pakeSpake2PlusClientFinish(pin, channel, stateA, srvA.msg2Hex, srvA.confirmHex, keyA,
+                                      &confirmA));
+
+    std::string stateB, msg1B;
+    EXPECT(pakeSpake2PlusClientInit(pin, channel, stateB, msg1B));
+    Spake2PlusServerResult srvB;
+    EXPECT(pins.beginPake("spake2plus-x25519", msg1B, "dev-keep", "PhoneB", channel,
+                          "192.168.1.11", srvB)
+               .status == PinVerifyStatus::Ok);
+    std::string keyB, confirmB;
+    EXPECT(pakeSpake2PlusClientFinish(pin, channel, stateB, srvB.msg2Hex, srvB.confirmHex, keyB,
+                                      &confirmB));
+
+    {
+        const GivenBackMemory watched(keyA);
+        EXPECT_EQ(pins.forgetDevice("dev-forget"), size_t{1});
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+    EXPECT_EQ(pins.forgetDevice("dev-forget"), size_t{0});
+
+    // Other device's staged PAKE remains intact and can still confirm.
+    satellite::SecretText confirmedB;
+    EXPECT(pins.confirmPake("spake2plus-x25519", srvB.pakeSessionId, confirmB, "dev-keep", channel,
+                            "192.168.1.11", confirmedB)
+               .status == PinVerifyStatus::Ok);
+    EXPECT_EQ(confirmedB, keyB);
+}
+
 int main() {
     return satellite::test::runMain("test_pin_rotation", []() -> int {
         std::cout << "Running PIN rotation / shared-crypto-helper tests...\n\n";
@@ -413,6 +454,7 @@ int main() {
         testWatchOverMemory();
         testAnswerOfAPakeHasNoKey();
         testDestructionWipesWhatItHasElsewhere();
+        testForgetDevicePurgesAndWipesStagedPake();
         return 0;
     });
 }

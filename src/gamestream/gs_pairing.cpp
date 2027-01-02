@@ -112,6 +112,19 @@ size_t GameStreamPairing::trackedBackoffIpCount() const {
     return backoff_.trackedIpCount();
 }
 
+size_t GameStreamPairing::forgetClient(std::string_view uniqueId) {
+    if (uniqueId.empty()) { return 0U; }
+    std::lock_guard<TrackedMutex> lock(mutex_);
+    size_t removed = 0U;
+    removed += std::erase_if(pendingByUniqueId_, [uniqueId](const auto& entry) {
+        return entry.first == uniqueId || entry.second.uniqueId == uniqueId;
+    });
+    removed += std::erase_if(phase4ReadyByFingerprint_, [uniqueId](const auto& entry) {
+        return entry.second.uniqueId == uniqueId;
+    });
+    return removed;
+}
+
 uint32_t GameStreamPairing::recordFailureAndBurnLocked(std::string_view clientIp,
                                                        std::chrono::steady_clock::time_point t) {
     // 1-guess burn: immediately invalidate both active pairing windows and any

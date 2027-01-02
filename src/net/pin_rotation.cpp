@@ -155,6 +155,17 @@ void PinRotation::prunePendingPakeLocked(std::chrono::steady_clock::time_point n
         pendingPake_.end());
 }
 
+size_t PinRotation::forgetDevice(std::string_view deviceId) {
+    if (deviceId.empty()) return 0U;
+    std::lock_guard<TrackedMutex> lk(mtx_);
+    const size_t before = pendingPake_.size();
+    pendingPake_.erase(
+        std::remove_if(pendingPake_.begin(), pendingPake_.end(),
+                       [deviceId](const PendingPakeEntry& e) { return e.deviceId == deviceId; }),
+        pendingPake_.end());
+    return before - pendingPake_.size();
+}
+
 int PinRotation::recordFailureAndBurnLocked(const std::string& clientIP,
                                             std::chrono::steady_clock::time_point now) {
     // 1-guess burn: immediately invalidate the active PIN, QR secret, and any

@@ -53,6 +53,9 @@ class GameStreamPairing {
     bool openOtpWindow(std::string otpPin, std::string passphrase, uint32_t ttlSec = 120);
 
     void closePairingWindows();
+    // Purges any in-flight pairing state (phases 1..4) for `uniqueId`,
+    // auto-wiping its SecretArray fields. Returns number of entries removed.
+    size_t forgetClient(std::string_view uniqueId);
     bool isPinWindowOpen() const;
     bool isOtpWindowOpen() const;
 

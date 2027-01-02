@@ -6,6 +6,9 @@
 #include "routes_common.h"
 #include "local_iface.h"
 #include "net_compat.h"
+#include "pairing.h"
+#include "pairing_service.h"
+#include "pin_rotation.h"
 
 #include "app/app_state.h"
 #include "core/controller_db_service.h"
@@ -13,6 +16,7 @@
 #include "core/log_ring.h"
 #include "core/log_writer.h"
 #include "core/screen/stream_params.h"
+#include "core/session_service.h"
 #include "core/types.h"
 
 #include <fstream>
@@ -226,5 +230,15 @@ std::vector<satellite::DiagnosticsLogLine> recentLogLines() {
         out.push_back({e.record.timestampNs / 1'000'000, satellite::logLevelLabel(e.record.level),
                        std::string(e.record.sourceText()), std::string(e.record.messageText())});
     }
+    return out;
+}
+
+UnpairDeviceOutcome unpairDeviceComplete(SessionService& svc, PinRotation& pins,
+                                         const std::string& deviceId) {
+    UnpairDeviceOutcome out;
+    out.wasPaired = forgetPairedDevice(deviceId);
+    denyPairRequest(deviceId);
+    pins.forgetDevice(deviceId);
+    out.sessionsClosed = svc.closeSessionsForDevice(deviceId, CLOSE_REASON_UNPAIRED);
     return out;
 }

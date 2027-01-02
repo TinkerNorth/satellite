@@ -99,6 +99,10 @@ class PinRotation {
                                 const std::string& channelBinding, const std::string& clientIP,
                                 satellite::SecretText& outSharedKeyHex);
 
+    // Purges any staged SPAKE2+ handshake entries belonging to `deviceId`
+    // (auto-wiping their SecretText fields on removal). Returns count removed.
+    size_t forgetDevice(std::string_view deviceId);
+
     // Convenience boolean wrapper around verifyPin(pin, "").
     bool verify(std::string_view pin);
     PinSnapshot snapshot();

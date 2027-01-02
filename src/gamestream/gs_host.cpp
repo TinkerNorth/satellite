@@ -30,6 +30,7 @@ GameStreamHost::GameStreamHost(GameStreamHostOptions options, IGameStreamAppCata
     httpRouter_.setLaunchCallback(
         [this](const ActiveSessionLaunchEvent& ev) { onSessionLaunched(ev); });
     httpRouter_.setCancelCallback([this] { onSessionCancelled(); });
+    httpRouter_.setUnpairCallback([this](std::string_view uuid) { onClientUnpaired(uuid); });
     rtspHandler_.setStreamReadyCallback(
         [this](const RtspSessionParams& params, const RtspSetupTokens& tokens) {
             onStreamReady(params, tokens);
@@ -52,6 +53,7 @@ void GameStreamHost::stop() {
         enabled_.store(false, std::memory_order_release);
         hadSession = activeSession_.exchange(false, std::memory_order_acq_rel);
         activeClientUuid_.clear();
+        lastLaunch_ = LaunchRequest{};
     }
     // Perform all media teardown & network thread joins strictly outside lifecycleMutex_.
     stopListenersUnlocked(hadSession);
@@ -66,6 +68,7 @@ bool GameStreamHost::setEnabled(bool enabled) {
             enabled_.store(false, std::memory_order_release);
             hadSession = activeSession_.exchange(false, std::memory_order_acq_rel);
             activeClientUuid_.clear();
+            lastLaunch_ = LaunchRequest{};
         }
         stopListenersUnlocked(hadSession);
         return true;
@@ -177,13 +180,28 @@ bool GameStreamHost::setClientPermissions(std::string_view uuid, uint32_t permis
 
 bool GameStreamHost::unpairClient(std::string_view uuid) {
     const bool removed = trustStore_.removeClient(uuid);
-    if (!removed) { return false; }
-    std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
-    if (activeClientUuid_ == uuid) {
-        controlSession_.queueTermination();
-        activeClientUuid_.clear();
+    onClientUnpaired(uuid);
+    return removed;
+}
+
+void GameStreamHost::onClientUnpaired(std::string_view uuid) {
+    pairing_.forgetClient(uuid);
+    bool wasActive = false;
+    {
+        std::lock_guard<TrackedMutex> lock(lifecycleMutex_);
+        if (activeClientUuid_ == uuid) {
+            controlSession_.queueTermination();
+            activeSession_.store(false, std::memory_order_release);
+            activeClientUuid_.clear();
+            lastLaunch_ = LaunchRequest{};
+            wasActive = true;
+        }
     }
-    return true;
+    // Perform RTSP key clear & media teardown strictly outside lifecycleMutex_.
+    if (wasActive) {
+        rtspHandler_.resetSession(LaunchRequest{});
+        if (mediaBridge_ != nullptr) { mediaBridge_->stopSession(); }
+    }
 }
 
 void GameStreamHost::onSessionLaunched(const ActiveSessionLaunchEvent& ev) {
@@ -256,6 +274,7 @@ void GameStreamHost::onSessionCancelled() {
     controlSession_.queueTermination();
     activeSession_.store(false, std::memory_order_release);
     activeClientUuid_.clear();
+    lastLaunch_ = LaunchRequest{};
 }
 
 } // namespace satellite::gamestream

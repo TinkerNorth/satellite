@@ -1366,6 +1366,79 @@ int main() {
                 // Destroy cycAdapter directly while live media is running (tests ~Adapter).
             }
 
+            // X-18: forgetting a GameStream client via host.unpairClient() AND via mTLS HTTPS
+            // /unpair terminates its active session, stops external media, wipes riKey, and
+            // purges trust store + pending pairing.
+            for (const bool viaHttpsUnpair : {false, true}) {
+                TEST(viaHttpsUnpair
+                         ? "X-18: mTLS HTTPS /unpair closes active GameStream session, stops "
+                           "media, and wipes riKey"
+                         : "X-18: GameStreamHost::unpairClient closes active session, stops "
+                           "media, and wipes riKey");
+                GameStreamSatelliteOptions uOpts;
+                uOpts.bindHost = "127.0.0.1";
+                uOpts.hostName = "Satellite-Unpair";
+                uOpts.uniqueId = "abcdef0123456789abcdef0123456789";
+                uOpts.macAddress = "11:22:33:44:55:70";
+                uOpts.localIp = "127.0.0.1";
+                uOpts.enableMdns = false;
+                uOpts.useEphemeralPortsForTest = true;
+                GameStreamSatelliteAdapter uAdapter(std::move(uOpts), sessions, &stressScreen,
+                                                    &log);
+                EXPECT(uAdapter.start(0U, true));
+                const std::string targetUuid = "client-uuid-forget";
+                if (cliId) {
+                    EXPECT(uAdapter.host()
+                               .trustStore()
+                               .addOrUpdateClient(targetUuid, "Deck", cliId->certPem)
+                               .has_value());
+                }
+                const auto ust = uAdapter.status();
+                httplib::SSLClient uHttps("127.0.0.1", static_cast<int>(ust.httpsPort),
+                                          cliCertPath.string(), cliKeyPath.string());
+                uHttps.enable_server_certificate_verification(false);
+                const auto ul = uHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=" + riKeyHex +
+                                           "&rikeyid=5&surroundAudioInfo=196610");
+                EXPECT(ul && ul->status == 200);
+                EXPECT(uAdapter.host()
+                           .rtspHandler()
+                           .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
+                                          "Content-type: application/sdp\r\n\r\n"
+                                          "a=x-nv-video[0].clientViewportWd:1280\r\n"
+                                          "a=x-nv-video[0].clientViewportHt:720\r\n"
+                                          "a=x-nv-video[0].maxFPS:60\r\n"
+                                          "a=x-nv-vqos[0].bitStreamFormat:0\r\n"
+                                          "a=x-ml-video.configuredBitrateKbps:15000\r\n"
+                                          "a=x-nv-audio.surround.numChannels:2\r\n"
+                                          "a=x-ss-general.encryptionEnabled:1\r\n")
+                           .find("200 OK") != std::string::npos);
+                EXPECT(uAdapter.host()
+                           .rtspHandler()
+                           .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                           .find("200 OK") != std::string::npos);
+                EXPECT(uAdapter.host().hasActiveSession());
+                EXPECT(waitUntil([&] { return stressScreen.hasActiveMedia(); }, 3000));
+
+                if (viaHttpsUnpair) {
+                    const auto uRes = uHttps.Get("/unpair?uniqueid=" + targetUuid);
+                    EXPECT(uRes && uRes->status == 200);
+                    EXPECT(uRes->body.find("<unpaired>1</unpaired>") != std::string::npos);
+                } else {
+                    EXPECT(uAdapter.host().unpairClient(targetUuid));
+                }
+
+                EXPECT(!uAdapter.host().hasActiveSession());
+                EXPECT(!uAdapter.host().trustStore().findByUuid(targetUuid).has_value());
+                EXPECT(waitUntil([&] { return !stressScreen.hasActiveMedia(); }, 3000));
+                const auto clearedKey = uAdapter.host().rtspHandler().activeRiKey();
+                bool allZero = true;
+                for (const uint8_t b : clearedKey) {
+                    if (b != 0U) { allZero = false; }
+                }
+                EXPECT(allZero);
+                uAdapter.stop();
+            }
+
             stressScreen.stop();
         }
 

@@ -25,6 +25,8 @@
 #include "net/local_iface.h"
 #include "net/mdns_protocol.h"
 #include "net/net_compat.h"
+#include "net/pairing.h"
+#include "net/pin_rotation.h"
 #include "net/routes_common.h"
 #include "net/screen_json.h"
 
@@ -430,7 +432,11 @@ void tellOfNewSettings(const RouteServices& services, const Config& before, cons
     for (const PairedDevice& device : before.pairedDevices) {
         const bool isPaired = std::ranges::any_of(
             now.pairedDevices, [&](const PairedDevice& d) { return d.id == device.id; });
-        if (!isPaired) svc.closeSessionsForDevice(device.id, CLOSE_REASON_UNPAIRED);
+        if (!isPaired) {
+            denyPairRequest(device.id);
+            services.pins.forgetDevice(device.id);
+            svc.closeSessionsForDevice(device.id, CLOSE_REASON_UNPAIRED);
+        }
     }
     if (services.gamestream != nullptr) {
         const bool isOther =

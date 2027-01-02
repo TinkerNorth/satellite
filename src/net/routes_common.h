@@ -19,6 +19,8 @@
 namespace satellite {
 class ControllerDbService;
 }
+class PinRotation;
+class SessionService;
 
 // The one content type every API route answers with (LIVE-SAT-9: explicit UTF-8).
 inline constexpr const char* JSON_MIME = "application/json; charset=utf-8";
@@ -71,3 +73,17 @@ std::vector<std::string> machineNames();
 
 // The recent log ring, oldest first, as the diagnostics documents read it.
 std::vector<satellite::DiagnosticsLogLine> recentLogLines();
+
+struct UnpairDeviceOutcome {
+    bool wasPaired = false;
+    int sessionsClosed = 0;
+};
+
+// Complete Forget-Device sequence for a native paired device:
+//   1. Removes the device (and wipes its sharedKeyHex) from ConfigStore FIRST
+//      so no concurrent request can re-authenticate while teardown runs.
+//   2. Purges any pending Path-B reverse-pair request and staged SPAKE2+ state.
+//   3. Closes active sessions (and clears ScreenService device/ended state even
+//      when the device has no open session).
+UnpairDeviceOutcome unpairDeviceComplete(SessionService& svc, PinRotation& pins,
+                                         const std::string& deviceId);

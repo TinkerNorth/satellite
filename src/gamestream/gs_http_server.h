@@ -48,6 +48,7 @@ class GameStreamHttpRouter {
   public:
     using LaunchCallback = std::function<void(const ActiveSessionLaunchEvent&)>;
     using CancelCallback = std::function<void()>;
+    using UnpairCallback = std::function<void(std::string_view uuid)>;
 
     GameStreamHttpRouter(HostIdentity identity, GameStreamTrustStore& trustStore,
                          GameStreamPairing& pairing, IGameStreamAppCatalog* catalog,
@@ -55,6 +56,7 @@ class GameStreamHttpRouter {
 
     void setLaunchCallback(LaunchCallback cb) { onLaunch_ = std::move(cb); }
     void setCancelCallback(CancelCallback cb) { onCancel_ = std::move(cb); }
+    void setUnpairCallback(UnpairCallback cb) { onUnpair_ = std::move(cb); }
     void updateIdentity(HostIdentity identity);
 
     // Plaintext HTTP (47989): PairStatus is ALWAYS 0; serves /serverinfo and
@@ -87,6 +89,7 @@ class GameStreamHttpRouter {
     IGameStreamMediaBridge* mediaBridge_ = nullptr;
     LaunchCallback onLaunch_;
     CancelCallback onCancel_;
+    UnpairCallback onUnpair_;
 };
 
 // Live dual-port HTTP (47989) + mTLS HTTPS (47984) server backed by cpp-httplib.

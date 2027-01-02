@@ -1241,6 +1241,51 @@ def check_law_a6(root: Path, errors: list[str]) -> None:
         errors.append(f"[A6] circular JS ES-module import detected: {' -> '.join(cycle)}")
 
 
+# ── Law A12 constants ────────────────────────────────────────────────────────
+# Persisted files and storage artefacts that PRIVACY.md must document (X-18).
+PRIVACY_PERSISTED_FILES = (
+    "config.json",
+    "config.json.bak",
+    "server-cert.pem",
+    "server-key.pem",
+    "machine-id",
+    "gamestream-server-cert.pem",
+    "gamestream-server-key.pem",
+    "gamestream_paired.json",
+    "controllerdb-*.json",
+    "display_topology_journal.json",
+    "audio_state_journal.json",
+)
+CONFIG_JSON_KEY_RE = re.compile(r'\b(?:j|o)\["([A-Za-z0-9_]+)"\]\s*=')
+
+
+def check_law_a12(repo_root: Path, errors: list[str]) -> None:
+    """Law A12: PRIVACY.md documents every serialized config key and persisted file."""
+    privacy_path = repo_root / "PRIVACY.md"
+    config_json_path = repo_root / "src/core/config_json.h"
+    if not privacy_path.is_file() or not config_json_path.is_file():
+        return
+    privacy = privacy_path.read_text(encoding="utf-8", errors="replace")
+    config_src = strip_cpp(
+        config_json_path.read_text(encoding="utf-8", errors="replace"), strip_strings=False
+    )
+    fn_start = config_src.find("serializeConfigObj")
+    fn_end = (
+        config_src.find("inline std::string serializeConfig(", fn_start) if fn_start != -1 else -1
+    )
+    if fn_start != -1 and fn_end != -1:
+        keys = sorted(set(CONFIG_JSON_KEY_RE.findall(config_src[fn_start:fn_end])))
+        for key in keys:
+            if f"`{key}`" not in privacy:
+                errors.append(
+                    f"[A12] PRIVACY.md: persisted config.json key `{key}` from "
+                    f"src/core/config_json.h is not documented"
+                )
+    for fname in PRIVACY_PERSISTED_FILES:
+        if fname not in privacy:
+            errors.append(f"[A12] PRIVACY.md: persisted file '{fname}' is not documented")
+
+
 # ── Self-Test Suite ──────────────────────────────────────────────────────────
 
 
@@ -1416,13 +1461,29 @@ def run_self_test() -> int:
         ]
         write("docs/ARCHITECTURE.md", "### Suites by area\n| Area | `a` |\n")
         assert broken(check_law_a11) == []
+        write(
+            "src/core/config_json.h",
+            'inline JsonOut serializeConfigObj(const Config& cfg) {\n'
+            '    j["udpPort"] = cfg.udpPort;\n'
+            '    o["sharedKey"] = d.sharedKeyHex;\n'
+            '}\ninline std::string serializeConfig(const Config&) { return ""; }\n',
+        )
+        write("PRIVACY.md", "Only `udpPort` and config.json.\n")
+        a12_errs = broken(check_law_a12)
+        assert any("`sharedKey`" in e for e in a12_errs), f"A12 missed key: {a12_errs}"
+        assert any("server-key.pem" in e for e in a12_errs), f"A12 missed file: {a12_errs}"
+        write(
+            "PRIVACY.md",
+            "`udpPort` `sharedKey` " + " ".join(PRIVACY_PERSISTED_FILES) + "\n",
+        )
+        assert broken(check_law_a12) == []
 
-    print("check_architecture_laws.py --self-test: OK (9/9 assertions passed)")
+    print("check_architecture_laws.py --self-test: OK (10/10 assertions passed)")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A11).")
+    parser = argparse.ArgumentParser(description="Verify Satellite Architecture Laws (A1-A12).")
     parser.add_argument("--self-test", action="store_true", help="Run tokenizer & detector self-tests.")
     args = parser.parse_args()
 
@@ -1441,6 +1502,7 @@ def main() -> int:
     check_law_a9(REPO_ROOT, errors)
     check_law_a10(REPO_ROOT, errors)
     check_law_a11(REPO_ROOT, errors)
+    check_law_a12(REPO_ROOT, errors)
 
     if errors:
         print(f"architecture laws: FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -1455,7 +1517,7 @@ def main() -> int:
         f"A7 one home for {len(ONE_HOME)} things, A8 0 acts on the PC open to a test, "
         f"A9 0 unbuilt files [{len(UNBUILT_FILES)} exempt], "
         f"A10 0 lines left out of tests [{len(OTHER_CODE_IN_TESTS)} files exempt], "
-        f"A11 every suite listed)"
+        f"A11 every suite listed, A12 PRIVACY.md parity)"
     )
     return 0
 

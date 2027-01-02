@@ -332,15 +332,15 @@ void pairStatusRoute(SessionService& svc, const Request& req, Response& res) {
     replyJson(res, jsonDump(r));
 }
 
-void selfUnpairRoute(SessionService& svc, const Request& req, Response& res) {
+void selfUnpairRoute(const RouteServices& services, const Request& req, Response& res) {
     ClientAuth auth;
     if (!clientAuthed(req, res, auth)) return;
 
-    svc.closeSessionsForDevice(auth.deviceId, CLOSE_REASON_UNPAIRED);
-    const bool wasPaired = forgetPairedDevice(auth.deviceId);
+    const UnpairDeviceOutcome outcome =
+        unpairDeviceComplete(services.svc, services.pins, auth.deviceId);
     logMsg(LogLevel::INFO, "pairing",
            "Device self-unpaired: " + auth.deviceId +
-               (wasPaired ? "" : " (record already gone: an admin unpair raced it)"));
+               (outcome.wasPaired ? "" : " (record already gone: an admin unpair raced it)"));
     replyOk(res);
 }
 
@@ -352,8 +352,9 @@ void registerClientPairRoutes(httplib::Server& server, const RouteServices& serv
                 [services](const Request& req, Response& res) { pairRoute(services, req, res); });
     server.Get("/api/pair/status",
                [&svc](const Request& req, Response& res) { pairStatusRoute(svc, req, res); });
-    server.Delete("/api/pair",
-                  [&svc](const Request& req, Response& res) { selfUnpairRoute(svc, req, res); });
+    server.Delete("/api/pair", [services](const Request& req, Response& res) {
+        selfUnpairRoute(services, req, res);
+    });
 }
 
 } // namespace satellite::net::client_routes

@@ -127,6 +127,7 @@ class GameStreamHost {
     void onSessionLaunched(const ActiveSessionLaunchEvent& ev);
     void onStreamReady(const RtspSessionParams& params, const RtspSetupTokens& tokens);
     void onSessionCancelled();
+    void onClientUnpaired(std::string_view uuid);
 
     mutable TrackedMutex lifecycleMutex_{"gamestream.host"};
     TrackedMutex mediaConfigMutex_{"gamestream.media_cfg"};
