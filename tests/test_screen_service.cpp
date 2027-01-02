@@ -2239,6 +2239,181 @@ void testBlk02PhysicalBlankingPropagatesVirtualFramesDelivered() {
     }));
 }
 
+void testSat11SingleSnapshotRoundInterleavings() {
+    const auto drainStopRounds = [](ScreenHostFixture& host) -> bool {
+        for (int i = 0; i < 400; ++i) {
+            ScreenService::RoundInputs stopRow = host.screen.takeRoundInputsForTest();
+            stopRow.stopping = true;
+            if (!host.screen.runRoundForTest(std::move(stopRow))) { return true; }
+            std::this_thread::sleep_for(5ms);
+        }
+        return false;
+    };
+
+    // Row 1 (SAT-4 exact race class): viewer joins AND check is queued in the SAME RoundInputs.
+    // The round must start the viewer's capture first so answerCheck inspects that live capture
+    // (1 capture start, never 2).
+    TEST("SAT-11 Row 1: viewer join + check in same RoundInputs starts only 1 capture");
+    {
+        ScreenHostFixture host({}, shortWaits());
+        // Bootstrap support + apps + lane socket in round 0 without starting background worker.
+        ScreenService::RoundInputs init;
+        init.supportChanged = true;
+        init.appsChanged = true;
+        EXPECT(host.screen.runRoundForTest(std::move(init)));
+
+        ScreenDevice watcher(host, "sat11-watcher");
+        EXPECT(watcher.ask(watcher.request(PictureTarget::Self, std::nullopt)) == ScreenAnswer::Ok);
+
+        ScreenService::RoundInputs row = host.screen.takeRoundInputsForTest();
+        auto checkPromise = std::make_shared<std::promise<ScreenCheck>>();
+        auto checkFuture = checkPromise->get_future();
+        row.asked.check = checkPromise;
+
+        EXPECT(host.screen.runRoundForTest(std::move(row)));
+        EXPECT(checkFuture.wait_for(0ms) == std::future_status::ready);
+        const ScreenCheck answer = checkFuture.get();
+        EXPECT(answer.ok());
+        EXPECT_EQ(host.picture.starts.load(), 1U);
+        EXPECT(watcher.sees());
+
+        // Tear down cleanly via stopping rounds until LAST_WORDS drains.
+        host.screen.stopShowing();
+        EXPECT(drainStopRounds(host));
+        EXPECT_EQ(host.socket.port(), uint16_t{0});
+    }
+
+    // Row 2: join + consent in the SAME RoundInputs resolves consent after viewer capture starts.
+    TEST("SAT-11 Row 2: viewer join + consent in same RoundInputs starts capture before consent");
+    {
+        ScreenHostFixture host({}, shortWaits());
+        ScreenService::RoundInputs init;
+        init.supportChanged = true;
+        init.appsChanged = true;
+        EXPECT(host.screen.runRoundForTest(std::move(init)));
+
+        ScreenDevice watcher(host, "sat11-consent");
+        EXPECT(watcher.ask(watcher.request(PictureTarget::Self, std::nullopt)) == ScreenAnswer::Ok);
+
+        ScreenService::RoundInputs row = host.screen.takeRoundInputsForTest();
+        auto consentPromise = std::make_shared<std::promise<void>>();
+        auto consentFuture = consentPromise->get_future();
+        row.asked.consent = consentPromise;
+
+        EXPECT(host.screen.runRoundForTest(std::move(row)));
+        EXPECT(consentFuture.wait_for(0ms) == std::future_status::ready);
+        EXPECT_EQ(host.picture.starts.load(), 1U);
+        EXPECT(watcher.sees());
+
+        host.screen.stopShowing();
+        EXPECT(drainStopRounds(host));
+    }
+
+    // Row 3: supportChanged + configChanged + appsChanged + requestedSessionMode +
+    // externalStopRequested + restoreDisplaysRequested in ONE snapshot all apply cleanly.
+    TEST("SAT-11 Row 3: combined support/config/apps/mode/externalStop/restore in one RoundInputs");
+    {
+        ScreenHostFixture host({}, shortWaits());
+        host.apps.set({{"dev:game", "dev", "Game", true}});
+        int externalStopCalls = 0;
+
+        ScreenService::RoundInputs row;
+        row.supportChanged = true;
+        row.configChanged = true;
+        row.appsChanged = true;
+        row.requestedSessionMode = SessionModeKind::Game;
+        row.externalStopRequested = true;
+        row.externalStopCallback = [&] { ++externalStopCalls; };
+        row.restoreDisplaysRequested = true;
+
+        const uint32_t epochBefore = host.epoch.current();
+        EXPECT(host.screen.runRoundForTest(std::move(row)));
+        EXPECT_EQ(externalStopCalls, 1);
+        EXPECT(host.epoch.current() != epochBefore);
+        EXPECT_EQ(host.screen.library().apps.size(), size_t{2});
+        EXPECT_EQ(host.screen.view("sat11-view").sessionMode, std::string("game"));
+
+        // Also verify restorePhysicalDisplays() while worker is stopped routes through change().
+        const ScreenOverview restored = host.screen.restorePhysicalDisplays();
+        EXPECT(!restored.physicalMonitorsBlanked);
+
+        EXPECT(drainStopRounds(host));
+    }
+
+    // Row 4: castEnding + check in ONE snapshot applies cast failure via change() and runs StopCast.
+    TEST("SAT-11 Row 4: castEnding + check in same RoundInputs runs StopCast and checks cleanly");
+    {
+        ScreenHostFixture host({}, shortWaits());
+        host.cast.setChangeCallback([] {});
+        host.cast.set({{LIVING_ROOM, "cast:4", "Living room TV", "Chromecast"}});
+        ScreenService::RoundInputs init;
+        init.supportChanged = true;
+        init.appsChanged = true;
+        init.castDiscoveryAsked = true;
+        EXPECT(host.screen.runRoundForTest(std::move(init)));
+
+        ScreenDevice sender(host, "sat11-cast");
+        const ScreenRequest toTv =
+            sender.elsewhere(PictureTarget::Cast, SoundTarget::Picture, "cast:4");
+        EXPECT(sender.ask(toTv) == ScreenAnswer::Ok);
+        EXPECT(host.screen.runRoundForTest(host.screen.takeRoundInputsForTest()));
+        EXPECT(host.cast.calls().find("start 4") != std::string::npos);
+
+        ScreenService::RoundInputs row = host.screen.takeRoundInputsForTest();
+        row.castEndings.push_back(
+            CastEnding{LIVING_ROOM, 1U, EndReason::ViewerLost, {}, "tv lost"});
+        auto checkPromise = std::make_shared<std::promise<ScreenCheck>>();
+        auto checkFuture = checkPromise->get_future();
+        row.asked.check = checkPromise;
+
+        EXPECT(host.screen.runRoundForTest(std::move(row)));
+        EXPECT(checkFuture.wait_for(0ms) == std::future_status::ready);
+        EXPECT(checkFuture.get().ok());
+        EXPECT(sender.endedWith() == EndReason::ViewerLost);
+        EXPECT(host.cast.calls().find("stop 4") != std::string::npos);
+        EXPECT(drainStopRounds(host));
+    }
+}
+
+void testSat11ConcurrentProbeJoinLeaveStopInterleaving() {
+    TEST("SAT-11: concurrent probe, join, leave, settings, sessionMode, and stop interleave cleanly");
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+
+    ScreenDevice devA(host, "sat11-a");
+    ScreenDevice devB(host, "sat11-b");
+    std::atomic<bool> done{false};
+
+    std::thread prober([&] {
+        for (int i = 0; i < 6 && !done.load(std::memory_order_acquire); ++i) {
+            (void)host.screen.check();
+            host.screen.settingsChanged();
+            host.screen.setSessionModeFromClient((i % 2 == 0) ? SessionModeKind::Game
+                                                              : SessionModeKind::Desktop);
+            (void)host.screen.refreshAppsNow();
+        }
+    });
+
+    std::thread joinLeaver([&] {
+        for (int i = 0; i < 12; ++i) {
+            EXPECT(devA.ask(devA.request(PictureTarget::Self, SoundTarget::Picture)) ==
+                   ScreenAnswer::Ok);
+            EXPECT(devB.ask(devB.request(std::nullopt, SoundTarget::Self)) == ScreenAnswer::Ok);
+            std::this_thread::sleep_for(5ms);
+            host.screen.stopShowing();
+            std::this_thread::sleep_for(5ms);
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    joinLeaver.join();
+    prober.join();
+
+    host.screen.stop();
+    EXPECT_EQ(host.screen.streamCount(), size_t{0});
+    EXPECT_EQ(host.socket.port(), uint16_t{0});
+}
+
 } // namespace
 
 int main() {
@@ -2285,5 +2460,7 @@ int main() {
         testV8MultiStreamEndToEndSameAndSeparateVirtualDisplays();
         testReviewBlockersSurroundGuestRoleV8GrantAndJsonSchema();
         testBlk02PhysicalBlankingPropagatesVirtualFramesDelivered();
+        testSat11SingleSnapshotRoundInterleavings();
+        testSat11ConcurrentProbeJoinLeaveStopInterleaving();
     });
 }

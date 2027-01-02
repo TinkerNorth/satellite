@@ -79,7 +79,16 @@ class ScreenDomain {
     // ---- Configuration & host capability updates ----
     void setCapabilities(const HostCapabilitiesState& caps);
     const HostCapabilitiesState& capabilities() const noexcept { return caps_; }
-    HostCapabilitiesState& capabilitiesMut() noexcept { return caps_; }
+    void setHostSoundAvailable(bool available) noexcept { caps_.hostSoundAvailable = available; }
+    void setAudioRuntimeState(uint8_t capturedChannels, bool audioRecovering,
+                              bool soundStrategyLocked) noexcept {
+        caps_.capturedAudioChannels = capturedChannels;
+        caps_.audioRecovering = audioRecovering;
+        caps_.soundStrategyLocked = soundStrategyLocked;
+    }
+    void setActiveDisplayStrategy(DisplayStrategy strategy) noexcept {
+        caps_.activeDisplayStrategy = strategy;
+    }
 
     void setOnGameExit(OnGameExit mode) noexcept { apps_.setOnGameExit(mode); }
     OnGameExit onGameExit() const noexcept { return apps_.onGameExit(); }

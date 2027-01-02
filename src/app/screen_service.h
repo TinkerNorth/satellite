@@ -104,6 +104,26 @@ struct ScreenWaits {
     std::chrono::microseconds launcherHandoffGrace{0};
 };
 
+// Single-door wrapper around ScreenDomain: read-only access via read(), and
+// mutable access exclusively via mutateLocked(), which Law A7 pins to the sole
+// call inside ScreenService::change(). Zero friend classes required.
+class ScreenDomainGate {
+  public:
+    explicit ScreenDomainGate(ScreenEpoch& epoch, uint64_t closeWaitUs) noexcept
+        : domain_(epoch, closeWaitUs) {}
+    ScreenDomainGate(const ScreenDomainGate&) = delete;
+    ScreenDomainGate& operator=(const ScreenDomainGate&) = delete;
+
+    const ScreenDomain& read() const noexcept { return domain_; }
+
+    template <typename Fn> decltype(auto) mutateLocked(Fn&& fn) {
+        return std::forward<Fn>(fn)(domain_);
+    }
+
+  private:
+    ScreenDomain domain_;
+};
+
 class ScreenService final : public IScreenSessionsPort,
                             public IScreenServiceApi,
                             public IExternalMediaHost,
@@ -200,16 +220,6 @@ class ScreenService final : public IScreenSessionsPort,
     void onScreenGrantLost(const EndedSession& session) override;
     void onScreenPolicyChanged() override;
 
-  private:
-    using Clock = ScreenClock;
-
-    struct Device {
-        DeviceRef ref = 0U;
-        std::string name;
-        LaneDeviceInfo laneInfo{};
-        uint64_t grant = 0ULL;
-    };
-
     struct Job {
         enum class Kind : uint8_t {
             StartApp,
@@ -241,6 +251,52 @@ class ScreenService final : public IScreenSessionsPort,
         std::optional<uint32_t> viewerCount;
     };
 
+    // What somebody waits for. A round snapshots both at the top under one lock
+    // so everything asked before it has started before either is answered.
+    struct Questions {
+        std::shared_ptr<std::promise<void>> consent;
+        std::shared_ptr<std::promise<ScreenCheck>> check;
+    };
+
+    // Single coherent snapshot taken under one `screen.state` lock at the top of
+    // every worker round; nothing below takeRoundInputs() reads inbound atomic flags.
+    struct RoundInputs {
+        bool stopping = false;
+        bool supportChanged = false;
+        bool configChanged = false;
+        bool appsChanged = false;
+        bool castChanged = false;
+        bool castDiscoveryAsked = false;
+        bool restoreDisplaysRequested = false;
+        std::optional<SessionModeKind> requestedSessionMode;
+        bool externalEpochMoved = false;
+        bool externalStopRequested = false;
+        std::function<void()> externalStopCallback;
+        std::vector<Job> jobs;
+        std::vector<CastEnding> castEndings;
+        std::optional<CastRef> pendingCastStop;
+        std::vector<PendingVirtualAcquire> pendingVirtualAcquires;
+        std::vector<uint64_t> pendingVirtualLeaseReleases;
+        Questions asked;
+    };
+
+    // Deterministic single-round hooks for table-driven interleaving tests
+    // (called when the background worker thread is not running).
+    RoundInputs takeRoundInputsForTest() { return takeRoundInputs(); }
+    bool runRoundForTest(RoundInputs inputs);
+
+  private:
+    using Clock = ScreenClock;
+
+    enum class ChangeNotify : uint8_t { Immediate, DeferEpochToWorker };
+
+    struct Device {
+        DeviceRef ref = 0U;
+        std::string name;
+        LaneDeviceInfo laneInfo{};
+        uint64_t grant = 0ULL;
+    };
+
     struct PendingSessionPolicySync {
         std::string deviceId;
         bool interactive = false;
@@ -256,7 +312,7 @@ class ScreenService final : public IScreenSessionsPort,
     // ---- Narrow supervisor host implementations (in screen_service_host.cpp) ----
     void runOnPort(const std::function<void()>& fn) override;
     void log(LogLevel level, const std::string& msg) const override { note(level, msg); }
-    bool isStopping() const noexcept override { return stopping_.load(std::memory_order_seq_cst); }
+    bool isStopping() const noexcept override;
     PictureLink::Wake senderWake() noexcept override { return laneCoord_.lanes().senderWake(); }
 
     AudioConvergenceSnapshot snapshotAudioConvergence() override;
@@ -302,12 +358,8 @@ class ScreenService final : public IScreenSessionsPort,
                                   bool updateMetrics) override;
     void onCastFailed(EndReason reason, const std::string& why) override { failCast(reason, why); }
 
-    bool takeRestoreDisplaysRequested() noexcept override {
-        return blanking_.takeRestoreRequested();
-    }
-    bool isRestoreDisplaysRequested() const noexcept override {
-        return blanking_.isRestoreRequested();
-    }
+    bool takeRestoreDisplaysRequested() noexcept override;
+    bool isRestoreDisplaysRequested() const noexcept override;
     void onPhysicalDisplaysRestored(bool physicalBlanked) override;
     std::vector<PendingVirtualAcquire> takePendingVirtualAcquires() override;
     std::vector<uint64_t> takePendingVirtualLeaseReleases() override;
@@ -402,11 +454,15 @@ class ScreenService final : public IScreenSessionsPort,
     void collectSessionPolicySyncsLocked(std::vector<PendingSessionPolicySync>& out) const;
     void syncSessionPoliciesUnlocked(const std::vector<PendingSessionPolicySync>& syncs);
     ScreenPut resolveLocked(const ScreenRequest& request) const;
-    DomainEffects endSessionLocked(const EndedSession& session, SessionEnding how);
-    bool waitForLaneRoomAndCommit(bool needsRoom, const std::function<DomainEffects(bool&)>& fn);
+    DomainEffects endSessionLocked(ScreenDomain& dom, const EndedSession& session,
+                                   SessionEnding how);
+    bool waitForLaneRoomAndCommit(bool needsRoom,
+                                  const std::function<DomainEffects(ScreenDomain&, bool&)>& fn);
 
-    void change(const std::function<DomainEffects()>& make);
+    bool change(const std::function<DomainEffects(ScreenDomain&)>& make,
+                ChangeNotify notify = ChangeNotify::Immediate);
     void notifyChanged();
+    RoundInputs* activeRound() const noexcept;
     uint64_t nowUs() const noexcept;
     int64_t steadyNowMs() const noexcept;
     void joinWorker() noexcept;
@@ -421,20 +477,15 @@ class ScreenService final : public IScreenSessionsPort,
     SoundStrategy configuredSoundStrategy() const;
 
     void run();
-    void runJobs();
+    RoundInputs takeRoundInputs();
+    bool runRound(RoundInputs inputs);
+    void runJobs(std::vector<Job>& jobs);
     HostSupport refreshSupport();
     void refreshApps();
     void tickBlankConfirm();
     void convergeLanes();
     void collectClosed();
     void watch();
-    // What somebody waits for. A round answers what was asked before it looked at anything else, so
-    // that all that was asked for earlier has begun by then.
-    struct Questions {
-        std::shared_ptr<std::promise<void>> consent;
-        std::shared_ptr<std::promise<ScreenCheck>> check;
-    };
-    Questions askedSoFar();
     void answerConsent(const std::shared_ptr<std::promise<void>>& asked);
     void answerCheck(const std::shared_ptr<std::promise<ScreenCheck>>& asked);
     void failPicture(PictureReason reason, const std::string& detail);
@@ -446,6 +497,7 @@ class ScreenService final : public IScreenSessionsPort,
     void failCast(EndReason reason, const std::string& why);
     std::optional<Clock::time_point> nextLook();
     void endCast(const CastEnding& ending);
+    void applyCastEnding(const CastEnding& ending);
 
     template <typename Call> auto onPort(Call&& call) {
         struct Inside {
@@ -478,8 +530,8 @@ class ScreenService final : public IScreenSessionsPort,
     std::shared_ptr<cast::CastMediaBridge> castMediaBridge_;
     const Clock::time_point startedAt_ = Clock::now();
 
-    TrackedMutex mutex_{"screen.state"};
-    ScreenDomain domain_;
+    mutable TrackedMutex mutex_{"screen.state"};
+    ScreenDomainGate domain_;
     ScreenLibraryCatalog catalog_;
     PhysicalBlankingCoordinator blanking_;
     ScreenLaneCoordinator laneCoord_;
@@ -489,6 +541,7 @@ class ScreenService final : public IScreenSessionsPort,
     std::optional<OnGameExit> onGameExitOverride_;
     std::map<std::string, Device> devices_;
     std::vector<Job> jobs_;
+    std::vector<CastEnding> castEndings_;
     std::map<CastRef, CastDevice> castKnown_;
     CastSearch castSearch_;
     bool castAsked_ = false;
@@ -516,7 +569,6 @@ class ScreenService final : public IScreenSessionsPort,
     std::vector<DisplayDescriptor> displays_;
     bool hdr10Supported_ = false;
     bool blankPhysicalSupported_ = false;
-    bool physicalMonitorsBlanked_ = false;
     bool soundVirtualSinkSupported_ = false;
     bool soundVirtualSinkAvailable_ = false;
     bool soundMuteBreaksLoopback_ = false;

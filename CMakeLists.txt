@@ -322,6 +322,7 @@ set(SATELLITE_SCREEN_SERVICE_SOURCES
     src/app/screen_self_check_runner.cpp
     src/app/screen_service.cpp
     src/app/screen_service_host.cpp
+    src/app/screen_service_worker.cpp
 )
 
 set(SATELLITE_APP_SOURCES

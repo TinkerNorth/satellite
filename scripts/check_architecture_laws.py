@@ -255,8 +255,8 @@ FILE_LOC_RATCHET: dict[str, int] = {
     "src/core/session_service.cpp": 696,
     "src/core/types.h": 1063,
     "src/app/picture_pipeline_supervisor.cpp": 872,
-    "src/app/screen_service.cpp": 998,
-    "src/app/screen_service_host.cpp": 1046,
+    "src/app/screen_service.cpp": 900,
+    "src/app/screen_service_host.cpp": 1002,
     "src/net/screen_sender.cpp": 763,
 }
 
@@ -456,6 +456,28 @@ ONE_HOME = (
         "SecretText / SecretBytes / SecretArray<N> (core/secret.h) hold PINs, OTPs, PEM private "
         "keys, and pairing keys so every exit path wipes them automatically",
         {},
+    ),
+    OneHome(
+        re.compile(r"\.mutateLocked\s*\("),
+        "ScreenService::change() is the sole door that may mutate ScreenDomain",
+        {
+            "src/app/screen_service.cpp: const DomainEffects effects = domain_.mutateLocked(make);":
+            "sole ScreenDomain mutator door inside ScreenService::change()",
+        },
+    ),
+    OneHome(
+        re.compile(r"\bcapabilitiesMut\s*\("),
+        "ScreenDomain typed mutators replace raw capabilitiesMut()",
+        {},
+    ),
+    OneHome(
+        re.compile(
+            r"\b(?:supportChanged_|configChanged_|appsChanged_|castChanged_|"
+            r"clientSessionModeRequested_)\.exchange\s*\("
+        ),
+        "ScreenService::takeRoundInputs() (app/screen_service_worker.cpp) is the sole snapshot "
+        "point for inbound worker atomic flags",
+        {"src/app/screen_service_worker.cpp": "takeRoundInputs() snapshots all inbound worker flags"},
     ),
 )
 
@@ -1337,28 +1359,36 @@ def run_self_test() -> int:
         assert [c for c in by_hand if not ONE_HOME[2].pattern.search(c)] == []
         assert [o for o in others if ONE_HOME[2].pattern.search(o)] == []
         # Duplicate RBSP bitstream readers/writers outside bitstream_vui_internal.h are caught.
-        assert ONE_HOME[-5].pattern.search("class RbspWriter {") is not None
-        assert ONE_HOME[-5].pattern.search("struct BitReader {") is not None
-        assert ONE_HOME[-5].pattern.search("FixedBitWriter w;") is None
+        assert ONE_HOME[-8].pattern.search("class RbspWriter {") is not None
+        assert ONE_HOME[-8].pattern.search("struct BitReader {") is not None
+        assert ONE_HOME[-8].pattern.search("FixedBitWriter w;") is None
         # Duplicate polyphase/Blackman resamplers outside polyphase_resampler.{h,cpp} are caught.
-        assert ONE_HOME[-4].pattern.search("void buildFilter() {") is not None
-        assert ONE_HOME[-4].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
-        assert ONE_HOME[-4].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
-        assert ONE_HOME[-4].pattern.search("PolyphaseResampler resampler_;") is None
+        assert ONE_HOME[-7].pattern.search("void buildFilter() {") is not None
+        assert ONE_HOME[-7].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
+        assert ONE_HOME[-7].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
+        assert ONE_HOME[-7].pattern.search("PolyphaseResampler resampler_;") is None
         # Narrow ANSI Windows launch APIs and raw path .string() conversions are caught.
-        assert ONE_HOME[-3].pattern.search("ShellExecuteExA(&sei)") is not None
-        assert ONE_HOME[-3].pattern.search("CreateProcessA(a, b)") is not None
-        assert ONE_HOME[-3].pattern.search("ShellExecuteExW(&sei)") is None
-        assert ONE_HOME[-2].pattern.search("entry.path().filename().string()") is not None
-        assert ONE_HOME[-2].pattern.search("utf8FromPath(entry.path().filename())") is None
+        assert ONE_HOME[-6].pattern.search("ShellExecuteExA(&sei)") is not None
+        assert ONE_HOME[-6].pattern.search("CreateProcessA(a, b)") is not None
+        assert ONE_HOME[-6].pattern.search("ShellExecuteExW(&sei)") is None
+        assert ONE_HOME[-5].pattern.search("entry.path().filename().string()") is not None
+        assert ONE_HOME[-5].pattern.search("utf8FromPath(entry.path().filename())") is None
         # Raw std::string / std::array secret declarations and hand-rolled wipeString are caught.
-        assert ONE_HOME[-1].pattern.search("std::string activePin_;") is not None
-        assert ONE_HOME[-1].pattern.search("std::string keyPem;") is not None
-        assert ONE_HOME[-1].pattern.search("std::string sharedKeyHex;") is not None
-        assert ONE_HOME[-1].pattern.search("std::array<uint8_t, 16> aesKey;") is not None
-        assert ONE_HOME[-1].pattern.search("void wipeString(std::string& s)") is not None
-        assert ONE_HOME[-1].pattern.search("SecretText activePin_;") is None
-        assert ONE_HOME[-1].pattern.search("SecretArray<16> aesKey;") is None
+        assert ONE_HOME[-4].pattern.search("std::string activePin_;") is not None
+        assert ONE_HOME[-4].pattern.search("std::string keyPem;") is not None
+        assert ONE_HOME[-4].pattern.search("std::string sharedKeyHex;") is not None
+        assert ONE_HOME[-4].pattern.search("std::array<uint8_t, 16> aesKey;") is not None
+        assert ONE_HOME[-4].pattern.search("void wipeString(std::string& s)") is not None
+        assert ONE_HOME[-4].pattern.search("SecretText activePin_;") is None
+        assert ONE_HOME[-4].pattern.search("SecretArray<16> aesKey;") is None
+        # ScreenDomain sole-mutator and single-snapshot worker invariants (SAT-11).
+        assert ONE_HOME[-3].pattern.search("domain_.mutateLocked(fn)") is not None
+        assert ONE_HOME[-3].pattern.search("domain_.read()") is None
+        assert ONE_HOME[-2].pattern.search("domain_.capabilitiesMut().hostSoundAvailable = true;") is not None
+        assert ONE_HOME[-2].pattern.search("dom.setHostSoundAvailable(true);") is None
+        assert ONE_HOME[-1].pattern.search("supportChanged_.exchange(false)") is not None
+        assert ONE_HOME[-1].pattern.search("castChanged_.exchange(false)") is not None
+        assert ONE_HOME[-1].pattern.search("supportChanged_.store(true)") is None
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"

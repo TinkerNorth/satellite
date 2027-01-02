@@ -11,12 +11,12 @@
 #include "core/screen/virtual_display_port.h"
 #include "core/tracked_mutex.h"
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 
 namespace satellite::screen {
 
@@ -25,14 +25,10 @@ class PhysicalBlankingCoordinator {
     explicit PhysicalBlankingCoordinator(int64_t confirmTimeoutMs)
         : confirmGuard_(confirmTimeoutMs) {}
 
-    // ---- Lock-free request/flag operations ----
-    void requestRestore() noexcept { requested_.store(true, std::memory_order_release); }
-    bool takeRestoreRequested() noexcept {
-        return requested_.exchange(false, std::memory_order_acq_rel);
-    }
-    bool isRestoreRequested() const noexcept { return requested_.load(std::memory_order_acquire); }
-
     // ---- Caller-locked (`screen.state`) state queries & mutations ----
+    void requestRestoreLocked() noexcept { requested_ = true; }
+    bool takeRestoreRequestedLocked() noexcept { return std::exchange(requested_, false); }
+    bool isRestoreRequestedLocked() const noexcept { return requested_; }
     void beginPendingLocked(int64_t nowMs) noexcept { confirmGuard_.beginPending(nowMs); }
     bool confirmLocked(int64_t nowMs) noexcept { return confirmGuard_.confirm(nowMs); }
     void cancelLocked() noexcept { confirmGuard_.cancel(); }
@@ -69,7 +65,7 @@ class PhysicalBlankingCoordinator {
 
   private:
     BlankingConfirmGuard confirmGuard_;
-    std::atomic<bool> requested_{false};
+    bool requested_ = false;
     std::condition_variable_any restoreCv_;
     uint64_t restoreDoneGen_ = 0U;
 };
