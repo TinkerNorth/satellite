@@ -21,14 +21,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <ostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace satellite {
+
+inline bool ptrInRange(const void* ptr, const void* begin, const void* end) noexcept {
+    if (ptr == nullptr || begin == nullptr || end == nullptr) return false;
+    const std::less_equal<const void*> le;
+    const std::less<const void*> lt;
+    return le(begin, ptr) && lt(ptr, end);
+}
 
 inline void secureWipe(void* ptr, size_t len) noexcept {
     if (ptr == nullptr || len == 0U) return;
@@ -67,13 +77,15 @@ template <size_t N> class SecretArray {
     explicit SecretArray(const std::array<uint8_t, N>& src) noexcept : bytes_(src) {}
 
     explicit SecretArray(std::span<const uint8_t, N> src) noexcept {
-        std::memcpy(bytes_.data(), src.data(), N);
+        if constexpr (N > 0U) { std::memcpy(bytes_.data(), src.data(), N); }
     }
 
     SecretArray(const SecretArray& other) noexcept : bytes_(other.bytes_) {}
 
     SecretArray& operator=(const SecretArray& other) noexcept {
-        if (this != &other) { std::memcpy(bytes_.data(), other.bytes_.data(), N); }
+        if (this != &other) {
+            if constexpr (N > 0U) { std::memcpy(bytes_.data(), other.bytes_.data(), N); }
+        }
         return *this;
     }
 
@@ -81,14 +93,14 @@ template <size_t N> class SecretArray {
 
     SecretArray& operator=(SecretArray&& other) noexcept {
         if (this != &other) {
-            std::memcpy(bytes_.data(), other.bytes_.data(), N);
+            if constexpr (N > 0U) { std::memcpy(bytes_.data(), other.bytes_.data(), N); }
             other.wipe();
         }
         return *this;
     }
 
     SecretArray& operator=(const std::array<uint8_t, N>& src) noexcept {
-        std::memcpy(bytes_.data(), src.data(), N);
+        if constexpr (N > 0U) { std::memcpy(bytes_.data(), src.data(), N); }
         return *this;
     }
 
@@ -182,9 +194,12 @@ class SecretBytes {
         cap_ = 0U;
     }
 
+    static constexpr size_t maxSize() noexcept { return std::numeric_limits<size_t>::max(); }
+
     void reserve(size_t newCap) {
         if (newCap == 0U || (newCap <= cap_ && data_ != nullptr)) return;
-        const size_t allocCap = std::max(newCap, cap_ > 0U ? cap_ * 2U : size_t{32U});
+        const size_t doubled = cap_ > maxSize() / 2U ? maxSize() : cap_ * 2U;
+        const size_t allocCap = std::max(newCap, cap_ > 0U ? doubled : size_t{32U});
         auto* fresh = new uint8_t[allocCap];
         const size_t copyLen = std::min(size_, allocCap);
         if (copyLen > 0U && data_ != nullptr) { std::memcpy(fresh, data_, copyLen); }
@@ -235,10 +250,16 @@ class SecretBytes {
 
     void append(std::span<const uint8_t> src) {
         if (src.empty() || src.data() == nullptr) return;
-        if (data_ == nullptr || size_ + src.size() > cap_) { reserve(size_ + src.size()); }
+        if (src.size() > maxSize() - size_) { throw std::length_error("SecretBytes overflow"); }
+        const size_t addLen = src.size();
+        const size_t newSize = size_ + addLen;
+        const bool aliased = data_ != nullptr && ptrInRange(src.data(), data_, data_ + cap_);
+        const size_t aliasOffset = aliased ? static_cast<size_t>(src.data() - data_) : 0U;
+        if (data_ == nullptr || newSize > cap_) { reserve(newSize); }
         if (data_ == nullptr) return;
-        std::memcpy(data_ + size_, src.data(), src.size());
-        size_ += src.size();
+        const uint8_t* srcPtr = aliased ? (data_ + aliasOffset) : src.data();
+        std::memmove(data_ + size_, srcPtr, addLen);
+        size_ = newSize;
     }
 
     void append(std::string_view src) {
@@ -247,7 +268,9 @@ class SecretBytes {
     }
 
     void push_back(uint8_t b) {
+        if (size_ == maxSize()) { throw std::length_error("SecretBytes overflow"); }
         if (data_ == nullptr || size_ + 1U > cap_) { reserve(size_ + 1U); }
+        if (data_ == nullptr) return;
         data_[size_++] = b;
     }
 
@@ -353,9 +376,13 @@ class SecretText {
         cap_ = 0U;
     }
 
+    static constexpr size_t maxSize() noexcept { return std::numeric_limits<size_t>::max() - 1U; }
+
     void reserve(size_t newCap) {
         if (newCap == 0U || (newCap <= cap_ && data_ != nullptr)) return;
-        const size_t allocCap = std::max(newCap, cap_ > 0U ? cap_ * 2U : size_t{32U});
+        if (newCap > maxSize()) { throw std::length_error("SecretText overflow"); }
+        const size_t doubled = cap_ > maxSize() / 2U ? maxSize() : cap_ * 2U;
+        const size_t allocCap = std::max(newCap, cap_ > 0U ? doubled : size_t{32U});
         auto* fresh = new char[allocCap + 1U];
         const size_t copyLen = std::min(size_, allocCap);
         if (copyLen > 0U && data_ != nullptr) { std::memcpy(fresh, data_, copyLen); }
@@ -373,6 +400,7 @@ class SecretText {
             clear();
             return;
         }
+        if (sv.size() > maxSize()) { throw std::length_error("SecretText overflow"); }
         if (data_ == nullptr || sv.size() > cap_) {
             auto* fresh = new char[sv.size() + 1U];
             std::memcpy(fresh, sv.data(), sv.size());
@@ -394,10 +422,16 @@ class SecretText {
 
     void append(std::string_view sv) {
         if (sv.empty() || sv.data() == nullptr) return;
-        if (data_ == nullptr || size_ + sv.size() > cap_) { reserve(size_ + sv.size()); }
+        if (sv.size() > maxSize() - size_) { throw std::length_error("SecretText overflow"); }
+        const size_t addLen = sv.size();
+        const size_t newSize = size_ + addLen;
+        const bool aliased = data_ != nullptr && ptrInRange(sv.data(), data_, data_ + cap_ + 1U);
+        const size_t aliasOffset = aliased ? static_cast<size_t>(sv.data() - data_) : 0U;
+        if (data_ == nullptr || newSize > cap_) { reserve(newSize); }
         if (data_ == nullptr) return;
-        std::memcpy(data_ + size_, sv.data(), sv.size());
-        size_ += sv.size();
+        const char* srcPtr = aliased ? (data_ + aliasOffset) : sv.data();
+        std::memmove(data_ + size_, srcPtr, addLen);
+        size_ = newSize;
         data_[size_] = '\0';
     }
 
@@ -406,7 +440,9 @@ class SecretText {
     }
 
     void push_back(char c) {
+        if (size_ >= maxSize()) { throw std::length_error("SecretText overflow"); }
         if (data_ == nullptr || size_ + 1U > cap_) { reserve(size_ + 1U); }
+        if (data_ == nullptr) return;
         data_[size_++] = c;
         data_[size_] = '\0';
     }
@@ -451,6 +487,7 @@ class SecretText {
 inline SecretText hexEncodeSecret(const uint8_t* data, size_t len) {
     SecretText out;
     if (data == nullptr || len == 0U) return out;
+    if (len > SecretText::maxSize() / 2U) { throw std::length_error("hexEncodeSecret overflow"); }
     out.reserve(len * 2U);
     for (size_t i = 0U; i < len; ++i) {
         out.push_back(HEX_DIGITS[bits::highNibble(data[i])]);

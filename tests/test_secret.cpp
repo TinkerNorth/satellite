@@ -9,7 +9,9 @@
 
 #include <array>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -205,6 +207,97 @@ void testHexEncodeSecretAndConstantTimeEqual() {
     EXPECT_EQ(watched.blocksWithTheSecret(), 0);
 }
 
+void testSelfAppendAliasingAndOverflowGuards() {
+    TEST("SecretText: self-append and subview-append across reallocations wipe old buffers "
+         "without UAF");
+    {
+        const std::string seed = makeCanary(24U, 6U);
+        // Pre-compute expected strings before arming GivenBackMemory so std::string's
+        // own growth reallocations do not count as secret leaks.
+        std::string expectedDoubled = seed;
+        for (int i = 0; i < 4; ++i) { expectedDoubled.append(expectedDoubled); }
+        std::string expectedWithSub = expectedDoubled + expectedDoubled.substr(5U, 20U);
+        const std::string expectedAssigned = expectedWithSub.substr(3U, 18U);
+
+        SecretText s(seed);
+        const GivenBackMemory watched(seed);
+        for (int i = 0; i < 4; ++i) { s.append(s.view()); }
+        EXPECT_EQ(s.view(), std::string_view(expectedDoubled));
+
+        s.append(s.view().substr(5U, 20U));
+        EXPECT_EQ(s.view(), std::string_view(expectedWithSub));
+
+        s = s.view().substr(3U, 18U);
+        EXPECT_EQ(s.view(), std::string_view(expectedAssigned));
+
+        s.clear();
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+
+    TEST("SecretBytes: self-append and subspan-append across reallocations wipe old buffers "
+         "without UAF");
+    {
+        const std::string seed = makeCanary(24U, 8U);
+        std::string expectedDoubled = seed;
+        for (int i = 0; i < 4; ++i) { expectedDoubled.append(expectedDoubled); }
+        const std::string expectedWithSub = expectedDoubled + expectedDoubled.substr(4U, 16U);
+
+        const auto seedSpan =
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(seed.data()), seed.size());
+        SecretBytes b(seedSpan);
+        const GivenBackMemory watched(seed);
+        for (int i = 0; i < 4; ++i) { b.append(b.span()); }
+        EXPECT_EQ(b.size(), expectedDoubled.size());
+        EXPECT_EQ(std::memcmp(b.data(), expectedDoubled.data(), expectedDoubled.size()), 0);
+
+        b.append(b.span().subspan(4U, 16U));
+        EXPECT_EQ(b.size(), expectedWithSub.size());
+        EXPECT_EQ(std::memcmp(b.data(), expectedWithSub.data(), expectedWithSub.size()), 0);
+
+        b.clear();
+        EXPECT_EQ(watched.blocksWithTheSecret(), 0);
+    }
+
+    TEST("SecretText / SecretBytes / hexEncodeSecret: overflow guards throw std::length_error");
+    {
+        SecretText s;
+        bool threwReserve = false;
+        try {
+            s.reserve(std::numeric_limits<size_t>::max());
+        } catch (const std::length_error&) { threwReserve = true; }
+        EXPECT(threwReserve);
+
+        s.assign("abc");
+        bool threwAppend = false;
+        try {
+            s.append(std::string_view(s.data(), std::numeric_limits<size_t>::max() - 1U));
+        } catch (const std::length_error&) { threwAppend = true; }
+        EXPECT(threwAppend);
+
+        SecretBytes b;
+        b.push_back(uint8_t{1});
+        bool threwBytesAppend = false;
+        try {
+            b.append(std::span<const uint8_t>(b.data(), std::numeric_limits<size_t>::max()));
+        } catch (const std::length_error&) { threwBytesAppend = true; }
+        EXPECT(threwBytesAppend);
+
+        const uint8_t dummy = 0xABU;
+        bool threwHex = false;
+        try {
+            (void)hexEncodeSecret(&dummy, std::numeric_limits<size_t>::max());
+        } catch (const std::length_error&) { threwHex = true; }
+        EXPECT(threwHex);
+
+        // Zero-length SecretArray<0> compiles and moves/assigns cleanly without UB.
+        SecretArray<0> emptyA;
+        SecretArray<0> emptyB(std::move(emptyA));
+        emptyA = emptyB;
+        emptyB.wipe();
+        EXPECT(emptyB.empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -213,5 +306,6 @@ int main() {
         testSecretBytesLifecycleAndWiping();
         testSecretArrayMoveAndDestruction();
         testHexEncodeSecretAndConstantTimeEqual();
+        testSelfAppendAliasingAndOverflowGuards();
     });
 }
