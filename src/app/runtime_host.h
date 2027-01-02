@@ -5,12 +5,14 @@
 // threads in strict construction/teardown order.
 #pragma once
 
+#include "core/file_notice.h"
 #include "core/screen/shared_screen_ports.h"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 struct ClipboardMessage;
 class ConfigStore;
@@ -21,6 +23,10 @@ class IUpdaterPort;
 class SessionService;
 class UpdateService;
 struct UpdateStatusSnapshot;
+
+namespace satellite {
+class ConfigEffects;
+} // namespace satellite
 
 namespace satellite::screen {
 class ICastPort;
@@ -63,10 +69,17 @@ class RuntimeHost {
     satellite::screen::ScreenService& screen() noexcept;
     UpdateService& updates() noexcept;
     HttpServers& httpServers() noexcept;
+    // For whoever changes the settings elsewhere than on the page.
+    ConfigEffects& effects() noexcept;
+
+    // What whoever sits at the PC has to know of Satellite's own files.
+    std::vector<FileNotice> fileNotices();
 
     // Starts the updater, controller DB, screen service, optional GameStream
     // host, client HTTPS server, and the 5 common worker threads (receiver,
-    // admin HTTP, client HTTPS, UDP discovery, mDNS responder).
+    // admin HTTP, client HTTPS, UDP discovery, mDNS responder). What needs a
+    // file that cannot be read at the moment, the settings or a certificate,
+    // follows once it can.
     void start();
 
     // Signals transport shutdown (g_appRunning = false, wakes receiver /

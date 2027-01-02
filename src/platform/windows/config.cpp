@@ -2,7 +2,6 @@
 #include "config.h"
 
 #include "core/file_util.h"
-#include "net/atomic_file.h"
 #include "net/own_exe_path.h"
 #include "platform/windows/win_utf8.h"
 
@@ -38,12 +37,7 @@ std::string configPath() {
         w += L"\\config.json";
         return satellite::win::wideToUtf8(w);
     }
-    return "config.json";
-}
-
-bool atomicWriteFile(const std::string& path, const std::string& bytes) {
-    const std::wstring wpath = satellite::win::utf8ToWide(path);
-    return !wpath.empty() && satellite::atomicWriteFilePath(std::filesystem::path(wpath), bytes);
+    return {};
 }
 
 std::string getExeDir() {

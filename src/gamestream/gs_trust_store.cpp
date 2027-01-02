@@ -4,12 +4,9 @@
 
 #include "core/file_util.h"
 #include "core/json.h"
-#include "net/atomic_file.h"
 #include "net/openssl_handles.h"
 #include "net/sha256_util.h"
-#include "net/x509_self_signed.h"
 
-#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -17,9 +14,9 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <fstream>
 #include <mutex>
+#include <system_error>
+#include <utility>
 
 namespace satellite::gamestream {
 namespace {
@@ -43,27 +40,56 @@ KeyHandle parsePrivateKeyPem(std::string_view keyPem) {
     return KeyHandle(PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr));
 }
 
-std::string bioToString(BIO* bio) {
-    if (bio == nullptr) { return {}; }
-    char* ptr = nullptr;
-    const long len = BIO_get_mem_data(bio, &ptr);
-    if (ptr == nullptr || len <= 0) { return {}; }
-    return {ptr, static_cast<size_t>(len)};
-}
-
-std::string readFileText(const std::filesystem::path& path) { return readFileString(path); }
-
-bool writeFileAtomic(const std::filesystem::path& path, std::string_view content,
-                     bool ownerOnlyMode) {
-    std::error_code ec;
-    if (path.has_parent_path()) { std::filesystem::create_directories(path.parent_path(), ec); }
-    return atomicWriteFilePath(path, content, ownerOnlyMode);
-}
-
 int64_t nowUnixSeconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+std::filesystem::path pairingsIn(const std::filesystem::path& storageDir) {
+    return storageDir / "gamestream_paired.json";
+}
+
+// Nothing for a text that is no list of them. What is no client in it is left out.
+std::optional<std::vector<PairedClient>> clientsIn(const std::string& text) {
+    Json root;
+    if (!jsonParse(text, root) || !root.is_object()) { return std::nullopt; }
+    const auto entries = root.find("clients");
+    if (entries == root.end() || !entries->is_array()) { return std::nullopt; }
+    std::vector<PairedClient> clients;
+    for (const Json& entry : *entries) {
+        if (!entry.is_object()) { continue; }
+        PairedClient c;
+        c.uuid = jsonStr(entry, "uuid");
+        c.name = jsonStr(entry, "name");
+        c.certPem = jsonStr(entry, "certPem");
+        c.certFingerprintSha256 = net::certSha256Hex(c.certPem);
+        int64_t permissions = PERM_VIEW_ONLY;
+        jsonTryI64(entry, "permissions", permissions);
+        c.permissions = static_cast<uint32_t>(permissions);
+        jsonTryI64(entry, "pairedAtUnixSec", c.pairedAtUnixSec);
+        c.isPrimary = jsonBool(entry, "isPrimary");
+        if (c.uuid.empty() || c.certFingerprintSha256.empty()) { continue; }
+        clients.push_back(std::move(c));
+    }
+    return clients;
+}
+
+std::string textOf(const std::vector<PairedClient>& clients) {
+    JsonOut entries = JsonOut::array();
+    for (const PairedClient& c : clients) {
+        entries.push_back(JsonOut{
+            {"uuid", c.uuid},
+            {"name", c.name},
+            {"certPem", c.certPem},
+            {"certFingerprintSha256", c.certFingerprintSha256},
+            {"permissions", c.permissions},
+            {"pairedAtUnixSec", c.pairedAtUnixSec},
+            {"isPrimary", c.isPrimary},
+        });
+    }
+    return jsonDumpPretty(JsonOut{
+        {"schemaVersion", 1}, {"isolatedStore", "gamestream"}, {"clients", std::move(entries)}});
 }
 
 } // namespace
@@ -102,43 +128,11 @@ std::array<uint8_t, 32> sha256Bytes(std::span<const uint8_t> data) {
     return net::sha256Bytes(data);
 }
 
-std::optional<ServerIdentityPem> generateSelfSignedRsa2048(std::string_view commonName) {
-    const std::string_view cn = commonName.empty() ? "Satellite-GameStream" : commonName;
-    auto generated = net::generateSelfSignedX509(net::SelfSignedKeyKind::Rsa2048, cn, 3650L);
-    if (!generated) { return std::nullopt; }
-
-    BioHandle certBio(BIO_new(BIO_s_mem()));
-    BioHandle keyBio(BIO_new(BIO_s_mem()));
-    if (!certBio || !keyBio) { return std::nullopt; }
-    if (PEM_write_bio_X509(certBio.get(), generated->cert.get()) != 1) { return std::nullopt; }
-    if (PEM_write_bio_PrivateKey(keyBio.get(), generated->key.get(), nullptr, nullptr, 0, nullptr,
-                                 nullptr) != 1) {
-        return std::nullopt;
-    }
-
-    ServerIdentityPem id;
-    id.certPem = bioToString(certBio.get());
-    id.keyPem = bioToString(keyBio.get());
-    if (id.certPem.empty() || id.keyPem.empty()) { return std::nullopt; }
-    return id;
-}
-
 bool isValidX509Pem(std::string_view certPem) {
     X509Handle x509 = parseX509Pem(certPem);
     if (!x509) { return false; }
     KeyHandle pub(X509_get_pubkey(x509.get()));
     return pub != nullptr;
-}
-
-std::optional<std::string> certFingerprintSha256Hex(std::string_view certPem) {
-    X509Handle x509 = parseX509Pem(certPem);
-    if (!x509) { return std::nullopt; }
-    std::array<uint8_t, 32> digest{};
-    unsigned int len = 0;
-    if (X509_digest(x509.get(), EVP_sha256(), digest.data(), &len) != 1 || len != 32U) {
-        return std::nullopt;
-    }
-    return toHexLower(digest);
 }
 
 std::optional<std::vector<uint8_t>> certSignatureBytes(std::string_view certPem) {
@@ -233,171 +227,128 @@ std::optional<std::vector<uint8_t>> aes128EcbDecrypt(const std::array<uint8_t, 1
 
 // ── GameStreamTrustStore ─────────────────────────────────────────────────────
 GameStreamTrustStore::GameStreamTrustStore(std::filesystem::path storageDir)
-    : storageDir_(std::move(storageDir)) {}
-
-std::filesystem::path GameStreamTrustStore::pairedJsonPath() const {
-    return storageDir_.empty() ? std::filesystem::path{} : (storageDir_ / "gamestream_paired.json");
-}
-
-std::filesystem::path GameStreamTrustStore::serverCertPath() const {
-    return storageDir_.empty() ? std::filesystem::path{}
-                               : (storageDir_ / "gamestream-server-cert.pem");
-}
-
-std::filesystem::path GameStreamTrustStore::serverKeyPath() const {
-    return storageDir_.empty() ? std::filesystem::path{}
-                               : (storageDir_ / "gamestream-server-key.pem");
+    : storageDir_(std::move(storageDir)) {
+    if (!storageDir_.empty()) {
+        pairings_.emplace(std::vector<OwnFile>{{pairingsIn(storageDir_)}});
+    }
 }
 
 bool GameStreamTrustStore::initialize() {
     std::lock_guard<TrackedMutex> lock(mutex_);
-    if (!ensureServerCertLocked()) { return false; }
-    return loadLocked();
+    if (isLoaded_) { return true; }
+    isLoaded_ = loadClientsLocked() && loadIdentityLocked();
+    if (isLoaded_) {
+        notice_ = lostNotice_;
+    } else {
+        notice_ = FileNotice{FileTrouble::GameStreamUnread, utf8FromPath(storageDir_)};
+    }
+    return isLoaded_;
 }
 
-ServerIdentityPem GameStreamTrustStore::serverIdentity() const {
+std::optional<FileNotice> GameStreamTrustStore::notice() const {
+    std::lock_guard<TrackedMutex> lock(mutex_);
+    return notice_;
+}
+
+net::CertificateWithKey GameStreamTrustStore::serverIdentity() const {
     std::lock_guard<TrackedMutex> lock(mutex_);
     return serverIdentity_;
 }
 
-bool GameStreamTrustStore::ensureServerCertLocked() {
-    if (!serverIdentity_.certPem.empty() && !serverIdentity_.keyPem.empty()) { return true; }
-    if (!storageDir_.empty()) {
-        std::string cert = readFileText(serverCertPath());
-        std::string key = readFileText(serverKeyPath());
-        if (!cert.empty() && !key.empty() && isValidX509Pem(cert)) {
-            serverIdentity_.certPem = std::move(cert);
-            serverIdentity_.keyPem = std::move(key);
-            return true;
-        }
+bool GameStreamTrustStore::loadIdentityLocked() {
+    constexpr std::string_view COMMON_NAME = "Satellite-GameStream";
+    net::OwnCertificate own;
+    if (pairings_) {
+        own = net::ownCertificate(storageDir_, "gamestream-server", COMMON_NAME);
+    } else {
+        own.pair = net::makeCertificate(COMMON_NAME);
     }
-    auto generated = generateSelfSignedRsa2048("Satellite-GameStream");
-    if (!generated) { return false; }
-    serverIdentity_ = std::move(*generated);
-    if (!storageDir_.empty()) {
-        if (!writeFileAtomic(serverCertPath(), serverIdentity_.certPem, false) ||
-            !writeFileAtomic(serverKeyPath(), serverIdentity_.keyPem, true)) {
-            return false;
-        }
+    if (!own.pair) { return false; }
+    serverIdentity_ = std::move(*own.pair);
+    // On a first start there is nobody yet who has to pair again.
+    if (own.isNew && !clients_.empty()) {
+        lostNotice_ = FileNotice{FileTrouble::GameStreamLost,
+                                 utf8FromPath(own.keptAs.empty() ? storageDir_ : own.keptAs)};
     }
     return true;
 }
 
-bool GameStreamTrustStore::loadLocked() {
-    if (storageDir_.empty()) { return true; }
-    const auto path = pairedJsonPath();
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) { return true; }
-
-    const std::string text = readFileText(path);
-    if (text.empty()) { return true; }
-    Json root;
-    if (!jsonParse(text, root) || !root.is_object() || !root.contains("clients") ||
-        !root["clients"].is_array()) {
-        return false;
+bool GameStreamTrustStore::loadClientsLocked() {
+    if (!pairings_) { return true; }
+    std::error_code error; // which reading what should be there meets as well
+    std::filesystem::create_directories(storageDir_, error);
+    const OwnFiles::Found found = pairings_->read(
+        [](const OwnFiles::Contents& contents) { return clientsIn(contents.front()).has_value(); });
+    const bool isLost = found.contents.empty();
+    if (isLost && !pairings_->isSettled()) { return false; }
+    const std::vector<PairedClient> nobody;
+    clients_ = isLost ? nobody : clientsIn(found.contents.front()).value_or(nobody);
+    if (isLost && found.file == FileState::Damaged) {
+        lostNotice_ = FileNotice{FileTrouble::GameStreamLost, utf8FromPath(found.keptAs)};
     }
-    try {
-        std::vector<PairedClient> loaded;
-        for (const auto& entry : root["clients"]) {
-            if (!entry.is_object()) { continue; }
-            PairedClient c;
-            c.uuid = entry.value("uuid", "");
-            c.name = entry.value("name", "");
-            c.certPem = entry.value("certPem", "");
-            c.permissions = entry.value("permissions", PERM_VIEW_ONLY);
-            c.pairedAtUnixSec = entry.value("pairedAtUnixSec", int64_t{0});
-            c.isPrimary = entry.value("isPrimary", false);
-            if (c.uuid.empty() || c.certPem.empty()) { continue; }
-            auto fp = certFingerprintSha256Hex(c.certPem);
-            if (!fp) { continue; }
-            c.certFingerprintSha256 = *fp;
-            loaded.push_back(std::move(c));
-        }
-        clients_ = std::move(loaded);
-        return true;
-    } catch (...) { return false; }
+    return true;
 }
 
-bool GameStreamTrustStore::saveLocked() const {
-    if (storageDir_.empty()) { return true; }
-    nlohmann::json arr = nlohmann::json::array();
-    for (const auto& c : clients_) {
-        arr.push_back(nlohmann::json{
-            {"uuid", c.uuid},
-            {"name", c.name},
-            {"certPem", c.certPem},
-            {"certFingerprintSha256", c.certFingerprintSha256},
-            {"permissions", c.permissions},
-            {"pairedAtUnixSec", c.pairedAtUnixSec},
-            {"isPrimary", c.isPrimary},
-        });
-    }
-    const nlohmann::json root{
-        {"schemaVersion", 1},
-        {"isolatedStore", "gamestream"},
-        {"clients", std::move(arr)},
-    };
-    return writeFileAtomic(pairedJsonPath(), root.dump(2), true);
+// A change goes on top of what the file has, where that could not be read before or somebody else
+// has written it since.
+std::vector<PairedClient> GameStreamTrustStore::clientsToChangeLocked() {
+    if (pairings_ && !pairings_->isSettled()) { loadClientsLocked(); }
+    return clients_;
+}
+
+// `clients` from now on, here and in the file, or in neither.
+bool GameStreamTrustStore::keepLocked(std::vector<PairedClient> clients) {
+    if (pairings_ && !pairings_->save({textOf(clients)})) { return false; }
+    clients_ = std::move(clients);
+    return true;
 }
 
 std::optional<PairedClient>
 GameStreamTrustStore::addOrUpdateClient(std::string uuid, std::string name, std::string certPem,
                                         std::optional<uint32_t> explicitPermissions) {
     if (uuid.empty() || !isValidX509Pem(certPem)) { return std::nullopt; }
-    const auto fp = certFingerprintSha256Hex(certPem);
-    if (!fp) { return std::nullopt; }
+    const std::string fingerprint = net::certSha256Hex(certPem);
 
     std::lock_guard<TrackedMutex> lock(mutex_);
-    for (auto& existing : clients_) {
-        if (existing.uuid == uuid || existing.certFingerprintSha256 == *fp) {
-            existing.uuid = std::move(uuid);
-            if (!name.empty()) { existing.name = std::move(name); }
-            existing.certPem = std::move(certPem);
-            existing.certFingerprintSha256 = *fp;
-            if (explicitPermissions.has_value()) { existing.permissions = *explicitPermissions; }
-            existing.pairedAtUnixSec = nowUnixSeconds();
-            if (!saveLocked()) { return std::nullopt; }
-            return existing;
-        }
+    std::vector<PairedClient> next = clientsToChangeLocked();
+    auto client = std::find_if(next.begin(), next.end(), [&](const PairedClient& c) {
+        return c.uuid == uuid || c.certFingerprintSha256 == fingerprint;
+    });
+    if (client == next.end()) {
+        // Apollo security model: first paired client gets full permissions; every
+        // subsequent client defaults to View Streams + List Apps only.
+        PairedClient added;
+        added.name = "Moonlight Client";
+        added.isPrimary = next.empty();
+        added.permissions = added.isPrimary ? PERM_ALL : PERM_VIEW_ONLY;
+        client = next.insert(next.end(), std::move(added));
     }
-
-    const bool firstClient = clients_.empty();
-    PairedClient client;
-    client.uuid = std::move(uuid);
-    client.name = name.empty() ? "Moonlight Client" : std::move(name);
-    client.certPem = std::move(certPem);
-    client.certFingerprintSha256 = *fp;
-    client.isPrimary = firstClient;
-    // Apollo security model: first paired client gets full permissions; every
-    // subsequent client defaults to View Streams + List Apps only.
-    client.permissions = explicitPermissions.value_or(firstClient ? PERM_ALL : PERM_VIEW_ONLY);
-    client.pairedAtUnixSec = nowUnixSeconds();
-    clients_.push_back(client);
-    if (!saveLocked()) {
-        clients_.pop_back();
-        return std::nullopt;
-    }
-    return client;
+    client->uuid = std::move(uuid);
+    if (!name.empty()) { client->name = std::move(name); }
+    client->certPem = std::move(certPem);
+    client->certFingerprintSha256 = fingerprint;
+    client->permissions = explicitPermissions.value_or(client->permissions);
+    client->pairedAtUnixSec = nowUnixSeconds();
+    PairedClient out = *client;
+    if (!keepLocked(std::move(next))) { return std::nullopt; }
+    return out;
 }
 
 bool GameStreamTrustStore::removeClient(std::string_view uuid) {
     std::lock_guard<TrackedMutex> lock(mutex_);
-    const auto it = std::find_if(clients_.begin(), clients_.end(),
-                                 [&](const PairedClient& c) { return c.uuid == uuid; });
-    if (it == clients_.end()) { return false; }
-    clients_.erase(it);
-    return saveLocked();
+    std::vector<PairedClient> next = clientsToChangeLocked();
+    return std::erase_if(next, [&](const PairedClient& c) { return c.uuid == uuid; }) > 0 &&
+           keepLocked(std::move(next));
 }
 
 bool GameStreamTrustStore::setClientPermissions(std::string_view uuid, uint32_t permissions) {
     std::lock_guard<TrackedMutex> lock(mutex_);
-    for (auto& c : clients_) {
-        if (c.uuid == uuid) {
-            c.permissions = permissions;
-            return saveLocked();
-        }
-    }
-    return false;
+    std::vector<PairedClient> next = clientsToChangeLocked();
+    const auto client = std::find_if(next.begin(), next.end(),
+                                     [&](const PairedClient& c) { return c.uuid == uuid; });
+    if (client == next.end()) { return false; }
+    client->permissions = permissions;
+    return keepLocked(std::move(next));
 }
 
 std::optional<PairedClient> GameStreamTrustStore::findByUuid(std::string_view uuid) const {
@@ -418,9 +369,9 @@ GameStreamTrustStore::findByFingerprint(std::string_view fingerprintHex) const {
 }
 
 std::optional<PairedClient> GameStreamTrustStore::findByCertPem(std::string_view certPem) const {
-    const auto fp = certFingerprintSha256Hex(certPem);
-    if (!fp) { return std::nullopt; }
-    return findByFingerprint(*fp);
+    const std::string fingerprint = net::certSha256Hex(certPem);
+    if (fingerprint.empty()) { return std::nullopt; }
+    return findByFingerprint(fingerprint);
 }
 
 std::vector<PairedClient> GameStreamTrustStore::listClients() const {

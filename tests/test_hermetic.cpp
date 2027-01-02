@@ -10,11 +10,15 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #ifdef _WIN32
 #include <shlobj.h>
+#include <winioctl.h>
+
+#include <cstring>
 #else
 #include <net/if.h>
 #include <pwd.h>
@@ -115,6 +119,180 @@ void testTheAccount() {
 
 #endif
 
+#ifdef _WIN32
+
+// Nobody has touched it for two minutes. The standard library cannot say so of a folder here.
+void leaveAlone(const fs::path& folder) {
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER then{{now.dwLowDateTime, now.dwHighDateTime}};
+    then.QuadPart -= 2ULL * 60ULL * 10'000'000ULL;
+    const FILETIME written{then.LowPart, then.HighPart};
+    const HANDLE handle =
+        CreateFileW(folder.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    EXPECT(SetFileTime(handle, nullptr, nullptr, &written) != FALSE);
+    CloseHandle(handle);
+}
+
+// An NTFS junction needs no elevation, unlike a symbolic link.
+bool makeJunction(const fs::path& link, const fs::path& target) {
+    std::error_code error;
+    if (!fs::create_directory(link, error)) return false;
+    const std::wstring dest = fs::absolute(target).make_preferred().wstring();
+    const std::wstring sub = L"\\??\\" + dest;
+    const auto subBytes = static_cast<uint16_t>(sub.size() * sizeof(wchar_t));
+    const auto printBytes = static_cast<uint16_t>(dest.size() * sizeof(wchar_t));
+    const auto printOffset = static_cast<uint16_t>(subBytes + sizeof(wchar_t));
+    const auto dataLen =
+        static_cast<uint16_t>(8U + subBytes + sizeof(wchar_t) + printBytes + sizeof(wchar_t));
+    std::vector<uint8_t> buf(static_cast<size_t>(8U + dataLen), 0U);
+    const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+    const uint16_t reserved = 0U;
+    const uint16_t subOffset = 0U;
+    std::memcpy(buf.data(), &tag, sizeof(tag));
+    std::memcpy(buf.data() + 4U, &dataLen, sizeof(dataLen));
+    std::memcpy(buf.data() + 6U, &reserved, sizeof(reserved));
+    std::memcpy(buf.data() + 8U, &subOffset, sizeof(subOffset));
+    std::memcpy(buf.data() + 10U, &subBytes, sizeof(subBytes));
+    std::memcpy(buf.data() + 12U, &printOffset, sizeof(printOffset));
+    std::memcpy(buf.data() + 14U, &printBytes, sizeof(printBytes));
+    std::memcpy(buf.data() + 16U, sub.data(), subBytes);
+    std::memcpy(buf.data() + 16U + printOffset, dest.data(), printBytes);
+    const HANDLE handle =
+        CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    DWORD returned = 0;
+    const BOOL ok = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buf.data(),
+                                    static_cast<DWORD>(buf.size()), nullptr, 0, &returned, nullptr);
+    CloseHandle(handle);
+    return ok != FALSE;
+}
+
+// Folders of two programs, by what Windows does with a hive's file.
+std::vector<std::string> deadFolders(const fs::path& temp) {
+    std::ofstream(temp / "satellite-test-1-1" / "hkcu.dat") << "a hive";
+    leaveAlone(temp / "satellite-test-2-2");
+    return {"satellite-test-1-1", "satellite-test-2-2"};
+}
+
+class LivingFolders {
+  public:
+    explicit LivingFolders(const fs::path& temp)
+        : hive_(CreateFileW((temp / "satellite-test-3-3" / "hkcu.dat").c_str(), GENERIC_WRITE,
+                            FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr)) {}
+    ~LivingFolders() { CloseHandle(hive_); }
+    LivingFolders(const LivingFolders&) = delete;
+    LivingFolders& operator=(const LivingFolders&) = delete;
+
+    // The second is still being made.
+    std::vector<std::string> names{"satellite-test-3-3", "satellite-test-4-4"};
+
+  private:
+    HANDLE hive_;
+};
+
+std::vector<std::string> allFolders() {
+    return {"satellite-test-1-1", "satellite-test-2-2", "satellite-test-3-3", "satellite-test-4-4"};
+}
+
+#else
+
+// The number of a program that has come to its end.
+pid_t deadProgram() {
+    static const pid_t gone = [] {
+        const pid_t child = fork();
+        if (child == 0) _exit(0);
+        int status = 0;
+        waitpid(child, &status, 0);
+        return child;
+    }();
+    return gone;
+}
+
+std::vector<std::string> deadFolders(const fs::path& /*temp*/) {
+    return {"satellite-test-" + std::to_string(deadProgram()) + "-aB3xYz"};
+}
+
+struct LivingFolders {
+    explicit LivingFolders(const fs::path& /*temp*/) {}
+
+    // The second has no program's number, as older tests made them.
+    std::vector<std::string> names{"satellite-test-" + std::to_string(getpid()) + "-aB3xYz",
+                                   "satellite-test-123456"};
+};
+
+std::vector<std::string> allFolders() {
+    std::vector<std::string> all = deadFolders({});
+    for (const std::string& living : LivingFolders({}).names) all.push_back(living);
+    return all;
+}
+
+#endif
+
+void testTheDead() {
+    TEST("what a program that was killed has left is cleared away, and nothing else is");
+    const fs::path temp = satellite::test::ownFolder() / "temp";
+    for (const std::string& name : allFolders()) {
+        fs::create_directories(temp / name / "sub");
+        std::ofstream(temp / name / "sub" / "file") << "left";
+    }
+    fs::create_directories(temp / "somebody-elses");
+    const LivingFolders living(temp);
+    const std::vector<std::string> dead = deadFolders(temp);
+    satellite::test::clearAwayTheDead(temp);
+    for (const std::string& name : dead) EXPECT_TELLING(!fs::exists(temp / name), name);
+    for (const std::string& name : living.names) {
+        EXPECT_TELLING(fs::exists(temp / name / "sub" / "file"), name);
+    }
+    EXPECT(fs::exists(temp / "somebody-elses"));
+
+    TEST("and this program's own is among the living");
+    satellite::test::clearAwayTheDead(satellite::test::ownFolder().parent_path());
+    EXPECT(isOfThisRun(satellite::test::ownFolder()));
+
+#ifdef _WIN32
+    TEST("a directory junction is never followed outside the temporary folder");
+    const fs::path outsideTop = satellite::test::ownFolder() / "outside-top";
+    const fs::path outsideNested = satellite::test::ownFolder() / "outside-nested";
+    fs::create_directories(outsideTop);
+    fs::create_directories(outsideNested);
+    std::ofstream(outsideTop / "hkcu.dat") << "keep";
+    std::ofstream(outsideTop / "precious.txt") << "keep";
+    std::ofstream(outsideNested / "precious.txt") << "keep";
+    leaveAlone(outsideTop);
+
+    const fs::path topLink = temp / "satellite-test-5-5";
+    EXPECT(makeJunction(topLink, outsideTop));
+    leaveAlone(topLink);
+
+    const fs::path deadWithLink = temp / "satellite-test-6-6";
+    fs::create_directories(deadWithLink);
+    std::ofstream(deadWithLink / "hkcu.dat") << "a hive";
+    EXPECT(makeJunction(deadWithLink / "link", outsideNested));
+
+    satellite::test::clearAwayTheDead(temp);
+    EXPECT(GetFileAttributesW(topLink.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT(fs::exists(outsideTop / "hkcu.dat"));
+    EXPECT(fs::exists(outsideTop / "precious.txt"));
+    EXPECT(!fs::exists(deadWithLink));
+    EXPECT(fs::exists(outsideNested / "precious.txt"));
+    EXPECT(RemoveDirectoryW(topLink.c_str()) != FALSE);
+#else
+    TEST("a symbolic link is never followed outside the temporary folder");
+    const fs::path outside = satellite::test::ownFolder() / "outside";
+    fs::create_directories(outside);
+    std::ofstream(outside / "precious.txt") << "keep";
+    const fs::path link = temp / ("satellite-test-" + std::to_string(deadProgram()) + "-link");
+    fs::create_symlink(outside, link);
+    satellite::test::clearAwayTheDead(temp);
+    EXPECT(fs::is_symlink(link));
+    EXPECT(fs::exists(outside / "precious.txt"));
+    fs::remove(link);
+#endif
+}
+
 void testTheEnvironment() {
     TEST("nothing of the person's environment is passed on"); // CTest puts these there
     for (const char* variable : {"DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK",
@@ -214,6 +392,7 @@ const Bystander bystander;
 int main() {
     return satellite::test::runMain("test_hermetic", [] {
         testTheAccount();
+        testTheDead();
         testTheEnvironment();
         TEST("a socket bound to every address hears this PC only");
         EXPECT(hearsThisPcOnly());

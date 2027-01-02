@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "core/config_json.h"
 #include "core/config_store.h"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -21,6 +23,11 @@
 namespace {
 
 using namespace std::chrono_literals;
+using satellite::FileNotice;
+using satellite::FileState;
+using satellite::FileTrouble;
+using satellite::isSameConfig;
+using satellite::StartFrom;
 using Clock = std::chrono::steady_clock;
 
 constexpr int FIRST_VALUE = 1000;
@@ -504,6 +511,367 @@ void test_aStopThatCannotPersistGivesUpInsteadOfHanging() {
     EXPECT(log.count(LogLevel::WARN) >= 1);
 }
 
+// The settings' file, as loading and saving have it from net/config_io.cpp. A test says what a look
+// at it finds, lets its disk be full, and writes it as somebody else would.
+class StandInFile {
+  public:
+    explicit StandInFile(LoadedConfig found) { finds(std::move(found)); }
+
+    void finds(LoadedConfig found) {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        found_ = std::move(found);
+        found_.path = "config.json";
+        isWrittenSince_ = true;
+    }
+    void isFull(bool full) {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        isFull_ = full;
+    }
+
+    ConfigStore::Load load() {
+        return [this] {
+#ifdef SATELLITE_LOCK_STATS
+            EXPECT(lockstats::heldByThisThread().empty());
+#endif
+            const std::lock_guard<std::mutex> lk(mtx_);
+            isWrittenSince_ = false;
+            return found_;
+        };
+    }
+
+    ConfigStore::Persist save() {
+        return [this](const Config& cfg) {
+            const std::lock_guard<std::mutex> lk(mtx_);
+            if (!found_.isSettled || isWrittenSince_ || isFull_) return false;
+            found_.config = cfg;
+            found_.isToBeSaved = false;
+            ++saves_;
+            return true;
+        };
+    }
+
+    Config has() const {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        return found_.config;
+    }
+    int saves() const {
+        const std::lock_guard<std::mutex> lk(mtx_);
+        return saves_;
+    }
+
+  private:
+    mutable std::mutex mtx_;
+    LoadedConfig found_;
+    bool isWrittenSince_ = false;
+    bool isFull_ = false;
+    int saves_ = 0;
+};
+
+// What loading finds, in the three ways that count for the store.
+LoadedConfig readFile(const Config& cfg) {
+    LoadedConfig found;
+    found.config = cfg;
+    found.from = StartFrom::File;
+    found.file = FileState::Read;
+    found.isSettled = true;
+    return found;
+}
+
+LoadedConfig heldButForItsCopy(const Config& copy) {
+    LoadedConfig found;
+    found.config = copy;
+    found.from = StartFrom::Copy;
+    found.file = FileState::Unreadable;
+    return found;
+}
+
+LoadedConfig heldWithItsCopy() {
+    LoadedConfig found;
+    found.file = FileState::Unreadable;
+    return found;
+}
+
+template <typename Condition> bool comesTrue(const Condition& condition) {
+    const Clock::time_point giveUp = Clock::now() + SETTLE_LIMIT;
+    while (!condition()) {
+        if (Clock::now() > giveUp) return false;
+        std::this_thread::sleep_for(5ms);
+    }
+    return true;
+}
+
+bool tells(const ConfigStore& store, const std::vector<FileTrouble>& wanted) {
+    const std::vector<FileNotice> told = store.notices();
+    return std::ranges::equal(told, wanted, {}, &FileNotice::trouble);
+}
+
+Config withDevice(int udpPort, const std::string& id) {
+    Config cfg = counterConfig(udpPort);
+    PairedDevice device;
+    device.id = id;
+    cfg.pairedDevices.push_back(device);
+    return cfg;
+}
+
+// What the callbacks were given, in their order.
+struct CallbackLog {
+    void listenTo(ConfigStore& store) {
+        store.setChangeCallback([this] { ++changes; });
+        store.setTakenOverCallback([this, &store](const Config& before) {
+#ifdef SATELLITE_LOCK_STATS
+            EXPECT(lockstats::heldByThisThread().empty());
+#endif
+            takenOverFrom = before.udpPort;
+            takenOverTo = store.current()->udpPort;
+            ++takeOvers;
+        });
+    }
+
+    std::atomic<int> changes{0};
+    std::atomic<int> takeOvers{0};
+    std::atomic<int> takenOverFrom{0};
+    std::atomic<int> takenOverTo{0};
+};
+
+void test_whatAStartTells() {
+    struct Row {
+        StartFrom from;
+        FileState file;
+        bool isSettled;
+        std::optional<FileTrouble> told;
+    };
+    const Row rows[] = {
+        {StartFrom::File, FileState::Read, true, std::nullopt},
+        {StartFrom::Nothing, FileState::Absent, true, std::nullopt}, // the first start
+        {StartFrom::Copy, FileState::Absent, true, FileTrouble::SettingsGone},
+        {StartFrom::Copy, FileState::Damaged, true, FileTrouble::SettingsFromCopy},
+        {StartFrom::Nothing, FileState::Damaged, true, FileTrouble::SettingsLost},
+        {StartFrom::Copy, FileState::Unreadable, false, FileTrouble::SettingsUnsaved},
+        {StartFrom::Copy, FileState::Damaged, false, FileTrouble::SettingsUnsaved},
+        {StartFrom::Nothing, FileState::Unreadable, false, FileTrouble::SettingsUnread},
+        {StartFrom::Nothing, FileState::Absent, false, FileTrouble::SettingsUnread},
+        {StartFrom::Nothing, FileState::Damaged, false, FileTrouble::SettingsUnread},
+    };
+    TEST("each way a start can find the settings says what the person has to know of it");
+    for (const Row& row : rows) {
+        LoadedConfig found;
+        found.from = row.from;
+        found.file = row.file;
+        found.isSettled = row.isSettled;
+        found.path = "where it is";
+        const std::optional<FileNotice> notice = found.notice();
+        EXPECT_EQ(notice.has_value(), row.told.has_value());
+        if (notice && row.told) EXPECT(*notice == (FileNotice{*row.told, "where it is"}));
+        EXPECT_EQ(found.isKnown(), row.told != FileTrouble::SettingsUnread);
+    }
+}
+
+void test_aFileThatIsLetGoOfWithinAMoment() {
+    TEST("a file that is held for a moment: the store waits for it, and nobody hears of it");
+    RecordingLog log;
+    StandInFile file(heldWithItsCopy());
+    std::thread letsGo([&file] {
+        std::this_thread::sleep_for(70ms);
+        file.finds(readFile(counterConfig(FIRST_VALUE)));
+    });
+    const Clock::time_point began = Clock::now();
+    ConfigStore store(file.load(), file.save(), &log);
+    EXPECT(Clock::now() - began < 1s);
+    letsGo.join();
+    EXPECT_EQ(store.current()->udpPort, FIRST_VALUE);
+    EXPECT(store.isKnown() && store.notices().empty());
+    EXPECT_EQ(log.count(LogLevel::WARN), 0);
+    store.stop();
+    EXPECT_EQ(file.saves(), 0);
+}
+
+void test_settingsThatNobodyCanRead() {
+    TEST("neither the file nor its copy can be read: the store says so, and has the defaults");
+    RecordingLog log;
+    StandInFile file(heldWithItsCopy());
+    const Clock::time_point began = Clock::now();
+    ConfigStore store(file.load(), file.save(), &log);
+    EXPECT(Clock::now() - began < 1s);
+    CallbackLog heard;
+    heard.listenTo(store);
+    EXPECT(!store.isKnown());
+    EXPECT(tells(store, {FileTrouble::SettingsUnread}));
+    EXPECT_EQ(log.count(LogLevel::WARN), 1);
+    EXPECT_EQ(store.current()->udpPort, DEFAULT_UDP_PORT);
+
+    TEST("a change is in use, and not saved");
+    store.update(SetAudio{false, true, true, true});
+    EXPECT(!store.audioPolicy().mic);
+    EXPECT(!store.flush(SHORT_DEADLINE));
+    EXPECT_EQ(file.saves(), 0);
+
+    TEST("once the file can be read its settings are in use, with the change on top, and that is "
+         "saved");
+    const int heardBefore = heard.changes;
+    file.finds(readFile(withDevice(FIRST_VALUE, "paired long ago")));
+    EXPECT(comesTrue([&] { return file.saves() > 0; }));
+    EXPECT(store.isKnown());
+    EXPECT_EQ(store.udpPort(), FIRST_VALUE);
+    EXPECT_EQ(store.current()->pairedDevices.size(), size_t{1});
+    EXPECT(!store.audioPolicy().mic);
+    EXPECT(isSameConfig(file.has(), *store.current()));
+    EXPECT(comesTrue([&] { return store.notices().empty(); }));
+
+    TEST("and whoever listens hears of it, with what was in use before");
+    EXPECT(heard.changes > heardBefore);
+    EXPECT_EQ(heard.takeOvers.load(), 1);
+    EXPECT_EQ(heard.takenOverFrom.load(), DEFAULT_UDP_PORT);
+    EXPECT_EQ(heard.takenOverTo.load(), FIRST_VALUE);
+}
+
+void test_settingsFromTheCopy() {
+    TEST("the copy can be read: it is in use, and nothing is saved");
+    StandInFile file(heldButForItsCopy(withDevice(FIRST_VALUE, "paired long ago")));
+    ConfigStore store(file.load(), file.save());
+    CallbackLog heard;
+    heard.listenTo(store);
+    EXPECT(store.isKnown());
+    EXPECT(tells(store, {FileTrouble::SettingsUnsaved}));
+    EXPECT_EQ(store.udpPort(), FIRST_VALUE);
+    store.update(SetAudio{false, true, true, true});
+    EXPECT(!store.flush(SHORT_DEADLINE));
+    EXPECT_EQ(file.saves(), 0);
+
+    TEST("once the file can be read, and has the same, the change is saved and nobody is bothered");
+    file.finds(readFile(withDevice(FIRST_VALUE, "paired long ago")));
+    EXPECT(comesTrue([&] { return file.saves() == 1; }));
+    EXPECT(!file.has().controllerAudioMic);
+    EXPECT(comesTrue([&] { return store.notices().empty(); }));
+    EXPECT_EQ(heard.takeOvers.load(), 0);
+}
+
+void test_aFileThatHasMoreThanItsCopy() {
+    TEST("where the file has other settings than its copy had, they are taken over");
+    StandInFile file(heldButForItsCopy(counterConfig(FIRST_VALUE)));
+    ConfigStore store(file.load(), file.save());
+    CallbackLog heard;
+    heard.listenTo(store);
+    file.finds(readFile(withDevice(CHANGED_PORT, "paired since")));
+    EXPECT(comesTrue([&] { return heard.takeOvers == 1; }));
+    EXPECT_EQ(heard.takenOverFrom.load(), FIRST_VALUE);
+    EXPECT_EQ(heard.takenOverTo.load(), CHANGED_PORT);
+    EXPECT_EQ(store.current()->pairedDevices.size(), size_t{1});
+
+    TEST("and without a change there is nothing to save");
+    store.stop();
+    EXPECT_EQ(file.saves(), 0);
+}
+
+void test_aFileThatTurnsOutDamaged() {
+    TEST("where the file turns out to be damaged, whoever listens hears of it, though the copy's "
+         "settings stay in use");
+    StandInFile file(heldButForItsCopy(counterConfig(FIRST_VALUE)));
+    ConfigStore store(file.load(), file.save());
+    CallbackLog heard;
+    heard.listenTo(store);
+    EXPECT(tells(store, {FileTrouble::SettingsUnsaved}));
+    LoadedConfig damaged = readFile(counterConfig(FIRST_VALUE));
+    damaged.from = StartFrom::Copy;
+    damaged.file = FileState::Damaged;
+    file.finds(damaged);
+    EXPECT(comesTrue([&] { return heard.changes > 0; }));
+    EXPECT(tells(store, {FileTrouble::SettingsFromCopy}));
+    EXPECT_EQ(heard.takeOvers.load(), 0);
+    TEST("where the file becomes damaged after a clean start, whoever listens still hears of it");
+    StandInFile clean(readFile(counterConfig(FIRST_VALUE)));
+    ConfigStore running(clean.load(), clean.save());
+    CallbackLog heardLater;
+    heardLater.listenTo(running);
+    EXPECT(running.notices().empty());
+    LoadedConfig midRunDamage = readFile(counterConfig(FIRST_VALUE));
+    midRunDamage.from = StartFrom::Copy;
+    midRunDamage.file = FileState::Damaged;
+    clean.finds(midRunDamage);
+    running.update(SetCounter{FIRST_VALUE + 1});
+    EXPECT(running.flush(SETTLE_LIMIT));
+    EXPECT(tells(running, {FileTrouble::SettingsFromCopy}));
+    EXPECT(heardLater.changes > 0);
+}
+
+void test_aFileThatSomebodyElseWrites() {
+    TEST("what somebody else has written since is not lost in the next save, and neither is the "
+         "change");
+    StandInFile file(readFile(counterConfig(FIRST_VALUE)));
+    ConfigStore store(file.load(), file.save());
+    file.finds(readFile(withDevice(CHANGED_PORT, "paired elsewhere")));
+    store.update(SetAudio{false, true, true, true});
+    EXPECT(store.flush(SETTLE_LIMIT));
+    EXPECT_EQ(file.has().udpPort, CHANGED_PORT);
+    EXPECT_EQ(file.has().pairedDevices.size(), size_t{1});
+    EXPECT(!file.has().controllerAudioMic);
+    EXPECT(isSameConfig(file.has(), *store.current()));
+    EXPECT(store.notices().empty());
+}
+
+void test_savesThatFailForLong() {
+    TEST("a save that fails for more than a moment is worth a word, and the word ends with it");
+    StandInFile file(readFile(counterConfig(FIRST_VALUE)));
+    ConfigStore store(file.load(), file.save());
+    CallbackLog heard;
+    heard.listenTo(store);
+    file.isFull(true);
+    store.update(SetCounter{FIRST_VALUE + 1});
+    EXPECT(!store.flush(SHORT_DEADLINE));
+    EXPECT(store.notices().empty());
+    const int changes = heard.changes;
+    EXPECT(comesTrue([&] { return tells(store, {FileTrouble::SettingsUnsaved}); }));
+    EXPECT(comesTrue([&] { return heard.changes > changes; }));
+    file.isFull(false);
+    EXPECT(store.flush(SETTLE_LIMIT));
+    EXPECT_EQ(file.has().udpPort, FIRST_VALUE + 1);
+    EXPECT(comesTrue([&] { return store.notices().empty(); }));
+    EXPECT_EQ(heard.takeOvers.load(), 0);
+}
+
+void test_whatHasHappenedStaysTold() {
+    TEST("that the file was damaged is told for as long as the program runs, whatever comes after");
+    LoadedConfig damaged = readFile(counterConfig(FIRST_VALUE));
+    damaged.from = StartFrom::Copy;
+    damaged.file = FileState::Damaged;
+    StandInFile file(damaged);
+    ConfigStore store(file.load(), file.save());
+    EXPECT(tells(store, {FileTrouble::SettingsFromCopy}));
+    file.finds(readFile(counterConfig(FIRST_VALUE)));
+    store.update(SetCounter{FIRST_VALUE + 1});
+    EXPECT(store.flush(SETTLE_LIMIT));
+    EXPECT(tells(store, {FileTrouble::SettingsFromCopy}));
+}
+
+void test_settingsThatHaveMoreThanTheFile() {
+    TEST("what loading added to the settings is saved without anybody changing them");
+    LoadedConfig found = readFile(counterConfig(FIRST_VALUE));
+    found.isToBeSaved = true;
+    StandInFile file(found);
+    ConfigStore store(file.load(), file.save());
+    EXPECT(comesTrue([&] { return file.saves() == 1; }));
+}
+
+void test_stopWhileTheFileIsHeld() {
+    TEST("a stop does not wait for a file that cannot be read");
+    StandInFile file(heldWithItsCopy());
+    ConfigStore store(file.load(), file.save());
+    store.update(SetCounter{FIRST_VALUE});
+    const Clock::time_point began = Clock::now();
+    store.stop();
+    EXPECT(Clock::now() - began < 1s);
+    EXPECT_EQ(file.saves(), 0);
+
+    TEST("but tries once more, and keeps what was changed if it can be read by then");
+    StandInFile free(heldWithItsCopy());
+    ConfigStore last(free.load(), free.save());
+    last.update(SetAudio{false, true, true, true});
+    free.finds(readFile(withDevice(FIRST_VALUE, "paired long ago")));
+    last.stop();
+    EXPECT_EQ(free.has().udpPort, FIRST_VALUE);
+    EXPECT_EQ(free.has().pairedDevices.size(), size_t{1});
+    EXPECT(!free.has().controllerAudioMic);
+}
+
 #ifdef SATELLITE_LOCK_STATS
 
 std::set<std::string> locksTakenByReceive() {
@@ -599,6 +967,17 @@ int main() {
         test_stopFlushesThenJoins();
         test_destroyingTheStoreFlushesIt();
         test_aStopThatCannotPersistGivesUpInsteadOfHanging();
+        test_whatAStartTells();
+        test_aFileThatIsLetGoOfWithinAMoment();
+        test_settingsThatNobodyCanRead();
+        test_settingsFromTheCopy();
+        test_aFileThatHasMoreThanItsCopy();
+        test_aFileThatTurnsOutDamaged();
+        test_aFileThatSomebodyElseWrites();
+        test_savesThatFailForLong();
+        test_whatHasHappenedStaysTold();
+        test_settingsThatHaveMoreThanTheFile();
+        test_stopWhileTheFileIsHeld();
 #ifdef SATELLITE_LOCK_STATS
         test_persistRunsOnTheSaverThreadHoldingNoLock();
         test_theHotFieldsTakeNoLockAndASnapshotTakesOnlyTheSnapshotLock();

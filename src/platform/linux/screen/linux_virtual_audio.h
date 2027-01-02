@@ -9,6 +9,7 @@
 
 #include "core/screen/display_topology_journal.h"
 #include "core/screen/linux_vdisplay_policy.h"
+#include "net/journal_file.h"
 
 #include <cstdint>
 #include <memory>
@@ -38,10 +39,12 @@ class LinuxVirtualAudioSink {
 
     // Replays any dirty audio_state_journal.json from a previous crash, restoring
     // the user's prior default sink before creating or probing a new virtual sink.
+    // False while it cannot be read, too: activate() tries that again, and fails.
     bool recoverFromDirtyJournalOnStartup(std::string& errorDetail);
 
     // Creates the in-process PipeWire 5 ms null sink (`object.linger=false`),
     // writes an fsync'd audio_state_journal.json, and routes the default sink to it.
+    // Nothing is routed that the journal cannot hold: it would stay so after a crash.
     bool activate(std::string& errorDetail);
 
     // Restores the prior default sink, destroys the PipeWire null sink node, and
@@ -52,7 +55,8 @@ class LinuxVirtualAudioSink {
     std::string sinkName() const { return LINUX_VIRTUAL_SINK_NAME; }
 
   private:
-    std::string journalPath_;
+    JournalFile<AudioStateJournal> journalFile_;
+    bool isRecovered_ = false; // what an earlier run had left is known, and put back
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

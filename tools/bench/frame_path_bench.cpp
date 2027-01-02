@@ -1598,7 +1598,11 @@ void pairInConfig(const std::vector<std::unique_ptr<DishRun>>& dishes, bool stal
         device.sharedKeyHex = hexEncode(dish->spec.pairingKey.data(), dish->spec.pairingKey.size());
         cfg.pairedDevices.push_back(device);
     }
-    g_configStore = std::make_unique<ConfigStore>(std::move(cfg), saveConfig);
+    g_configStore = std::make_unique<ConfigStore>(std::move(cfg), [](const Config& now) {
+        ConfigFile file; // a scenario removes what the one before it has saved
+        file.load();
+        return file.save(now);
+    });
 }
 
 void resetLockStats() {

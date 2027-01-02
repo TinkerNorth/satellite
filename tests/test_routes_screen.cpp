@@ -15,7 +15,6 @@
 #include "net/session_crypto.h"
 #include "config.h" // bare platform seam: resolved per-OS by the test target
 #include "crypto.h"
-#include "hermetic.h"
 #include "loopback_server.h"
 #include "screen_host_fixture.h"
 
@@ -1386,10 +1385,7 @@ int main() {
     setenv("XDG_CONFIG_HOME", made, 1);
     return satellite::test::runMain("test_routes_screen", [made] {
         const std::filesystem::path home = made;
-        // The first change of any setting switches autostart as well (core/config_effects.h), which
-        // would tell the PC's systemd or launchd.
-        const satellite::test::StartedPrograms started;
-        g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
+        g_configStore = std::make_unique<ConfigStore>(Config{}, nullptr);
         g_appRunning = true;
         g_webDir = WEB_DIR;
         logWriter().start(std::make_unique<DiscardingLogSink>());

@@ -20,7 +20,6 @@
 #include "platform/windows/win_clipboard_bridge.h"
 #include "pointer_inject.h"
 #include "process_barrier.h"
-#include "run_entry.h"
 #include "shell_integration.h"
 #include "toast.h"
 #include "tray.h"
@@ -150,8 +149,8 @@ void addrChangeWatcherThread() {
 bool crashForTestIfAsked(const std::string& cmd) {
     lifecycle::CrashTestKind kind = lifecycle::CrashTestKind::Exception;
     if (!lifecycle::parseCrashTestSwitch(cmd, kind)) return false;
-    const Config cfg = loadConfig();
-    crash::init(cfg.crashReporting, lifecycle::sentryDir() + "\\crash-test");
+    const bool isReporting = ConfigFile().load().config.crashReporting;
+    crash::init(isReporting, lifecycle::sentryDir() + "\\crash-test");
     lifecycle::rearmCrashFilterChain();
     lifecycle::crashForTest(kind);
     return true;
@@ -218,27 +217,23 @@ bool startCrypto() {
     return false;
 }
 
-static bool g_installDefaultsApplied = false;
-
-// On first run (no JSON yet) seed autostart from the registry so the
-// installer's task selection survives; the JSON is authoritative after that.
-Config loadConfigSeedingAutostart() {
-    const bool firstRun = !configExists();
-    Config cfg = loadConfig();
-    if (firstRun) cfg.autoStart = getAutoStart();
-    return cfg;
-}
-
-bool applyInstallerChoices(Config& cfg, const satellite::InstallDefaults& defaults) {
-    g_installDefaultsApplied = satellite::applyInstallDefaults(cfg, defaults);
-    return g_installDefaultsApplied;
-}
-
-void createConfigStore(ILogPort& log) {
-    g_configStore = std::make_unique<ConfigStore>(loadConfigSeedingAutostart(), saveConfig, &log);
-    const satellite::InstallDefaults defaults = installdefaults::readInstallDefaults();
-    g_configStore->update(
-        [&defaults](Config& cfg) { return applyInstallerChoices(cfg, defaults); });
+// The settings, with what was chosen outside of them: whether Satellite starts with Windows, which
+// the entry for it says, and the installer's choices. Those hold once, and only over settings that
+// are known: they would take back what was switched off since.
+LoadedConfig loadSettings(ConfigFile& file) {
+    LoadedConfig found = file.load();
+    Config& cfg = found.config;
+    cfg.autoStart = satellite::startsAtLogin(cfg.autoStart, autoStartOwner());
+    if (!found.isSettled ||
+        !satellite::applyInstallDefaults(cfg, installdefaults::readInstallDefaults())) {
+        return found;
+    }
+    found.isToBeSaved = true;
+    logMsg(LogLevel::INFO, "config",
+           std::string("Applied the installer's privacy choices: update check ") +
+               (cfg.autoCheck ? "on" : "off") + ", crash reports " +
+               (cfg.crashReporting ? "on" : "off"));
+    return found;
 }
 
 struct UpdateToastGate {
@@ -303,20 +298,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
     if (!startCrypto()) return 1;
 
     LogAdapter logAdapter;
-    createConfigStore(logAdapter);
+    ConfigFile configFile;
+    g_configStore = std::make_unique<ConfigStore>(
+        [&configFile] { return loadSettings(configFile); },
+        [&configFile](const Config& cfg) { return configFile.save(cfg); }, &logAdapter);
 
     crash::init(g_configStore->current()->crashReporting, lifecycle::sentryDir());
     lifecycle::rearmCrashFilterChain();
-    lifecycle::reconcileAutoStart(g_configStore->current()->autoStart);
+    repairAutoStart(g_configStore->current()->autoStart);
 
     lifecycle::startFileLogger(lifecycle::logDir());
-    if (g_installDefaultsApplied) {
-        const std::shared_ptr<const Config> cfg = g_configStore->current();
-        logMsg(LogLevel::INFO, "config",
-               std::string("Applied the installer's privacy choices: update check ") +
-                   (cfg->autoCheck ? "on" : "off") + ", crash reports " +
-                   (cfg->crashReporting ? "on" : "off"));
-    }
     const bool uiAccess = uiaccess::tokenHasUiAccess();
     g_uiAccess.store(uiAccess);
     logMsg(LogLevel::INFO, "pointer",
@@ -361,16 +352,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
         updateTrayTooltip();
     };
     hostConfig.onListeningStateChanged = updateTrayTooltip;
-    hostConfig.onConfigChanged = updateTrayTooltip;
+    hostConfig.onConfigChanged = notifyScreenChangedWindows;
     hostConfig.onUpdateStatus = [&updateToastGate](const UpdateStatusSnapshot& snap) {
         onUpdateStatus(updateToastGate, snap);
     };
     satellite::app::RuntimeHost runtime(std::move(hostConfig));
 
     satellite::tray::TrayScreen trayScreen(
-        runtime.screen(), satellite::tray::loadScreenWords(g_webDir, systemLanguages(),
-                                                           satellite::tray::MenuCase::Sentence));
-    TrayServices trayServices{runtime.updates(), runtime.sessions(), trayScreen};
+        runtime.screen(),
+        satellite::tray::loadScreenWords(g_webDir, systemLanguages(),
+                                         satellite::tray::MenuCase::Sentence),
+        [&runtime] { return runtime.fileNotices(); });
+    TrayServices trayServices{runtime.updates(), runtime.sessions(), runtime.effects(), trayScreen};
     g_hwnd = createTrayWindow(hInst, trayServices);
     HPOWERNOTIFY powerNotify =
         RegisterSuspendResumeNotification(g_hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -386,6 +379,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int) {
         notifyScreenChangedWindows();
     });
     runtime.start();
+    notifyScreenChangedWindows(); // for what the files had to say before
     g_addrWatcherStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::thread addrWatcher(addrChangeWatcherThread);
 

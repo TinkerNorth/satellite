@@ -193,7 +193,7 @@ are ports (`IGamepadPort` / `IClientPort` / `ILogPort`, and `IScreenNoticePort`
 for the one message the screen lane sends down the control lane); `UpdateService` adds
 `IUpdaterPort`, and `ControllerDbService` adds `IControllerDbPort`. Configuration is not a port: the core never reads it. The
 webserver and `UpdateService` are themselves adapters/infrastructure and touch
-`g_configStore` (plus `loadConfig`/`saveConfig`) directly. Inverting that behind a
+`g_configStore` directly. Inverting that behind a
 port would add a seam with no domain consumer. (An earlier unused `IConfigPort` /
 `ConfigAdapter` pair was removed for exactly this reason.)
 
@@ -263,16 +263,16 @@ fails for a suite that is not in it.
 | Capture and encoding | `bitstream_vui`, `mac_bitstream`, `mac_pattern`, `mac_sound_resampler`, `mac_screen_ports`, `win_picture_policy`, `win_vpl_lookup`, `win_color_math`, `win_bitstream`, `win_pcm_convert`, `win_d3d11_warp`, `win_capture_encode_unit`, `win_screen_ports`, `linux_picture_policy`, `linux_bitstream`, `linux_pixel_convert`, `linux_screen_runtime` |
 | Monitors | `display_strategy_policy`, `display_topology_journal`, `display_rect_mailbox`, `vdisplay_mode_policy`, `vdisplay_recovery`, `vdisplay_wire`, `satdisplay_protocol`, `satdisplay_ring`, `linux_vdisplay_policy`, `linux_vdisplay`, `mac_vdisplay_policy`, `mac_vdisplay` |
 | Apps and games | `app_table`, `library_index`, `steam_vdf`, `screen_app_close_reliability`, `win_apps_decision`, `linux_apps_policy`, `protocol7_steamos` |
-| GameStream | `gamestream_pairing`, `gamestream_http`, `gamestream_rtsp`, `gamestream_media`, `gamestream_control`, `gamestream_adapter` |
+| GameStream | `gamestream_trust_store`, `gamestream_pairing`, `gamestream_http`, `gamestream_rtsp`, `gamestream_media`, `gamestream_control`, `gamestream_adapter` |
 | Cast devices | `cast_message`, `cast_auth_messages`, `cast_certificates`, `cast_device_auth`, `cast_platform_messages`, `cast_receiver_messages`, `cast_session`, `cast_session_supervisor`, `mdns_records`, `cast_directory`, `cast_roster`, `socket_wait`, `cast_querier`, `cast_search`, `cast_link`, `cast_visit`, `cast_control`, `cast_development`, `cast_host`, `screen_cast`, `webrtc_sdp`, `stun_ice`, `rtp_packetizer`, `rtcp_wire`, `sctp_codec`, `cast_feedback`, `dtls_transport`, `srtp`, `cast_media` |
 | Discovery and identity | `mdns_protocol`, `mdns_rejoin`, `discovery`, `machine_id`, `tls`, `network_info`, `ipv4_util`, `net_compat`, `single_instance` |
 | Routes and the dashboard | `routes_client`, `routes_admin`, `catalog`, `status_json`, `event_stream`, `event_broadcaster`, `dashboard_contract`, `debug_ui_contract`, `update_ui_contract`, `web_tokens_contract`, `httplib_idle` |
-| Configuration and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
+| Configuration, Satellite's own files and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `own_file_policy`, `own_files`, `journal_file`, `file_notice`, `patient_start`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
 | Updater | `update_service`, `github_release`, `semver`, `linux_upgrade_commands`, `package_format` |
 | Controller audio | `audio_resampler`, `audio_jitter`, `audio_mix_matrix`, `pcm_convert`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
 | Backends | `backend_registry`, `backend_probe_cache`, `vigem_adapter`, `hidmaestro_adapter`, `hidmaestro_helper_client`, `hidmaestro_report`, `hidmaestro_version`, `hidmaestro_wire`, `hidmaestro_audio_wire`, `hidmaestro_device_watch`, `driver_inf`, `driver_install`, `windows_devnode_probe`, `macos_ds4_report`, `mac_hid_lockfree`, `mac_hid_smoke`, `uinput_smoke` |
-| Platforms | `windows_platform`, `win_registry`, `run_entry`, `linux_platform`, `macos_platform`, `tray_indicator`, `tray_status` |
+| Platforms | `windows_platform`, `win_registry`, `autostart_policy`, `run_entry`, `autostart_entry`, `linux_platform`, `macos_platform`, `tray_indicator`, `tray_status` |
 | Tools | `pause_detector` |
 | The tests themselves | `hermetic`, `hermetic_refusals`, `watch`, `stuck_on_purpose` |
 
@@ -1085,9 +1085,10 @@ POSTs racing each other could apply their snapshots in the wrong order and
 leave the registry saying what the older one chose. The applier takes
 `config.effects`, reads `current()` inside it and applies only the values that
 differ from what it applied last, so a settings POST ends with the effects of
-the latest snapshot and an update that changes nothing applies nothing.
-Nothing is assumed about the state the process started in, so the first apply
-applies both. `config.effects` serializes the side effects and nothing else:
+the latest snapshot and an update that changes nothing applies nothing. It
+begins with what is in effect as Satellite starts, so a change of another setting
+leaves the autostart entry to whoever wrote it. The trays use the same applier.
+`config.effects` serializes the side effects and nothing else:
 the receive thread never takes it, nothing else is held when it is taken, and
 it is held across the registry write and the crash toggle by design, because
 both can wait on the OS. A mutation that changes nothing, such as
@@ -1099,21 +1100,85 @@ also published as atomics (`audioPolicy()`, `allowMouseControl()`, `allowScreen(
 
 Saving belongs to the saver thread (`ConfigSaver`). It wakes on a newer
 generation, gives a burst of updates 200 ms to settle, then calls the persist
-function (`saveConfig`) once with the latest snapshot, outside every lock. A
+function (`ConfigFile::save`) once with the latest snapshot, outside every lock. A
 failed save is retried with a doubling backoff from 250 ms to 30 s and logged
 once per streak. `flush(deadline)` waits until the generation published
 before the call is saved and cuts the 200 ms short; the tray's end-session
 handler flushes with its 2 s deadline. `stop()` runs at shutdown, makes one
 last attempt without backoff and joins.
 
+The settings are loaded by the store as well, and nothing is saved before they
+have been read. Where the file cannot be read, the constructor tries again for 200 ms
+and the saver thread for as long as it takes, with the backoff above. Meanwhile
+the store goes by the file's copy. Once the file can be read, or where somebody else
+has written it since it was last read, it takes the file's settings over and puts
+what was changed here on top: each setting, and each paired device. The services
+hear of the difference (`tellOfNewSettings` in `net/routes_admin.h`), as they do of a
+change on the page. Without a copy nobody knows the settings (`isKnown()`), and
+until somebody does, only the tray and the dashboard run: to a client that is not on an
+empty list of paired devices Satellite would answer `NOT_PAIRED`, and every
+client takes that for final and drops its key (`RuntimeHost`, `PatientStart`).
 
 Where the file lives: `%APPDATA%\satellite\config.json` on Windows,
 `$XDG_CONFIG_HOME/satellite/config.json` (else `~/.config/satellite/`) on
 Linux and `~/Library/Application Support/satellite/config.json` on macOS. It
-holds the pairing keys, so it is the owner's alone (mode `0600`) on Linux and
-macOS. "Start with login" is the HKCU Run key on Windows, an XDG autostart
-entry (`$XDG_CONFIG_HOME/autostart/satellite.desktop`) on Linux and a
-LaunchAgent (`~/Library/LaunchAgents/com.tinkernorth.satellite.plist`) on macOS.
+holds the pairing keys, so it and its copy are the owner's alone (mode `0600`) on
+Linux and macOS.
+
+### Satellite's own files
+
+What Satellite has to find again at the next start is read and replaced by
+`OwnFiles` (`net/own_files.h`) alone. It tells four things apart that an empty
+string does not: there is no file, it was read, it is damaged, and it cannot be
+read, because a virus scanner or a backup holds it or the permissions are wrong. What
+follows is one pure table (`core/own_file_policy.h`):
+
+- One that cannot be read is never written over, moved or deleted. It is tried
+  again for as long as it takes.
+- One that is damaged is kept under its name and `.damaged-1`, `-2` and so on, and
+  its copy takes its place, or a new one where there is no copy.
+- Each has a copy beside it under its name and `.bak`, which is written after it and
+  always has what the file has. So a start from the copy brings back neither a
+  device that was removed nor a switch that was turned off, and the copy can stand
+  in for a file that is only locked for the moment. It does not where the file was
+  written after it, as an older version does, which makes no copy. Journals have
+  none: an old one would put back what is long in order.
+- Before a file is replaced it is compared with what was last read or written here.
+  Where somebody else has written it, it is read first.
+
+| File | What for | Cannot be read, nor its copy | Damaged, without a copy |
+|---|---|---|---|
+| `config.json` | The settings and the paired devices | No client is served until it can be | The defaults; the person is told |
+| `machine-id` | How clients know this PC again | It is not announced, and clients go by the address | A new one |
+| `server-cert.pem`, `server-key.pem` | The client API's certificate | The client API stays closed until it can be | A new pair; clients report a changed identity, and the person is told |
+| `gamestream/gamestream-server-cert.pem`, `-key.pem`, `gamestream/gamestream_paired.json` | The same and who is paired, for GameStream | GameStream stays off until they can be | New ones; the person is told |
+| `display_topology_journal.json`, `audio_state_journal.json` | What to put back after a crash | Monitors, default sink and mute are not touched | Nothing is put back; the log says so |
+| `controllerdb-manifest.json` | The newest controller list | The bundled list, and no newer one is kept | It is fetched again |
+
+The journals lie in `%LOCALAPPDATA%\TinkerNorth\Satellite` and in
+`~/.local/state/satellite`, the rest beside the settings. What a person has to know
+of them (`core/file_notice.h`) is in the log, on every view of the dashboard, and in
+the tray: a notification, and a row for as long as a file cannot be read.
+Logs, dumps and downloads are not among these files: Satellite does not read them
+again, or checks a hash first. The architecture laws (A7) name every other place in
+`src/` that reads or replaces a file by hand, with what it is.
+
+CI starts the real program with the settings, and then the certificate's key, locked
+away (`scripts/check-unreadable-files.sh`): nobody is served meanwhile, and everything
+is there once they can be read.
+
+### Starting at login
+
+An account has one entry that starts Satellite, and it belongs to the Satellite that
+it starts: `HKCU\...\Run` on Windows, `$XDG_CONFIG_HOME/autostart/satellite.desktop`
+and the user unit `satellite.service` on Linux, the system's login item or
+`~/Library/LaunchAgents/com.tinkernorth.satellite.plist` on macOS. So an installed
+Satellite and a development build can share an account. The entry is written or
+removed when the person turns the setting on or off, and a start writes only this
+Satellite's own anew: where its program has moved, or an older version wrote it in
+another way (`core/autostart_policy.h`). Whether the setting is on is what the entry
+says, for a person can change it without Satellite.
+
 ### Backend locking
 
 The service gives every adapter behind the port four guarantees, and the
@@ -1340,7 +1405,7 @@ the helper client's connect to the broker, the dashboard broadcaster) and Gui,
 the Windows message loop. The HTTP servers' pool threads take HttpAdmin or
 HttpClient per request from each server's pre-routing handler. ConfigSaver is
 the config store's saver thread; Topology is reserved for a thread that does
-not exist yet. The markers are `config.save` (every `saveConfig`),
+not exist yet. The markers are `config.save` (every save of the settings),
 `autostart.write` (the autostart registration), `crash.toggle` (the crash
 SDK's arm and disarm), `log.write` (the log writer's sink write and flush),
 `helper.pipe` (every HIDMaestro helper pipe wait and launch), `tray.shell`
@@ -1425,8 +1490,8 @@ quiet, so the adapter gives that pad up and the maintenance tick unplugs it
 through the helper. The pointer's moves end at a stand-in for `SendInput`,
 `WasapiSoundPort` captures from stand-in sound devices, whose virtual speakers
 it makes the default meanwhile, and the display hub from a stand-in screen,
-whose pictures are scaled and encoded for real (`tests/hermetic.h`,
-`tests/fake_sound_devices.h`, `tests/fake_win_capture.h`). The config lives in a
+whose pictures are scaled for real and go to a stand-in for the encoder
+(`tests/hermetic.h`, `tests/fake_sound_devices.h`, `tests/fake_win_capture.h`). The config lives in a
 profile of the test's own.
 On Windows a last run puts the real tray unit
 on a thread with the Gui role, over a stand-in for the shell call that counts

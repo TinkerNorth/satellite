@@ -2,8 +2,11 @@
 
 // What the trays say while a device shows the PC's screen or plays its sound: the rows of
 // the menu and of the tooltip, the one item that stops it, and when a notification is due.
+// They say as well what has become of Satellite's own files (core/file_notice.h).
 // Pure: app/tray_screen.h reads the screen's service, and each tray draws in its own way.
 #pragma once
+
+#include "core/file_notice.h"
 
 #include <array>
 #include <cstdint>
@@ -34,10 +37,13 @@ struct ScreenWords {
     std::string restoreDisplays = "Restore physical displays";
     std::string screenStarted = "%1$s is showing this PC's screen";
     std::string soundStarted = "%1$s is playing this PC's sound";
+    std::string filesUnread = "Satellite cannot read its own files";
+    // Of each trouble, in the order of FILE_TROUBLES; empty: as it is in English.
+    std::array<std::string, FILE_TROUBLES.size()> troubles;
 };
 
-// Each under its key in web/lang.
-inline constexpr std::array<std::pair<const char*, std::string ScreenWords::*>, 8> SCREEN_WORDS{{
+// Each under its key in web/lang, where the troubles are under "files." and their names.
+inline constexpr std::array<std::pair<const char*, std::string ScreenWords::*>, 9> SCREEN_WORDS{{
     {"settings.screen.label", &ScreenWords::allow},
     {"tray.screen-on", &ScreenWords::screenOn},
     {"tray.sound-on", &ScreenWords::soundOn},
@@ -46,6 +52,7 @@ inline constexpr std::array<std::pair<const char*, std::string ScreenWords::*>, 
     {"tray.restore-displays", &ScreenWords::restoreDisplays},
     {"tray.notify.screen", &ScreenWords::screenStarted},
     {"tray.notify.sound", &ScreenWords::soundStarted},
+    {"tray.files-unread", &ScreenWords::filesUnread},
 }};
 
 enum class MenuCase : uint8_t {
@@ -74,7 +81,7 @@ std::string restoreDisplaysItem(bool show, const ScreenWords& words);
 // one that stands in a name is doubled, which draws it once.
 std::string menuLabel(const std::string& text, char mark);
 
-enum class SignOf : uint8_t { Screen, Sound };
+enum class SignOf : uint8_t { Screen, Sound, Files };
 
 struct ScreenNotice {
     SignOf of = SignOf::Screen;
@@ -84,5 +91,12 @@ struct ScreenNotice {
 // The notifications due when `before` became `now`: a device began.
 std::vector<ScreenNotice> noticesSince(const ScreenSign& before, const ScreenSign& now,
                                        const ScreenWords& words);
+
+// The same for the files: what is new about them.
+std::vector<ScreenNotice> noticesSince(const std::vector<FileNotice>& before,
+                                       const std::vector<FileNotice>& now,
+                                       const ScreenWords& words);
+// For as long as one of them cannot be read.
+std::vector<std::string> fileRows(const std::vector<FileNotice>& now, const ScreenWords& words);
 
 } // namespace satellite::tray

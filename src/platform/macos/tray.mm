@@ -7,7 +7,9 @@
 #endif
 
 #include "tray.h"
+#include "app/runtime_host.h"
 #include "app/tray_screen.h"
+#include "core/config_effects.h"
 #include "config.h"
 #include "core/checked_io.h"
 #include "core/session_service.h"
@@ -32,10 +34,8 @@ static NSString* const kPairAcceptActionId = @"com.tinkernorth.satellite.pair.ac
 static NSString* const kPairDeclineActionId = @"com.tinkernorth.satellite.pair.decline";
 
 @interface SatelliteTrayTarget : NSObject <NSMenuDelegate, UNUserNotificationCenterDelegate>
-// The services back the menu items and outlive the run loop.
-- (instancetype)initWithUpdates:(UpdateService*)updates
-                       sessions:(SessionService*)sessions
-                         screen:(satellite::screen::ScreenService*)screen;
+// The runtime's services back the menu items and outlive the run loop.
+- (instancetype)initWithRuntime:(satellite::app::RuntimeHost*)runtime;
 - (void)openUI:(id)sender;
 - (void)restoreDisplays:(id)sender;
 - (void)stopShowing:(id)sender;
@@ -186,11 +186,23 @@ static void postScreenNotice(const satellite::tray::ScreenNotice& notice) {
     UNUserNotificationCenter* center = notificationCenter();
     if (center == nil) return;
     UNMutableNotificationContent* content = [[UNMutableNotificationContent alloc] init];
-    content.title = [NSString stringWithUTF8String:notice.text.c_str()];
-    const bool ofScreen = notice.of == satellite::tray::SignOf::Screen;
-    deliver(center,
-            ofScreen ? @"com.tinkernorth.satellite.screen" : @"com.tinkernorth.satellite.sound",
-            content, ofScreen ? "screen" : "sound");
+    NSString* text = [NSString stringWithUTF8String:notice.text.c_str()];
+    switch (notice.of) {
+    case satellite::tray::SignOf::Screen:
+        content.title = text;
+        deliver(center, @"com.tinkernorth.satellite.screen", content, "screen");
+        return;
+    case satellite::tray::SignOf::Sound:
+        content.title = text;
+        deliver(center, @"com.tinkernorth.satellite.sound", content, "sound");
+        return;
+    case satellite::tray::SignOf::Files:
+        content.title = @(APP_TITLE);
+        content.body = text; // sentences, which a title would cut; each of them stands
+        deliver(center, [@"com.tinkernorth.satellite.files." stringByAppendingString:text], content,
+                "files");
+        return;
+    }
 }
 
 static satellite::tray::ScreenWords screenWords() {
@@ -244,19 +256,20 @@ static void promptForPairing(const std::string& deviceId) {
 @implementation SatelliteTrayTarget {
     UpdateService* updates_;
     SessionService* sessions_;
+    satellite::ConfigEffects* effects_;
     std::optional<satellite::tray::TrayScreen> screen_;
     bool lastAttention_;
     std::string lastTooltip_;
 }
 
-- (instancetype)initWithUpdates:(UpdateService*)updates
-                       sessions:(SessionService*)sessions
-                         screen:(satellite::screen::ScreenService*)screen {
+- (instancetype)initWithRuntime:(satellite::app::RuntimeHost*)runtime {
     self = [super init];
     if (self != nil) {
-        updates_ = updates;
-        sessions_ = sessions;
-        screen_.emplace(*screen, screenWords());
+        updates_ = &runtime->updates();
+        sessions_ = &runtime->sessions();
+        effects_ = &runtime->effects();
+        screen_.emplace(runtime->screen(), screenWords(),
+                        [runtime] { return runtime->fileNotices(); });
         lastAttention_ = false;
     }
     return self;
@@ -272,10 +285,11 @@ static void promptForPairing(const std::string& deviceId) {
         in.udpPort = cfg->udpPort;
         in.screenPort = cfg->screenPort;
         in.clientPort = DEFAULT_CLIENT_PORT;
-        in.webPort = cfg->webPort;
     }
+    in.webPort = g_webPort;
     in.screenRows = screen_->tooltipRows();
     in.physicalMonitorsBlanked = screen_->physicalMonitorsBlanked();
+    in.isFileUnread = screen_->isFileUnread();
     in.pendingPairRequests = pendingPairRequests().size();
     if (updates_ != nullptr) {
         const UpdateStatusSnapshot snap = updates_->snapshot();
@@ -326,8 +340,7 @@ static void promptForPairing(const std::string& deviceId) {
 }
 
 - (void)openLocalPath:(NSString*)path {
-    NSString* url = [NSString
-        stringWithFormat:@"http://localhost:%d%@", g_configStore->current()->webPort, path];
+    NSString* url = [NSString stringWithFormat:@"http://localhost:%d%@", g_webPort.load(), path];
     [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
 }
 
@@ -390,7 +403,7 @@ static void promptForPairing(const std::string& deviceId) {
         cfg.autoStart = !cfg.autoStart;
         return true;
     });
-    setAutoStart(next->autoStart);
+    effects_->apply(*g_configStore);
     logMsg(LogLevel::INFO, "tray",
            std::string("Launch at Login set to ") + (next->autoStart ? "on" : "off"));
 }
@@ -680,8 +693,7 @@ static void promptForPairing(const std::string& deviceId) {
 
 @end
 
-void addTrayIcon(UpdateService& updates, SessionService& sessions,
-                 satellite::screen::ScreenService& screen) {
+void addTrayIcon(satellite::app::RuntimeHost& runtime) {
     g_statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton* btn = [g_statusItem button];
     [btn setTitle:@""];
@@ -689,9 +701,7 @@ void addTrayIcon(UpdateService& updates, SessionService& sessions,
     [btn setImagePosition:NSImageOnly];
     [btn setToolTip:@(APP_TITLE)];
 
-    g_target = [[SatelliteTrayTarget alloc] initWithUpdates:&updates
-                                                   sessions:&sessions
-                                                     screen:&screen];
+    g_target = [[SatelliteTrayTarget alloc] initWithRuntime:&runtime];
     NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
     [menu setAutoenablesItems:NO];
     [menu setDelegate:g_target];

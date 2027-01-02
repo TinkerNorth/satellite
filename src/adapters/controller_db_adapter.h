@@ -6,6 +6,7 @@
 #pragma once
 
 #include "core/ports.h"
+#include "net/own_files.h"
 
 #include <filesystem>
 #include <functional>
@@ -15,7 +16,8 @@
 using DbHttpGet =
     std::function<DbFetchResponse(const std::string& url, const std::string& ifNoneMatch)>;
 
-// Writes `bytes` beside `path` and renames it over: atomicWriteFilePath in production.
+// Writes `bytes` beside `path` and renames it over: atomicWriteFilePath in production. For the
+// files that a manifest lists; the cache's manifest is one of Satellite's own files.
 using DbWriteFile =
     std::function<bool(const std::filesystem::path& path, const std::string& bytes)>;
 
@@ -41,7 +43,6 @@ class ControllerDbAdapter : public IControllerDbPort {
     int64_t nowEpoch() override;
 
   private:
-    std::filesystem::path cacheManifestPath() const;
     void removeUnnamed(const std::vector<std::string>& before,
                        const std::vector<std::string>& now) const;
 
@@ -49,4 +50,5 @@ class ControllerDbAdapter : public IControllerDbPort {
     const std::filesystem::path cacheDir_;
     const DbHttpGet get_;
     const DbWriteFile write_;
+    satellite::OwnFiles cacheManifest_;
 };

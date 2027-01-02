@@ -4,8 +4,6 @@
 
 #include "platform/windows/screen/win_display_topology.h"
 
-#include "net/atomic_file.h"
-
 #include "core/file_util.h"
 #include "core/hex.h"
 #include "core/screen/display_strategy_policy.h"
@@ -20,6 +18,7 @@
 #include <cstring>
 #include <exception>
 #include <set>
+#include <utility>
 
 namespace satellite::screen::win {
 
@@ -63,7 +62,9 @@ std::wstring querySourceGdiNameLocal(LUID adapterId, UINT32 sourceId) {
 
 WindowsDisplayTopologyPort::WindowsDisplayTopologyPort(
     std::shared_ptr<WinVirtualDisplayPool> vdisplay)
-    : vdisplay_(std::move(vdisplay)) {
+    : vdisplay_(std::move(vdisplay)),
+      journalFile_(satelliteJournalPath(L"display_topology_journal.json"),
+                   &serializeDisplayTopologyJournal, &parseDisplayTopologyJournal) {
     hotkeyReadyEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     startRestoreHotkeyWatcher();
 }
@@ -89,10 +90,6 @@ std::vector<DisplayDescriptor> WindowsDisplayTopologyPort::listDisplays() {
     return listWindowsDisplayDescriptors();
 }
 
-std::wstring WindowsDisplayTopologyPort::userJournalPath() {
-    return satelliteJournalPath(L"display_topology_journal.json");
-}
-
 std::string WindowsDisplayTopologyPort::currentBootId() {
     const int64_t nowSec = unixNowMs() / 1000LL;
     const auto upSec = static_cast<int64_t>(GetTickCount64() / 1000ULL);
@@ -102,17 +99,6 @@ std::string WindowsDisplayTopologyPort::currentBootId() {
 
 bool WindowsDisplayTopologyPort::isPidAlive(uint64_t pid) noexcept {
     return isWinPidAlive(static_cast<uint32_t>(pid));
-}
-
-bool WindowsDisplayTopologyPort::atomicWriteFile(const std::wstring& path,
-                                                 const std::string& data) {
-    return satellite::atomicWriteFilePath(std::filesystem::path(path), data, true);
-}
-
-bool WindowsDisplayTopologyPort::readFileToString(const std::wstring& path, std::string& outData) {
-    constexpr size_t MAX_TOPOLOGY_JOURNAL_BYTES = size_t{4} * 1024U * 1024U;
-    return readFileBytes(std::filesystem::path(path), outData, MAX_TOPOLOGY_JOURNAL_BYTES) &&
-           !outData.empty();
 }
 
 size_t WindowsDisplayTopologyPort::countActivePhysicalDisplays() {
@@ -272,26 +258,46 @@ bool WindowsDisplayTopologyPort::replayDisplayConfig(const DisplayTopologyJourna
 
 bool WindowsDisplayTopologyPort::recoverFromDirtyJournalOnStartup(std::string& errorDetail) {
     const std::lock_guard<TrackedMutex> lock(mtx_);
-    const std::wstring path = userJournalPath();
-    std::string text;
-    if (!readFileToString(path, text)) return true;
+    return recoverLocked(errorDetail);
+}
 
-    const auto parsed = parseDisplayTopologyJournal(text);
-    if (!parsed) return true;
-
-    const bool alive = isPidAlive(parsed->ownerPid);
-    if (!shouldReplayDisplayJournal(*parsed, GetCurrentProcessId(), alive, currentBootId())) {
+bool WindowsDisplayTopologyPort::recoverLocked(std::string& errorDetail) {
+    const auto found = journalFile_.read();
+    if (!found.isRead) {
+        errorDetail = "The journal of the displays cannot be read";
+        return false;
+    }
+    if (!found.keptAs.empty()) {
+        isRecovered_ = true;
+        errorDetail =
+            "The journal of the displays was damaged; it is kept: " + utf8FromPath(found.keptAs);
+        return false;
+    }
+    if (!found.journal) {
+        isRecovered_ = true;
         return true;
     }
 
-    const bool ok = replayDisplayConfig(*parsed, /*keepActiveVirtualDisplays=*/false, errorDetail);
+    const bool alive = isPidAlive(found.journal->ownerPid);
+    if (!shouldReplayDisplayJournal(*found.journal, GetCurrentProcessId(), alive,
+                                    currentBootId())) {
+        isRecovered_ = true;
+        return true;
+    }
+
+    const bool ok =
+        replayDisplayConfig(*found.journal, /*keepActiveVirtualDisplays=*/false, errorDetail);
     if (ok) {
-        DisplayTopologyJournal cleaned = *parsed;
-        cleaned.dirty = false;
-        (void)atomicWriteFile(path, serializeDisplayTopologyJournal(cleaned));
+        isRecovered_ = true;
+        markCleanLocked();
         physicalBlanked_.store(false, std::memory_order_release);
     }
     return ok;
+}
+
+void WindowsDisplayTopologyPort::markCleanLocked() {
+    savedJournal_.dirty = false;
+    journalFile_.change([](DisplayTopologyJournal& journal) { journal.dirty = false; });
 }
 
 bool WindowsDisplayTopologyPort::blankPhysicalMonitors(const std::string& virtualDisplayId,
@@ -316,8 +322,10 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitorsList(
     // Wake display before topology mutation (Win11 24H2 dark-console safeguard).
     (void)SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
 
-    const std::wstring path = userJournalPath();
     if (!physicalBlanked_.load(std::memory_order_acquire)) {
+        // The snapshot takes the place of what an earlier run may still have to put back.
+        if (!isRecovered_) recoverLocked(errorDetail);
+        if (!isRecovered_) return false;
         // Capture physical-only paths BEFORE blanking so restore never depends on stale virtual
         // displays.
         DisplayTopologyJournal snapshot{};
@@ -326,7 +334,7 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitorsList(
         }
         snapshot.dirty = true;
         snapshot.ownerPid = GetCurrentProcessId();
-        if (!atomicWriteFile(path, serializeDisplayTopologyJournal(snapshot))) {
+        if (!journalFile_.change([&](DisplayTopologyJournal& journal) { journal = snapshot; })) {
             errorDetail = "Could not flush atomic display topology journal before blanking";
             return false;
         }
@@ -354,8 +362,7 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitorsList(
     }
 
     if (keepVirtualGdis.empty()) {
-        savedJournal_.dirty = false;
-        (void)atomicWriteFile(path, serializeDisplayTopologyJournal(savedJournal_));
+        markCleanLocked();
         errorDetail = "No active virtual display in DisplayConfig; physical monitors kept on";
         return false;
     }
@@ -365,8 +372,7 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitorsList(
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) !=
             ERROR_SUCCESS ||
         pathCount == 0U) {
-        savedJournal_.dirty = false;
-        (void)atomicWriteFile(path, serializeDisplayTopologyJournal(savedJournal_));
+        markCleanLocked();
         errorDetail = "GetDisplayConfigBufferSizes failed";
         return false;
     }
@@ -374,8 +380,7 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitorsList(
     std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
     if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount,
                            modes.data(), nullptr) != ERROR_SUCCESS) {
-        savedJournal_.dirty = false;
-        (void)atomicWriteFile(path, serializeDisplayTopologyJournal(savedJournal_));
+        markCleanLocked();
         errorDetail = "QueryDisplayConfig failed";
         return false;
     }
@@ -397,8 +402,7 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitorsList(
     }
 
     if (virtualOnly.empty()) {
-        savedJournal_.dirty = false;
-        (void)atomicWriteFile(path, serializeDisplayTopologyJournal(savedJournal_));
+        markCleanLocked();
         errorDetail = "Virtual display paths missing; physical monitors kept on";
         return false;
     }
@@ -409,8 +413,7 @@ bool WindowsDisplayTopologyPort::blankPhysicalMonitorsList(
                                           static_cast<UINT32>(SDC_USE_SUPPLIED_DISPLAY_CONFIG) |
                                           static_cast<UINT32>(SDC_ALLOW_CHANGES));
     if (ret != ERROR_SUCCESS) {
-        savedJournal_.dirty = false;
-        (void)atomicWriteFile(path, serializeDisplayTopologyJournal(savedJournal_));
+        markCleanLocked();
         errorDetail = "SetDisplayConfig virtual-only topology failed (" + std::to_string(ret) + ")";
         return false;
     }
@@ -429,13 +432,9 @@ bool WindowsDisplayTopologyPort::restorePhysicalMonitorsEx(std::string& errorDet
                                                            bool keepActiveVirtualDisplays) {
     const std::lock_guard<TrackedMutex> lock(mtx_);
 
-    const std::wstring path = userJournalPath();
     DisplayTopologyJournal toReplay = savedJournal_;
     if (toReplay.rawWindowsPaths.empty()) {
-        std::string text;
-        if (readFileToString(path, text)) {
-            if (const auto parsed = parseDisplayTopologyJournal(text)) { toReplay = *parsed; }
-        }
+        if (const auto found = journalFile_.read(); found.journal) toReplay = *found.journal;
     }
 
     const bool needReplay = physicalBlanked_.load(std::memory_order_acquire) || toReplay.dirty ||
@@ -449,9 +448,8 @@ bool WindowsDisplayTopologyPort::restorePhysicalMonitorsEx(std::string& errorDet
     }
 
     physicalBlanked_.store(false, std::memory_order_release);
-    toReplay.dirty = false;
-    savedJournal_ = toReplay;
-    (void)atomicWriteFile(path, serializeDisplayTopologyJournal(toReplay));
+    savedJournal_ = std::move(toReplay);
+    markCleanLocked();
     (void)enumerateWindowsDisplays(); // refresh lock-free display rect table
     return true;
 }

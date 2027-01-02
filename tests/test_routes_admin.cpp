@@ -12,6 +12,7 @@
 // Hermeticity: HOME and XDG_CONFIG_HOME point into a per-run tmpdir (config
 // writes + autostart artifacts live there); g_webDir points at a tmp web root.
 #include "../src/adapters/controller_db_adapter.h"
+#include "../src/core/config_effects.h"
 #include "../src/core/controller_db_service.h"
 #include "../src/core/gamestream_hook.h"
 #include "../src/core/json.h"
@@ -214,10 +215,9 @@ int main() {
         }
 
         TempHome home;
-        // The first change of any setting switches autostart as well (core/config_effects.h), which
-        // would tell the PC's systemd or launchd.
+        // Switching autostart would tell the PC's systemd or launchd.
         const satellite::test::StartedPrograms started;
-        g_configStore = std::make_unique<ConfigStore>(Config{}, saveConfig);
+        g_configStore = std::make_unique<ConfigStore>(Config{}, nullptr);
         g_appRunning = true;
         logWriter().start(std::make_unique<DiscardingLogSink>());
 
@@ -237,8 +237,10 @@ int main() {
         // No updater, no controller database and no client API: the routes
         // that need one say so, and the blocks below wire their own.
         PinRotation pins;
+        satellite::ConfigEffects effects({&setAutoStart, [](bool) {}}, {});
         satellite::test::LoopbackServer bare;
-        registerAdminRoutes(bare.server, RouteServices{svc, pins}, nullptr);
+        registerAdminRoutes(bare.server,
+                            RouteServices{.svc = svc, .pins = pins, .effects = &effects}, nullptr);
         if (!bare.start()) {
             std::cerr << "failed to bind loopback port\n";
             return 1;
@@ -760,10 +762,10 @@ int main() {
             TEST("POST /api/config: autoStart round-trips through the platform hook");
             auto on = cli.Post("/api/config", R"({"autoStart":true})", "application/json");
             EXPECT(on && on->status == 200);
-            EXPECT_EQ(getAutoStart(), true);
+            EXPECT(autoStartOwner() == satellite::EntryOwner::Ours);
             auto off = cli.Post("/api/config", R"({"autoStart":false})", "application/json");
             EXPECT(off && off->status == 200);
-            EXPECT_EQ(getAutoStart(), false);
+            EXPECT(autoStartOwner() == satellite::EntryOwner::Nobody);
         }
         {
             TEST("POST /api/network/allow-public: honest ok:false on POSIX (no-op)");
@@ -1207,7 +1209,7 @@ int main() {
         }
         {
             ControllerDbAdapter dbAdapter(std::string(WEB_DIR) + "/controllers/v1", home.path,
-                                          nullptr, atomicWriteFile);
+                                          nullptr, nullptr);
             satellite::ControllerDbService controllerDb(dbAdapter, log, *g_configStore);
             EXPECT(controllerDb.load());
             satellite::test::LoopbackServer loaded;
@@ -1240,7 +1242,7 @@ int main() {
                 return DbFetchResponse{};
             };
             ControllerDbAdapter liveAdapter(std::string(WEB_DIR) + "/controllers/v1", home.path,
-                                            countingGet, atomicWriteFile);
+                                            countingGet, nullptr);
             satellite::ControllerDbService live(liveAdapter, log, *g_configStore);
             live.load();
             satellite::test::LoopbackServer liveServer;
@@ -1499,6 +1501,66 @@ int main() {
             EXPECT(toggleOff && toggleOff->status == 200);
             EXPECT_EQ(fakeGs.stopCalls, 1);
             EXPECT(!fakeGs.running);
+
+            TEST("settings that were taken over from the file reach whoever goes by them, as those "
+                 "of the page do");
+            std::vector<std::string> applied;
+            satellite::ConfigEffects taken({[&](bool on) { applied.push_back(on ? "on" : "off"); },
+                                            [&](bool on) { applied.push_back(on ? "+" : "-"); }},
+                                           {});
+            gsServices.effects = &taken;
+            const auto sessionOf = [&svc](const char* id) {
+                return svc.upsertSession(id, id, "192.168.7.12", CryptoKey{}, {}, false).ok;
+            };
+            EXPECT(sessionOf("stays") && sessionOf("is-gone"));
+            const int sessions = svc.activeSessionCount();
+            Config before = *g_configStore->current();
+            const auto now = g_configStore->update([&before](Config& cfg) {
+                PairedDevice device;
+                device.id = "stays";
+                cfg.pairedDevices.push_back(device);
+                before.pairedDevices = cfg.pairedDevices;
+                device.id = "is-gone";
+                before.pairedDevices.push_back(device);
+                cfg.gamestreamHost = true;
+                cfg.crashReporting = true;
+                return true;
+            });
+            tellOfNewSettings(gsServices, before, *now);
+            EXPECT_EQ(svc.activeSessionCount(), sessions - 1);
+            EXPECT_EQ(fakeGs.startCalls, 2);
+            EXPECT(applied == std::vector<std::string>{"+"});
+            tellOfNewSettings(gsServices, *now, *now);
+            EXPECT_EQ(svc.activeSessionCount(), sessions - 1);
+            EXPECT_EQ(fakeGs.startCalls, 2);
+            EXPECT_EQ(applied.size(), size_t{1});
+            svc.closeSessionsForDevice("stays", CLOSE_REASON_KICKED);
+        }
+
+        // ---- what has become of Satellite's own files ----------------------------------
+        {
+            TEST("GET /api/status and the status event say what has become of Satellite's own "
+                 "files");
+            satellite::test::LoopbackServer server;
+            RouteServices services{svc, pins};
+            services.fileNotices = [] {
+                return std::vector<satellite::FileNotice>{
+                    {satellite::FileTrouble::SettingsUnsaved, "/home/me/config.json"}};
+            };
+            registerAdminRoutes(server.server, services, nullptr);
+            EXPECT(server.start());
+            auto client = server.client();
+            const std::string wanted =
+                R"("files":[{"trouble":"settings-unsaved","lasts":true,"path":"/home/me/config.json"}])";
+            const auto status = client.Get("/api/status");
+            EXPECT(status && status->body.find(wanted) != std::string::npos);
+            std::string sse;
+            client.Get("/api/events", [&sse](const char* data, size_t len) {
+                sse.append(data, len);
+                return sse.find("event: connections") == std::string::npos;
+            });
+            EXPECT(sse.find(wanted) != std::string::npos);
+            EXPECT(cli.Get("/api/status")->body.find(R"("files":[])") != std::string::npos);
         }
 
         // ---- SSE endpoint presence -----------------------------------------------------

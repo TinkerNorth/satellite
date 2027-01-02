@@ -293,7 +293,10 @@ void pairInConfig(const std::vector<const Dish*>& dishes) {
         device.sharedKeyHex = dish->keyHex();
         cfg.pairedDevices.push_back(device);
     }
-    g_configStore = std::make_unique<ConfigStore>(std::move(cfg), saveConfig);
+    const auto file = std::make_shared<ConfigFile>();
+    file->load(); // or it refuses to replace what it has not read
+    g_configStore = std::make_unique<ConfigStore>(
+        std::move(cfg), [file](const Config& now) { return file->save(now); });
 }
 
 class LifecycleWatch {
@@ -821,9 +824,7 @@ class ReceiveDriver {
 
 class SettingsProbe {
   public:
-    SettingsProbe()
-        : effects_(
-              satellite::ConfigEffectSinks{[this](bool) { check(); }, [this](bool) { check(); }}) {}
+    SettingsProbe() : effects_({[this](bool) { check(); }, [this](bool) { check(); }}, {}) {}
 
     void post() {
         g_configStore->update([](Config& cfg) {
@@ -2132,7 +2133,7 @@ void runTheGameStream() {
          "with zero locks on hot threads");
     EXPECT(adapter.start(0U, true));
 
-    const auto cliId = generateSelfSignedRsa2048("LockLaw-Client");
+    const auto cliId = satellite::net::makeCertificate("LockLaw-Client");
     EXPECT(cliId.has_value());
     if (!cliId) {
         adapter.stop();

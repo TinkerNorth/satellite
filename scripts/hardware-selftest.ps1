@@ -101,8 +101,15 @@ Invoke-Step 'selftest' $Helper @('selftest', '--log', (Join-Path $LogDir 'selfte
 if (-not $SkipComposite) {
     Invoke-Step 'selftest --composite' $Helper @('selftest', '--composite', '--log', (Join-Path $LogDir 'selftest-composite.helper.log')) (Join-Path $LogDir 'selftest-composite.log')
 }
-$env:SATELLITE_TEST_REAL_DEVICES = '1' # without it the probe makes none, and skips
-Invoke-Step 'devnode probe' $Probe @() (Join-Path $LogDir 'devnode-probe.log')
+# Without it the probe makes no devices, and skips. It is the window's as well, where the next ctest
+# would make some.
+$asked = $env:SATELLITE_TEST_REAL_DEVICES
+try {
+    $env:SATELLITE_TEST_REAL_DEVICES = '1'
+    Invoke-Step 'devnode probe' $Probe @() (Join-Path $LogDir 'devnode-probe.log')
+} finally {
+    $env:SATELLITE_TEST_REAL_DEVICES = $asked
+}
 
 Write-Host ''
 Write-Host '=== Results ===' -ForegroundColor Cyan

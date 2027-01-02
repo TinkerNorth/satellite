@@ -21,6 +21,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -34,6 +36,7 @@ struct GameStreamSatelliteOptions {
     std::string bindHost = "0.0.0.0";
     std::string hostName = "Satellite";
     std::string uniqueId; // 32-hex machineId or UUID; auto-formatted if 32 hex chars
+                          // Empty -> refreshIdentity has it, or start() fails
     std::string macAddress = "00:00:00:00:00:00";
     std::string localIp = "127.0.0.1";
     bool enableMdns = true;
@@ -134,6 +137,7 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
     void plugWorkerLoop();
     void releaseAllVirtualControllers();
     void note(LogLevel level, const std::string& message) const;
+    bool fail(const std::string& why);
 
     static GameStreamHostOptions makeHostOptions(const GameStreamSatelliteOptions& options);
 
@@ -142,6 +146,8 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
     screen::IExternalMediaHost* screen_ = nullptr;
     ILogPort* log_ = nullptr;
 
+    std::mutex startStopMutex_; // one start() or stop() at a time
+    std::optional<FileNotice> logged_;
     mutable TrackedMutex stateMutex_{"gamestream.adapter"};
     mutable TrackedMutex catalogMutex_{"gamestream.catalog"};
 

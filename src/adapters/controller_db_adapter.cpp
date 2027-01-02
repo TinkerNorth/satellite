@@ -11,6 +11,7 @@
 
 using satellite::ControllerDbFiles;
 using satellite::ControllerDbManifest;
+using satellite::OwnFiles;
 
 namespace {
 
@@ -19,13 +20,16 @@ constexpr const char* CACHE_PREFIX = "controllerdb-";
 using FilePathOf =
     std::function<std::filesystem::path(const std::string&, const satellite::ManifestFile&)>;
 
-// The manifest at `manifestPath`, then every file it lists, each read by
-// `pathOf`. False when the manifest or a listed file is missing; whether the
-// bytes match is the snapshot's question.
-bool readCopy(const std::filesystem::path& manifestPath, const FilePathOf& pathOf,
-              ControllerDbFiles& out) {
-    out = ControllerDbFiles{};
-    if (!satellite::readFileBytes(manifestPath, out.manifest)) return false;
+bool isManifest(const OwnFiles::Contents& contents) {
+    ControllerDbManifest manifest;
+    return satellite::parseControllerDbManifest(contents.front(), manifest) ==
+           satellite::DbParse::Ok;
+}
+
+// Every file that `out`'s manifest lists, each read by `pathOf`. False when one
+// is missing or there is no manifest; whether the bytes match is the snapshot's
+// question.
+bool readListed(const FilePathOf& pathOf, ControllerDbFiles& out) {
     ControllerDbManifest manifest;
     if (satellite::parseControllerDbManifest(out.manifest, manifest) != satellite::DbParse::Ok) {
         return false;
@@ -69,7 +73,10 @@ ControllerDbAdapter::ControllerDbAdapter(std::filesystem::path bundledDir,
                                          std::filesystem::path cacheDir, DbHttpGet get,
                                          DbWriteFile write)
     : bundledDir_(std::move(bundledDir)), cacheDir_(std::move(cacheDir)), get_(std::move(get)),
-      write_(std::move(write)) {}
+      write_(std::move(write)),
+      cacheManifest_(
+          {{cacheDir_ / controllerDbCacheName(satellite::CONTROLLER_DB_MANIFEST), false}},
+          satellite::Keeps::NoCopy) {}
 
 DbFetchResponse ControllerDbAdapter::fetch(const std::string& url, const std::string& ifNoneMatch) {
     if (!get_) return DbFetchResponse{};
@@ -81,19 +88,19 @@ std::string ControllerDbAdapter::sha256Hex(const std::string& bytes) {
 }
 
 bool ControllerDbAdapter::readBundled(ControllerDbFiles& out) {
-    return readCopy(
-        bundledDir_ / satellite::CONTROLLER_DB_MANIFEST,
-        [this](const std::string& p, const satellite::ManifestFile&) { return bundledDir_ / p; },
-        out);
-}
-
-std::filesystem::path ControllerDbAdapter::cacheManifestPath() const {
-    return cacheDir_ / controllerDbCacheName(satellite::CONTROLLER_DB_MANIFEST);
+    out = ControllerDbFiles{};
+    return satellite::readFileBytes(bundledDir_ / satellite::CONTROLLER_DB_MANIFEST,
+                                    out.manifest) &&
+           readListed([this](const std::string& p,
+                             const satellite::ManifestFile&) { return bundledDir_ / p; },
+                      out);
 }
 
 bool ControllerDbAdapter::readCache(ControllerDbFiles& out) {
-    return readCopy(
-        cacheManifestPath(),
+    out = ControllerDbFiles{};
+    const OwnFiles::Found found = cacheManifest_.read(&isManifest);
+    if (!found.contents.empty()) out.manifest = found.contents.front();
+    return readListed(
         [this](const std::string& p, const satellite::ManifestFile& f) {
             return cacheDir_ / controllerDbCacheFileName(p, f.sha256);
         },
@@ -103,12 +110,12 @@ bool ControllerDbAdapter::readCache(ControllerDbFiles& out) {
 // Contract §6.3: each file is written under a name its SHA-256 fixes, so no
 // write touches a file the cache's manifest names, and the manifest's own
 // write-beside-and-rename is the one step that swaps the set in. A failure
-// before it leaves the previous cache whole. The previous set's files no
-// longer named are removed after the swap; one that will not go stays as an
-// unread file.
+// before it leaves the previous cache whole, and one whose manifest cannot be
+// read is left alone. The previous set's files no longer named are removed
+// after the swap; one that will not go stays as an unread file.
 bool ControllerDbAdapter::writeCache(const ControllerDbFiles& files) {
-    std::string previous;
-    const bool hadCache = satellite::readFileBytes(cacheManifestPath(), previous);
+    const OwnFiles::Found previous = cacheManifest_.read(&isManifest);
+    if (!cacheManifest_.isSettled()) return false;
     ControllerDbManifest manifest;
     if (satellite::parseControllerDbManifest(files.manifest, manifest) != satellite::DbParse::Ok) {
         return false;
@@ -120,14 +127,14 @@ bool ControllerDbAdapter::writeCache(const ControllerDbFiles& files) {
             cacheDir_ / controllerDbCacheFileName(entry.first, entry.second.sha256);
         if (!write_(path, bytes->second)) return false;
     }
-    if (!write_(cacheManifestPath(), files.manifest)) return false;
-    if (hadCache) {
+    if (!cacheManifest_.save({files.manifest})) return false;
+    if (!previous.contents.empty()) {
         std::vector<std::string> nowNames;
         nowNames.reserve(manifest.files.size());
         for (const auto& entry : manifest.files) {
             nowNames.push_back(controllerDbCacheFileName(entry.first, entry.second.sha256));
         }
-        removeUnnamed(cacheNamesOf(previous), nowNames);
+        removeUnnamed(cacheNamesOf(previous.contents.front()), nowNames);
     }
     return true;
 }

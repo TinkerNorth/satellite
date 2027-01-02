@@ -5,6 +5,7 @@
 #include "../src/adapters/controller_db_adapter.h"
 #include "../src/core/controller_db.h"
 #include "../src/net/atomic_file.h"
+#include "unreadable_file.h"
 
 #include <sodium.h>
 
@@ -124,9 +125,8 @@ static void test_cache_swap_is_atomic() {
     good.readBundled(shipped);
     EXPECT(good.writeCache(shipped));
     const ControllerDbFiles next = nextCopy(good, shipped);
-    const size_t writes = next.files.size() + 1;
 
-    for (size_t failAt = 1; failAt <= writes; failAt++) {
+    for (size_t failAt = 1; failAt <= next.files.size(); failAt++) {
         TEST("a cache write that fails at any step leaves the previous cache whole");
         FailingWriter writer;
         writer.failAt = static_cast<int>(failAt);
@@ -137,6 +137,21 @@ static void test_cache_swap_is_atomic() {
         EXPECT(back.manifest == shipped.manifest);
         EXPECT(back.files == shipped.files);
     }
+
+    TEST("a cache whose manifest cannot be read is left whole, and nothing is written beside it");
+    const std::filesystem::path manifest = dir.path / controllerDbCacheName("manifest.json");
+    {
+        const satellite::test::Unreadable held(manifest);
+        FailingWriter writer;
+        ControllerDbAdapter other(bundledDir(), dir.path, nullptr, std::ref(writer));
+        ControllerDbFiles none;
+        EXPECT(!other.readCache(none));
+        EXPECT(!other.writeCache(next));
+        EXPECT_EQ(writer.calls, 0);
+    }
+    ControllerDbFiles kept;
+    EXPECT(good.readCache(kept) && kept.manifest == shipped.manifest &&
+           kept.files == shipped.files);
 
     TEST("a cache write that succeeds swaps the whole set in");
     EXPECT(good.writeCache(next));
@@ -154,6 +169,24 @@ static void test_cache_swap_is_atomic() {
     EXPECT(std::filesystem::exists(dir.path / keptEn));
 }
 
+static void test_damaged_manifest() {
+    TEST("a manifest that is damaged is kept aside, and the next copy takes its place");
+    TempDir dir;
+    ControllerDbAdapter a(bundledDir(), dir.path, nullptr, writeBesideAndRename);
+    ControllerDbFiles shipped;
+    a.readBundled(shipped);
+    EXPECT(a.writeCache(shipped));
+    const std::filesystem::path manifest = dir.path / controllerDbCacheName("manifest.json");
+    std::filesystem::resize_file(manifest, 20);
+    ControllerDbFiles back;
+    EXPECT(!a.readCache(back));
+    std::filesystem::path aside = manifest;
+    aside += ".damaged-1";
+    EXPECT_EQ(std::filesystem::file_size(aside), std::uintmax_t{20});
+    EXPECT(a.writeCache(shipped));
+    EXPECT(a.readCache(back) && back.manifest == shipped.manifest);
+}
+
 static void test_fetch_without_transport() {
     TEST("with no HTTP GET wired, a fetch fails rather than pretending");
     ControllerDbAdapter a(bundledDir(), "", nullptr, nullptr);
@@ -164,10 +197,12 @@ static void test_fetch_without_transport() {
 int main() {
     return satellite::test::runMain("controller_db_adapter", []() -> int {
         if (sodium_init() < 0) return 1;
+        satellite::test::beNobodySpecial();
         test_sha256();
         test_bundled_copy_matches_its_manifest();
         test_cache_round_trip();
         test_cache_swap_is_atomic();
+        test_damaged_manifest();
         test_fetch_without_transport();
         return 0;
     });

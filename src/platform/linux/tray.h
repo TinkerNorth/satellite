@@ -4,17 +4,14 @@
 
 #include <string>
 
-class SessionService;
-class UpdateService;
-namespace satellite::screen {
-class ScreenService;
+namespace satellite::app {
+class RuntimeHost;
 }
 
 // True if the tray icon was created and the GTK loop is usable; false on
 // headless/non-tray builds, where the caller runs a sigwait loop instead.
-// The services back the menu items and must outlive the GTK loop.
-bool addTrayIcon(UpdateService& updates, SessionService& sessions,
-                 satellite::screen::ScreenService& screen);
+// The runtime's services back the menu items and must outlive the GTK loop.
+bool addTrayIcon(satellite::app::RuntimeHost& runtime);
 void removeTrayIcon();
 void requestTrayRefresh();
 void notifyPairRequestLinux(const std::string& deviceId);

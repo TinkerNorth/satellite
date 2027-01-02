@@ -113,10 +113,12 @@ static void logPrivateFiles(const std::vector<PrivateFileReport>& reports) {
     }
 }
 
-static Config loadConfigSeedingAutostart() {
-    Config cfg = loadConfig();
-    cfg.autoStart = getAutoStart();
-    return cfg;
+// The settings, with what was chosen outside of them: whether Satellite starts at login, which the
+// entry for it says.
+static LoadedConfig loadSettings(ConfigFile& file) {
+    LoadedConfig found = file.load();
+    found.config.autoStart = satellite::startsAtLogin(found.config.autoStart, autoStartOwner());
+    return found;
 }
 
 // Inside an .app bundle the binary lives at Contents/MacOS/; the web UI is
@@ -132,12 +134,11 @@ static std::string resolveWebDir() {
 
 // The AppKit run loop on the main thread, as an accessory (no Dock icon), until
 // applicationShouldTerminate: has flipped the flags.
-static void runApp(SatelliteAppDelegate* delegate, UpdateService& updates, SessionService& sessions,
-                   satellite::screen::ScreenService& screen) {
+static void runApp(SatelliteAppDelegate* delegate, satellite::app::RuntimeHost& runtime) {
     NSApplication* app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [app setDelegate:delegate];
-    addTrayIcon(updates, sessions, screen);
+    addTrayIcon(runtime);
     setPairRequestListener(notifyPairRequestMac);
     setPairChangeListener(requestTrayRefresh);
     [app run];
@@ -152,8 +153,11 @@ static int runSatellite() {
         LogAdapter logAdapter;
         const std::vector<PrivateFileReport> privateFiles =
             narrowPrivateFiles(configFolder().string());
-        g_configStore =
-            std::make_unique<ConfigStore>(loadConfigSeedingAutostart(), saveConfig, &logAdapter);
+        ConfigFile configFile;
+        g_configStore = std::make_unique<ConfigStore>(
+            [&configFile] { return loadSettings(configFile); },
+            [&configFile](const Config& cfg) { return configFile.save(cfg); }, &logAdapter);
+        repairAutoStart(g_configStore->current()->autoStart);
 
         crash::init(g_configStore->current()->crashReporting, (configFolder() / "sentry").string());
         lifecycle::startFileLogger(lifecycle::logDir());
@@ -188,7 +192,7 @@ static int runSatellite() {
         runtime.start();
         SatelliteAppDelegate* delegate =
             [[SatelliteAppDelegate alloc] initWithServers:&runtime.httpServers()];
-        runApp(delegate, runtime.updates(), runtime.sessions(), runtime.screen());
+        runApp(delegate, runtime);
 
         // applicationShouldTerminate: has already flipped the flags; shutdown()
         // defensively wakes any remaining worker before joining & stopping.

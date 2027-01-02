@@ -295,7 +295,7 @@ set(SATELLITE_NET_SOURCES
     src/net/admin_json.cpp
     ${SATELLITE_ROUTES_CLIENT_SOURCES}
     ${SATELLITE_SCREEN_JSON_SOURCES}
-    src/net/tls.cpp
+    src/net/config_io.cpp
     src/net/machine_id.cpp
     src/net/pairing.cpp
     src/net/pairing_keys.cpp
@@ -327,6 +327,7 @@ set(SATELLITE_SCREEN_SERVICE_SOURCES
 set(SATELLITE_APP_SOURCES
     src/app/audio_settings.cpp
     src/app/cast_media_bridge.cpp
+    src/app/patient_start.cpp
     src/app/runtime_host.cpp
     src/app/screen_host.cpp
     ${SATELLITE_SCREEN_SERVICE_SOURCES}
@@ -427,6 +428,7 @@ endif()
 add_library(satellite_platform_sys STATIC
     ${SATELLITE_PLATFORM_SYS_SOURCES}
     src/net/atomic_file.cpp
+    src/net/own_files.cpp
 )
 target_include_directories(satellite_platform_sys PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(WIN32)
@@ -445,7 +447,6 @@ set(SATELLITE_WIN_SOURCES
     src/platform/windows/main.cpp
     src/platform/windows/globals.cpp
     src/platform/windows/config.cpp
-    src/core/config_io.cpp
     src/platform/windows/tray.cpp
     src/platform/windows/tray_icon.cpp
     src/platform/windows/toast.cpp
@@ -480,7 +481,6 @@ set(SATELLITE_MAC_SOURCES
     src/platform/macos/login_item.mm
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
-    src/core/config_io.cpp
     src/platform/macos/tray.mm
     src/platform/macos/gamepad_backend.cpp
     src/platform/macos/mac_hid_gamepad_adapter.cpp
@@ -532,9 +532,9 @@ set(SATELLITE_LINUX_SOURCES
     src/platform/linux/main.cpp
     src/platform/linux/globals.cpp
     src/platform/linux/config.cpp
+    src/platform/linux/autostart_entry.cpp
     src/platform/posix/config_posix.cpp
     src/platform/posix/file_log.cpp
-    src/core/config_io.cpp
     src/platform/linux/gamepad_backend.cpp
     src/platform/linux/gamepad_adapter.cpp
     src/platform/linux/linux_session_watcher.cpp
@@ -1610,7 +1610,7 @@ endfunction()
 set(SATELLITE_TEST_SHARED_SOURCES
     ${SATELLITE_CORE_SOURCES}
     ${SATELLITE_SCREEN_CORE_SOURCES}
-    src/core/config_io.cpp
+    src/net/config_io.cpp
     src/net/pairing.cpp
     src/adapters/crash_adapter.cpp
     src/platform/windows/hidmaestro_wire.cpp
@@ -1767,6 +1767,10 @@ satellite_add_pure_test(test_screen_sign tests/test_screen_sign.cpp)
 target_compile_definitions(test_screen_sign PRIVATE
     WEB_LANG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web/lang"
 )
+satellite_add_pure_test(test_file_notice tests/test_file_notice.cpp)
+target_compile_definitions(test_file_notice PRIVATE
+    WEB_LANG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web/lang"
+)
 satellite_add_pure_test(test_media_wire tests/test_media_wire.cpp)
 satellite_add_pure_test(test_audio_mix_matrix tests/test_audio_mix_matrix.cpp)
 # The sender's decisions against a viewer that follows the contract, over a
@@ -1793,6 +1797,10 @@ else()
     target_sources(test_linux_pixel_convert PRIVATE src/platform/linux/screen/linux_pixel_convert.cpp)
 endif()
 satellite_add_pure_test(test_atomic_file tests/test_atomic_file.cpp)
+satellite_add_pure_test(test_autostart_policy tests/test_autostart_policy.cpp)
+satellite_add_pure_test(test_own_file_policy tests/test_own_file_policy.cpp)
+satellite_add_pure_test(test_own_files tests/test_own_files.cpp)
+satellite_add_pure_test(test_patient_start tests/test_patient_start.cpp src/app/patient_start.cpp)
 satellite_add_pure_test(test_proven_address tests/test_proven_address.cpp)
 satellite_add_pure_test(test_frame_pace tests/test_frame_pace.cpp)
 satellite_add_pure_test(test_picture_link tests/test_picture_link.cpp)
@@ -1809,6 +1817,7 @@ satellite_add_pure_test(test_vdisplay_mode_policy tests/test_vdisplay_mode_polic
 satellite_add_pure_test(test_vdisplay_wire tests/test_vdisplay_wire.cpp)
 satellite_add_pure_test(test_vdisplay_recovery tests/test_vdisplay_recovery.cpp)
 satellite_add_pure_test(test_display_topology_journal tests/test_display_topology_journal.cpp)
+satellite_add_pure_test(test_journal_file tests/test_journal_file.cpp)
 satellite_add_pure_test(test_linux_vdisplay_policy tests/test_linux_vdisplay_policy.cpp)
 satellite_add_pure_test(test_mac_vdisplay_policy tests/test_mac_vdisplay_policy.cpp)
 satellite_add_pure_test(test_win_bitstream tests/test_win_bitstream.cpp)
@@ -2171,7 +2180,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/adapters/screen/gf_kernel.cpp
             src/app/audio_settings.cpp
             src/app/screen_settings.cpp
-            src/core/config_io.cpp
+            src/net/config_io.cpp
             src/net/media_crypto.cpp
             src/net/pairing.cpp
             src/net/pairing_service.cpp
@@ -2288,7 +2297,7 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/adapters/screen/gf_kernel.cpp
             src/app/audio_settings.cpp
             src/app/screen_settings.cpp
-            src/core/config_io.cpp
+            src/net/config_io.cpp
             src/net/media_crypto.cpp
             src/net/pairing.cpp
             src/net/pairing_service.cpp
@@ -2462,7 +2471,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(SATELLITE_ROUTE_TEST_COMMON_SOURCES
         # Beside the platform's configPath(), which it asks for: a linker goes through this
         # archive once, and through the shared one after it.
-        src/core/config_io.cpp
+        src/net/config_io.cpp
         src/net/routes_common.cpp
         src/net/event_stream.cpp
         src/net/admin_json.cpp
@@ -2488,6 +2497,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     else()
         set(SATELLITE_ROUTE_TEST_PLATFORM_SOURCES
             src/platform/linux/config.cpp
+            src/platform/linux/autostart_entry.cpp
             src/platform/posix/config_posix.cpp
             src/platform/linux/globals.cpp
             src/platform/linux/gamepad_backend.cpp
@@ -2670,6 +2680,7 @@ if(SATELLITE_NODE)
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/client.test.mjs
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/models.test.mjs
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/boot_and_lifecycle.test.mjs
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/file_notices.test.mjs
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/web/web_hygiene.test.mjs)
 endif()
 
@@ -2723,6 +2734,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
     target_link_libraries(test_linux_platform PRIVATE Threads::Threads)
     add_test(NAME linux_platform COMMAND test_linux_platform)
+    satellite_add_settings_test(test_autostart_entry)
 
     # Linux screen runtime suite: runtime dlopen loader, D-Bus sender sanitizer,
     # graceful headless probing of picture/sound/apps/keep-awake ports (zero
@@ -3513,6 +3525,7 @@ if(TARGET satellite)
         src/gamestream/gs_audio_sender.cpp
         src/gamestream/gs_control_server.cpp
         src/gamestream/gs_host.cpp
+        src/net/tls.cpp
     )
     add_library(satellite_gamestream STATIC ${SATELLITE_GAMESTREAM_SOURCES})
     target_link_libraries(satellite_gamestream PUBLIC satellite_platform_sys)
@@ -3558,6 +3571,7 @@ if(TARGET satellite)
     endif()
 
     foreach(gs_test IN ITEMS
+        test_gamestream_trust_store
         test_gamestream_pairing
         test_gamestream_http
         test_gamestream_rtsp

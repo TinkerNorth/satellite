@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <utility>
 
 namespace satellite::gamestream {
 namespace {
@@ -280,8 +281,7 @@ std::string formatMachineIdAsUuid(std::string_view raw) {
         uuid.append(raw.substr(20, 12));
         return uuid;
     }
-    if (!raw.empty()) { return std::string(raw); }
-    return "00000000-0000-0000-0000-000000000001";
+    return std::string(raw);
 }
 
 GameStreamHostOptions
@@ -387,7 +387,19 @@ HostIdentity GameStreamSatelliteAdapter::buildLiveIdentity(uint16_t httpPort,
     return id;
 }
 
+// Said in the log once, however often it is tried.
+bool GameStreamSatelliteAdapter::fail(const std::string& why) {
+    {
+        std::lock_guard<TrackedMutex> lock(stateMutex_);
+        if (lastError_ == why) { return false; }
+        lastError_ = why;
+    }
+    note(LogLevel::ERR, why);
+    return false;
+}
+
 bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefresh) {
+    const std::lock_guard<std::mutex> starting(startStopMutex_);
     const uint16_t targetHttp =
         options_.useEphemeralPortsForTest ? 0U : (httpPort != 0U ? httpPort : DEFAULT_HTTP_PORT);
     // Probe screen overview & refresh network identity outside stateMutex_ to avoid lock nesting.
@@ -406,26 +418,18 @@ bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefres
     if (portsChanged) { host_.setEnabled(false); }
     host_.updateHostIdentity(id);
 
-    if (!host_.start()) {
-        const std::string err = "failed to initialize GameStream trust store";
-        {
-            std::lock_guard<TrackedMutex> lock(stateMutex_);
-            lastError_ = err;
-        }
-        note(LogLevel::ERR, err);
-        return false;
+    // Without its id or its certificate, every client would take this PC for another one.
+    if (id.uniqueId.empty() || !host_.start()) {
+        return fail("GameStream's certificate or its pairings cannot be read");
+    }
+    if (const auto before = std::exchange(logged_, host_.trustStore().notice());
+        logged_ && logged_ != before) {
+        note(LogLevel::WARN, logLineOf(*logged_));
     }
 
     startPlugWorker();
     if (!host_.setEnabled(true)) {
-        const std::string err =
-            "failed to bind GameStream listeners on port " + std::to_string(targetHttp);
-        {
-            std::lock_guard<TrackedMutex> lock(stateMutex_);
-            lastError_ = err;
-        }
-        note(LogLevel::ERR, err);
-        return false;
+        return fail("failed to bind GameStream listeners on port " + std::to_string(targetHttp));
     }
 
     {
@@ -439,6 +443,7 @@ bool GameStreamSatelliteAdapter::start(uint16_t httpPort, bool allowDoubleRefres
 }
 
 void GameStreamSatelliteAdapter::stop() {
+    const std::lock_guard<std::mutex> stopping(startStopMutex_);
     const bool wasRunning = host_.isEnabled();
     // Perform all host/media teardown and thread joins strictly outside stateMutex_.
     // Stopping the host first joins HTTP/HTTPS/RTSP threads and tears down any

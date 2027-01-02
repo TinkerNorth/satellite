@@ -15,3 +15,6 @@ class Server;
 // null where there is none.
 void registerAdminRoutes(httplib::Server& server, const RouteServices& services,
                          const httplib::Server* clientApi);
+
+// Tells all that goes by the settings that they are not `before` any more.
+void tellOfNewSettings(const RouteServices& services, const Config& before, const Config& now);

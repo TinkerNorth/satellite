@@ -181,9 +181,9 @@ PairReply GameStreamPairing::handleGetServerCert(std::string_view clientIp,
         reply.status = PairStatus::InvalidRequest;
         return reply;
     }
-    const auto clientFp = certFingerprintSha256Hex(clientCertPem);
+    const std::string clientFp = net::certSha256Hex(clientCertPem);
     const auto clientSig = certSignatureBytes(clientCertPem);
-    if (!clientFp || !clientSig) {
+    if (clientFp.empty() || !clientSig) {
         reply.status = PairStatus::CryptoFailed;
         return reply;
     }
@@ -199,7 +199,7 @@ PairReply GameStreamPairing::handleGetServerCert(std::string_view clientIp,
     session.clientIp = std::string(clientIp);
     session.clientName = clientName.empty() ? "Moonlight Client" : std::string(clientName);
     session.clientCertPem = std::move(clientCertPem);
-    session.clientCertFingerprint = *clientFp;
+    session.clientCertFingerprint = clientFp;
     session.clientCertSig = *clientSig;
     std::memcpy(session.salt.data(), saltBytes->data(), 16U);
     session.aesKey = derivePairingKey(session.salt, activePin_);

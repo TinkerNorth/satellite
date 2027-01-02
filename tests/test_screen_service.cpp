@@ -49,6 +49,8 @@ std::string menuOf(const TrayScreen& tray) {
     return out + "[" + tray.stopItem() + "]";
 }
 
+std::vector<satellite::FileNotice> noFileNotices() { return {}; }
+
 std::string posted(TrayScreen& tray) {
     std::string out;
     for (const satellite::tray::ScreenNotice& notice : tray.refresh()) out += notice.text + ";";
@@ -318,7 +320,7 @@ void testNothingToShow() {
     EXPECT_EQ(told(screen.check()), std::string("capture: notOnThisSystem"));
 
     TEST("and its tray's switch is off and cannot be turned on, whatever the settings say");
-    TrayScreen tray(screen, {});
+    TrayScreen tray(screen, {}, noFileNotices);
     EXPECT_EQ(posted(tray), std::string());
     EXPECT(!tray.switchWorks() && !tray.switchOn());
     EXPECT_EQ(menuOf(tray), std::string("[]"));
@@ -530,7 +532,8 @@ void testTheTray() {
         told++;
     });
     addTv(host);
-    TrayScreen tray(host.screen, {});
+    std::vector<satellite::FileNotice> files;
+    TrayScreen tray(host.screen, {}, [&files] { return files; });
     EXPECT_EQ(posted(tray), std::string());
     EXPECT_EQ(menuOf(tray), std::string("[]"));
     ScreenDevice phone(host, "a");
@@ -549,6 +552,19 @@ void testTheTray() {
     EXPECT_EQ(posted(tray), std::string("Phone b is playing this PC's sound;"));
     EXPECT_EQ(menuOf(tray), std::string("Screen on Phone a | Sound on Phone b | "
                                         "[Stop showing the screen]"));
+
+    TEST("a file of Satellite's own that cannot be read: said once, and above it all until it can");
+    files = {{satellite::FileTrouble::CertificateUnread, "server-key.pem"}};
+    EXPECT_EQ(posted(tray), satellite::rowOf(files[0].trouble).english + std::string(";"));
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT(tray.isFileUnread());
+    EXPECT_EQ(tray.rows().front(), std::string("Satellite cannot read its own files"));
+    EXPECT_EQ(tray.rows().size(), size_t{3});
+    EXPECT_EQ(tray.tooltipRows().front(), tray.rows().front());
+    files.clear();
+    EXPECT_EQ(posted(tray), std::string());
+    EXPECT(!tray.isFileUnread());
+    EXPECT_EQ(tray.rows().size(), size_t{2});
 
     TEST("the one item ends both, everywhere, and says nothing of it");
     EXPECT(phone.sees() && tablet.hears());
@@ -1158,7 +1174,7 @@ void testD95CapabilitiesTelemetryAndBlankingConfirm() {
 
     // Explicit restorePhysicalDisplays cancels any pending confirmation and returns overview.
     host.screen.beginBlankMonitorsConfirmation();
-    TrayScreen tray(host.screen, {});
+    TrayScreen tray(host.screen, {}, noFileNotices);
     static_cast<void>(tray.refresh());
     EXPECT_EQ(tray.restoreDisplaysItem(), std::string("Restore physical displays"));
     tray.restorePhysicalDisplays();

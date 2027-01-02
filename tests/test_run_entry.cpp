@@ -16,8 +16,7 @@
 
 namespace {
 
-using lifecycle::reconcileAutoStart;
-using lifecycle::runEntryNeedsWrite;
+using satellite::EntryOwner;
 
 constexpr const wchar_t* RUN_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr LSTATUS DONE = ERROR_SUCCESS;
@@ -53,82 +52,110 @@ std::wstring otherExe() {
 }
 
 void testSwitch() {
-    TEST("getAutoStart: off where there is no entry, and switching it off changes nothing");
-    EXPECT(!getAutoStart());
+    TEST("nobody's where there is none, and switching it off changes nothing");
+    EXPECT(autoStartOwner() == EntryOwner::Nobody);
     setAutoStart(false);
-    EXPECT(!getAutoStart());
+    EXPECT(autoStartOwner() == EntryOwner::Nobody);
 
-    TEST(
-        "setAutoStart(true): the entry is this program's path in quotes, however often it is said");
+    TEST("switched on, it is this program's path in quotes, however often it is said");
     setAutoStart(true);
     expectEntry(inQuotes(self()));
     setAutoStart(true);
     expectEntry(inQuotes(self()));
-    EXPECT(getAutoStart());
+    EXPECT(autoStartOwner() == EntryOwner::Ours);
 
-    TEST("setAutoStart(false): the entry is gone");
+    TEST("switched off, it is gone");
     setAutoStart(false);
     expectEntry(L"");
-    EXPECT(!getAutoStart());
+    EXPECT(autoStartOwner() == EntryOwner::Nobody);
 }
 
-void testWhoseEntry() {
+void testOurs() {
     std::wstring shouted = self();
     std::ranges::transform(shouted, shouted.begin(), &::towupper);
 
-    TEST("getAutoStart: on for this program, without quotes, in other cases, or with an odd byte");
-    for (const std::wstring& mine : {self(), inQuotes(self()), shouted, inQuotes(shouted)}) {
+    TEST("ours in quotes, in other cases, or with an odd byte");
+    for (const std::wstring& mine : {inQuotes(self()), inQuotes(shouted)}) {
         leaveEntry(mine);
-        EXPECT(getAutoStart());
+        EXPECT(autoStartOwner() == EntryOwner::Ours);
     }
     leaveEntry(inQuotes(self()), 1);
-    EXPECT(getAutoStart());
+    EXPECT(autoStartOwner() == EntryOwner::Ours);
 
-    TEST("getAutoStart: off for another program");
-    leaveEntry(inQuotes(otherExe()));
-    EXPECT(!getAutoStart());
+    TEST("and so without quotes, which a start puts around it");
+    for (const std::wstring& mine : {self(), shouted}) {
+        leaveEntry(mine);
+        EXPECT(autoStartOwner() == EntryOwner::OursOldForm);
+        repairAutoStart(false);
+        expectEntry(inQuotes(self()));
+    }
 }
 
-void testReconcile() {
-    TEST("reconcileAutoStart: a missing entry is written");
-    setAutoStart(false);
-    reconcileAutoStart(true);
-    expectEntry(inQuotes(self()));
-
-    TEST("reconcileAutoStart: this program's own is put in quotes");
-    leaveEntry(self());
-    reconcileAutoStart(true);
-    expectEntry(inQuotes(self()));
-
-    TEST("reconcileAutoStart: another program that is there keeps it, an odd byte or not");
+void testAnothers() {
     for (const size_t more : {size_t{0}, size_t{1}}) {
+        TEST("that of another program that is there is left alone until the person asks");
         leaveEntry(inQuotes(otherExe()), more);
-        reconcileAutoStart(true);
+        EXPECT(autoStartOwner() == EntryOwner::Another);
+        repairAutoStart(true);
+        repairAutoStart(false);
+        setAutoStart(false);
         expectEntry(inQuotes(otherExe()));
+        setAutoStart(true);
+        expectEntry(inQuotes(self()));
     }
 
-    TEST("reconcileAutoStart: one whose program is gone is written anew");
-    leaveEntry(inQuotes((satellite::test::ownFolder() / "gone" / "satellite.exe").wstring()));
-    reconcileAutoStart(true);
+    TEST("nobody can say whose a command is that is no program alone");
+    const std::wstring theirs = L"\"C:\\gone\\satellite.exe\" /min";
+    leaveEntry(theirs);
+    EXPECT(autoStartOwner() == EntryOwner::Another);
+    repairAutoStart(true);
+    setAutoStart(false);
+    expectEntry(theirs);
+}
+
+void testGone() {
+    TEST("that of a program that is gone is taken over at a start, if the setting is on");
+    const std::wstring gone =
+        inQuotes((satellite::test::ownFolder() / "gone" / "satellite.exe").wstring());
+    leaveEntry(gone);
+    EXPECT(autoStartOwner() == EntryOwner::Gone);
+    repairAutoStart(false);
+    expectEntry(gone);
+    repairAutoStart(true);
     expectEntry(inQuotes(self()));
 
-    TEST("reconcileAutoStart: with the setting off nothing is written, and nothing is taken away");
-    reconcileAutoStart(false);
-    expectEntry(inQuotes(self()));
+    TEST("a start makes none where there is none, whatever the setting");
     setAutoStart(false);
-    reconcileAutoStart(false);
+    repairAutoStart(true);
+    repairAutoStart(false);
     expectEntry(L"");
 }
 
 void testRule() {
     const std::wstring exe = L"C:\\a\\satellite.exe";
-    TEST("runEntryNeedsWrite: where there is none, for this program's, and where the target is "
-         "gone");
-    EXPECT(runEntryNeedsWrite(L"", exe, false));
-    EXPECT(runEntryNeedsWrite(L"\"C:\\A\\SATELLITE.EXE\"", exe, true));
-    EXPECT(runEntryNeedsWrite(exe, exe, true));
-    EXPECT(runEntryNeedsWrite(L"\"C:\\gone\\satellite.exe\"", exe, false));
-    EXPECT(!runEntryNeedsWrite(L"\"C:\\other\\satellite.exe\"", exe, true));
+    const struct {
+        const wchar_t* entry;
+        bool isThere;
+        EntryOwner owner;
+    } cases[] = {
+        {L"", false, EntryOwner::Nobody},
+        {L"\"C:\\a\\satellite.exe\"", true, EntryOwner::Ours},
+        {L"\"C:\\A\\SATELLITE.EXE\"", true, EntryOwner::Ours},
+        {L"C:\\a\\satellite.exe", true, EntryOwner::OursOldForm},
+        {L"\"C:\\b\\satellite.exe\"", true, EntryOwner::Another},
+        {L"\"C:\\b\\satellite.exe\"", false, EntryOwner::Gone},
+        {L"C:\\b c\\satellite.exe", false, EntryOwner::Gone},
+        {L"\"C:\\b\\satellite.exe\" /min", false, EntryOwner::Another},
+        {L"C:\\b\\satellite.exe /min", false, EntryOwner::Another},
+        {L".exe", false, EntryOwner::Another},
+    };
+    for (const auto& is : cases) {
+        TEST("ownerOfRunEntry: " + satellite::win::wideToUtf8(is.entry) +
+             (is.isThere ? ", which is there" : ""));
+        EXPECT(lifecycle::ownerOfRunEntry(is.entry, exe, is.isThere) == is.owner);
+    }
+    TEST("ownerOfRunEntry: nothing is ours where Windows does not say where we are");
+    EXPECT(lifecycle::ownerOfRunEntry(L"\"\"", L"", true) == EntryOwner::Another);
 
     TEST("stripQuotes: only a matched pair comes off");
     EXPECT(lifecycle::stripQuotes(L"\"x\"") == L"x");
@@ -159,14 +186,13 @@ void testPathOfAnyLength() {
         EXPECT(self() == deepPath);
         setAutoStart(true);
         expectEntry(inQuotes(deepPath));
-        EXPECT(getAutoStart());
+        EXPECT(autoStartOwner() == EntryOwner::Ours);
     }
     TEST("ownExePath: nothing where Windows does not say, and then no entry is written");
+    setAutoStart(false);
     deepPath.clear();
     EXPECT(self().empty());
-    setAutoStart(false);
     setAutoStart(true);
-    reconcileAutoStart(true);
     expectEntry(L"");
     replaceImport(L"kernel32.dll", "GetModuleFileNameW", real);
 }
@@ -176,8 +202,9 @@ void testPathOfAnyLength() {
 int main() {
     return satellite::test::runMain("test_run_entry", []() -> int {
         testSwitch();
-        testWhoseEntry();
-        testReconcile();
+        testOurs();
+        testAnothers();
+        testGone();
         testRule();
         testPathOfAnyLength();
         return 0;

@@ -1081,6 +1081,11 @@ textarea.form-input {
 
 .dash-notice.show { display: flex; }
 
+.dash-notice-warn {
+  background: var(--dish-warning-fill);
+  border-color: var(--dish-warning-outline);
+}
+
 .dash-notice a {
   color: inherit;
   font-weight: 600;
@@ -1091,6 +1096,13 @@ textarea.form-input {
   min-width: 0;
   font-family: var(--font-sans);
   font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.dash-notice-path {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-family: var(--font-mono);
   overflow-wrap: anywhere;
 }
 

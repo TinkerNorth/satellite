@@ -41,6 +41,7 @@ struct TrayStatusInput {
     std::vector<std::string> screenRows; // core/screen_sign.h's tooltipRows
     size_t pendingPairRequests = 0;
     bool updateReady = false;
+    bool isFileUnread = false; // one of Satellite's own
     // Active screen / sound viewing device names for the tray sign and Linux
     // tray-less resident notification / Background portal status (D-93).
     std::string screenDevice;
@@ -54,7 +55,7 @@ inline bool trayHasDistinctSound(const TrayStatusInput& in) {
 }
 
 inline bool trayNeedsAttention(const TrayStatusInput& in) {
-    return in.pendingPairRequests > 0 || in.updateReady;
+    return in.pendingPairRequests > 0 || in.updateReady || in.isFileUnread;
 }
 
 // Menu item label that stops screen and sound everywhere (D-93, Windows & Linux).

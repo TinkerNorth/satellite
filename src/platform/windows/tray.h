@@ -7,10 +7,14 @@
 
 class SessionService;
 class UpdateService;
+namespace satellite {
+class ConfigEffects;
+}
 
 struct TrayServices {
     UpdateService& updates;
     SessionService& sessions;
+    satellite::ConfigEffects& effects;
     satellite::tray::TrayScreen& screen;
 };
 

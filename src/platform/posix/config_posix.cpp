@@ -2,7 +2,6 @@
 #include "config.h"
 
 #include "config_posix.h"
-#include "net/atomic_file.h"
 
 #include <fcntl.h>
 #include <pwd.h>
@@ -44,12 +43,18 @@ bool makeOwnerDirs(const std::string& dir) {
 
 static constexpr const char* PRIVATE_FILES[] = {
     "config.json",
+    "config.json.bak",
     "config.json.tmp",
     "server-key.pem",
+    "server-key.pem.bak",
     "gamestream/gamestream-server-key.pem",
+    "gamestream/gamestream-server-key.pem.bak",
     "gamestream/gamestream_paired.json",
+    "gamestream/gamestream_paired.json.bak",
     "gamestream-server-key.pem",
+    "gamestream-server-key.pem.bak",
     "gamestream_paired.json",
+    "gamestream_paired.json.bak",
 };
 static constexpr mode_t OTHERS_BITS = S_IRWXG | S_IRWXO;
 
@@ -119,10 +124,6 @@ std::string privateFileLogLine(const PrivateFileReport& report) {
                "); other accounts on this computer may still read it";
     }
     return {};
-}
-
-bool atomicWriteFile(const std::string& path, const std::string& bytes) {
-    return satellite::atomicWriteFilePath(std::filesystem::path(path), bytes, true);
 }
 
 std::string getCurrentDate() {

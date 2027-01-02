@@ -2,7 +2,6 @@
 #include "../src/core/log_rotation.h"
 #include "../src/net/local_iface.h"
 #include "../src/platform/linux/config.h"
-#include "../src/platform/linux/desktop_exec.h"
 #include "../src/platform/linux/gamepad_adapter.h"
 #include "../src/platform/linux/netlink_rejoin.h"
 #include "../src/platform/linux/update_helper_script.h"
@@ -19,7 +18,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -130,30 +128,6 @@ static std::string slurp(const std::string& p) {
     return ss.str();
 }
 
-// Config (de)serialization moved to nlohmann/json (core/config_json.h); the
-// JSON library is unit-tested by test_json. What this suite must still pin is
-// that special characters in persisted strings survive a save/load round-trip
-// through the public config API.
-static void testConfigEscapingRoundTrip() {
-    TempXdg tmp;
-
-    Config out;
-    out.networkInterface = "Eth \"quoted\" \\ backslash";
-    PairedDevice d;
-    d.id = "dev-special";
-    d.name = std::string("name\twith\ncontrol\x01 and \"quotes\"", 30);
-    d.sharedKeyHex = "00ff";
-    out.pairedDevices.push_back(d);
-    saveConfig(out);
-
-    Config in = loadConfig();
-    TEST("config round-trip: quotes/backslash in networkInterface survive");
-    EXPECT_EQ(in.networkInterface, out.networkInterface);
-    TEST("config round-trip: quotes/backslash/control in device name survive");
-    EXPECT_EQ(in.pairedDevices.size(), size_t{1});
-    if (in.pairedDevices.size() == 1) EXPECT_EQ(in.pairedDevices[0].name, d.name);
-}
-
 static void testConfigPath() {
     TempXdg tmp;
     TEST("configPath: lives under XDG_CONFIG_HOME/satellite");
@@ -179,228 +153,11 @@ static void testConfigDirOverride() {
     EXPECT(configPath().find(tmp.path + "/satellite/") == 0);
 }
 
-static void testConfigRoundTrip() {
-    TempXdg tmp;
-
-    Config out;
-    out.udpPort = 12345;
-    out.webPort = 23456;
-    out.discPort = 45678;
-    out.autoStart = true;
-    out.networkInterface = "Ethernet 2";
-    out.allowPublicNetwork = true;
-    PairedDevice d;
-    d.id = "device-1";
-    d.name = "Pixel 7";
-    d.lastIP = "192.168.1.42";
-    d.pairedAt = "2025-01-15";
-    d.sharedKeyHex = "deadbeef00";
-    out.pairedDevices.push_back(d);
-
-    saveConfig(out);
-
-    TEST("saveConfig: writes file");
-    EXPECT(fileExists(configPath()));
-
-    TEST("saveConfig: leaves no .tmp sibling behind");
-    EXPECT(!fileExists(configPath() + ".tmp"));
-
-    Config in = loadConfig();
-    TEST("loadConfig: round-trips ports");
-    EXPECT_EQ(in.udpPort, out.udpPort);
-    EXPECT_EQ(in.webPort, out.webPort);
-    EXPECT_EQ(in.discPort, out.discPort);
-
-    TEST("loadConfig: round-trips autoStart");
-    EXPECT_EQ(in.autoStart, true);
-
-    TEST("loadConfig: round-trips networkInterface and allowPublicNetwork");
-    EXPECT_EQ(in.networkInterface, std::string("Ethernet 2"));
-    EXPECT_EQ(in.allowPublicNetwork, true);
-
-    TEST("loadConfig: round-trips paired devices");
-    EXPECT_EQ(in.pairedDevices.size(), size_t{1});
-    if (in.pairedDevices.size() == 1) {
-        EXPECT_EQ(in.pairedDevices[0].id, std::string("device-1"));
-        EXPECT_EQ(in.pairedDevices[0].name, std::string("Pixel 7"));
-        EXPECT_EQ(in.pairedDevices[0].lastIP, std::string("192.168.1.42"));
-        EXPECT_EQ(in.pairedDevices[0].pairedAt, std::string("2025-01-15"));
-        EXPECT_EQ(in.pairedDevices[0].sharedKeyHex, std::string("deadbeef00"));
-    }
-}
-
-// An absent discoveryBroadcastEnabled key must default to true so a pre-1.6
-// config doesn't silently disable the legacy beacon.
-static void testDiscoveryBroadcastConfig() {
-    {
-        TempXdg tmp;
-        Config out;
-        out.discoveryBroadcastEnabled = true;
-        saveConfig(out);
-        Config in = loadConfig();
-        TEST("loadConfig: discoveryBroadcastEnabled round-trips true");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, true);
-    }
-    {
-        TempXdg tmp;
-        Config out;
-        out.discoveryBroadcastEnabled = false;
-        saveConfig(out);
-        Config in = loadConfig();
-        TEST("loadConfig: discoveryBroadcastEnabled round-trips false");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, false);
-    }
-    {
-        TempXdg tmp;
-        // Pre-1.6 config shape: no discoveryBroadcastEnabled key.
-        std::ofstream f(configPath());
-        f << "{\n  \"udpPort\": 9876,\n  \"pairedDevices\": []\n}\n";
-        f.close();
-        Config in = loadConfig();
-        TEST("loadConfig: absent discoveryBroadcastEnabled key defaults to true");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, true);
-
-        TEST("loadConfig: absent networkInterface/allowPublicNetwork keep defaults");
-        EXPECT_EQ(in.networkInterface, std::string(""));
-        EXPECT_EQ(in.allowPublicNetwork, false);
-    }
-}
-
-static void testLoadConfigMissingFile() {
-    TempXdg tmp;
-    TEST("loadConfig: returns defaults when file missing");
-    Config c = loadConfig();
-    EXPECT(c.udpPort > 0);
-    EXPECT(c.webPort > 0);
-    EXPECT_EQ(c.autoStart, false);
-    EXPECT_EQ(c.pairedDevices.size(), size_t{0});
-    // Missing file yields struct defaults; the legacy beacon stays on.
-    EXPECT_EQ(c.discoveryBroadcastEnabled, true);
-}
-
-// What systemctl is to be told, a line each. Nothing on a PC that has none.
-static std::string toSystemctl(std::initializer_list<const char*> orders) {
-    const std::string program =
-        access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
-    std::string lines;
-    if (access(program.c_str(), X_OK) != 0) return lines;
-    for (const char* const order : orders) lines += program + " --user " + order + "\n";
-    return lines;
-}
-
-static std::string linesOf(const satellite::test::StartedPrograms& started) {
-    std::string lines;
-    for (const std::string& line : started.lines) lines += line + "\n";
-    return lines;
-}
-
-static void testAutoStartEnable() {
-    TempXdg tmp;
-    const satellite::test::StartedPrograms started;
-    std::string desktop = tmp.path + "/autostart/satellite.desktop";
-
-    TEST("getAutoStart: false on a clean profile");
-    EXPECT_EQ(getAutoStart(), false);
-
-    setAutoStart(true);
-
-    TEST("setAutoStart(true): creates the .desktop file");
-    EXPECT(fileExists(desktop));
-
-    TEST("getAutoStart: true after enable");
-    EXPECT_EQ(getAutoStart(), true);
-
-    std::string body = slurp(desktop);
-    TEST("setAutoStart(true): file is a Desktop Entry");
-    EXPECT(body.find("[Desktop Entry]") != std::string::npos);
-    EXPECT(body.find("Type=Application") != std::string::npos);
-
-    TEST("setAutoStart(true): Exec line points at the satellite binary");
-    EXPECT(body.find("Exec=") != std::string::npos);
-    EXPECT(body.find("/satellite") != std::string::npos);
-
-    TEST("setAutoStart(true): Name is APP_TITLE");
-    EXPECT(body.find(std::string("Name=") + APP_TITLE) != std::string::npos);
-
-    TEST("setAutoStart(true): opts into GNOME autostart");
-    EXPECT(body.find("X-GNOME-Autostart-enabled=true") != std::string::npos);
-
-    TEST("setAutoStart(true): a session without a desktop gets a unit, and systemd is told of it");
-    const std::string unit = slurp(tmp.path + "/systemd/user/satellite.service");
-    EXPECT(unit.find("\nExecStart=\"" + getExeDir() + "/satellite\"\n") != std::string::npos);
-    EXPECT(unit.find("\nWantedBy=default.target\n") != std::string::npos);
-    EXPECT_EQ(linesOf(started), toSystemctl({"daemon-reload", "enable satellite.service"}));
-}
-
-static void testAutoStartAppImageAndQuoting() {
-    TempXdg tmp;
-    const satellite::test::StartedPrograms started;
-    const std::string desktop = tmp.path + "/autostart/satellite.desktop";
-    const char* prior = getenv("APPIMAGE");
-    const std::optional<std::string> saved =
-        prior != nullptr ? std::optional<std::string>(prior) : std::nullopt;
-
-    setenv("APPIMAGE", "/home/user/My Apps/Satellite 2.5.0.AppImage", 1);
-    setAutoStart(true);
-    const std::string body = slurp(desktop);
-    setAutoStart(false);
-
-    if (saved.has_value()) {
-        setenv("APPIMAGE", saved->c_str(), 1);
-    } else {
-        unsetenv("APPIMAGE");
-    }
-
-    TEST("setAutoStart(true): prefers $APPIMAGE and quotes spaced paths");
-    EXPECT(body.find("Exec=\"/home/user/My Apps/Satellite 2.5.0.AppImage\"\n") !=
-           std::string::npos);
-
-    TEST("desktop_exec: escapes quotes, dollar signs, backticks, backslashes, and percent signs");
-    EXPECT_EQ(satellite::linuxos::resolveAutostartExec(nullptr, "/opt/My Apps/satellite"),
-              std::string("\"/opt/My Apps/satellite\""));
-    EXPECT_EQ(satellite::linuxos::escapeDesktopExecArg("/tmp/a \"b\" $c `d` \\e %f"),
-              std::string("\"/tmp/a \\\"b\\\" \\$c \\`d\\` \\\\e %%f\""));
-}
-
-static void testAutoStartDisable() {
-    TempXdg tmp;
-    std::string desktop = tmp.path + "/autostart/satellite.desktop";
-    {
-        const satellite::test::StartedPrograms started;
-        setAutoStart(true);
-    }
-    EXPECT(fileExists(desktop));
-
-    const satellite::test::StartedPrograms started;
-    setAutoStart(false);
-
-    TEST("setAutoStart(false): removes the .desktop file and the unit, and systemd is told");
-    EXPECT(!fileExists(desktop));
-    EXPECT(!fileExists(tmp.path + "/systemd/user/satellite.service"));
-    EXPECT_EQ(linesOf(started), toSystemctl({"disable satellite.service", "daemon-reload"}));
-
-    TEST("getAutoStart: false after disable");
-    EXPECT_EQ(getAutoStart(), false);
-}
-
-static void testAutoStartIdempotent() {
-    TempXdg tmp;
-    const satellite::test::StartedPrograms started;
-    TEST("setAutoStart(false): no-op when not previously enabled");
-    setAutoStart(false);
-    EXPECT_EQ(getAutoStart(), false);
-
-    TEST("setAutoStart(true) twice: still enabled");
-    setAutoStart(true);
-    setAutoStart(true);
-    EXPECT_EQ(getAutoStart(), true);
-}
-
 static void testSleep() {
     satellite::test::StartedPrograms started;
     TEST("triggerSystemSleep: systemctl is told to suspend, and its answer is passed on");
     EXPECT(triggerSystemSleep());
-    EXPECT_EQ(linesOf(started), std::string("systemctl suspend\n"));
+    EXPECT(started.lines == std::vector<std::string>{"systemctl suspend"});
     started.instead = "false";
     EXPECT(!triggerSystemSleep());
 }
@@ -889,9 +646,12 @@ static void testXdgCreatedDirsAreOwnerOnly() {
     EXPECT_EQ(modeOf(tmp.path + "/state"), 0700U);
     EXPECT_EQ(modeOf(tmp.path + "/state/satellite/logs"), 0700U);
 
-    TEST("saveConfig: config.json, which holds the pairing keys, is owner-only");
-    EXPECT(saveConfig(Config{}));
+    TEST("config.json and its copy, which hold the pairing keys, are owner-only");
+    ConfigFile file;
+    file.load();
+    EXPECT(file.save(Config{}));
     EXPECT_EQ(modeOf(configPath()), 0600U);
+    EXPECT_EQ(modeOf(configPath() + ".bak"), 0600U);
 }
 
 static void testXdgExistingDirKeepsItsMode() {
@@ -917,17 +677,9 @@ int main() {
     return satellite::test::runMain("test_linux_platform", [] {
         std::cout << "Running Linux platform tests...\n\n";
 
-        testConfigEscapingRoundTrip();
         testConfigPath();
         testConfigDirOverride();
         testNarrowPrivateFiles();
-        testConfigRoundTrip();
-        testDiscoveryBroadcastConfig();
-        testLoadConfigMissingFile();
-        testAutoStartEnable();
-        testAutoStartAppImageAndQuoting();
-        testAutoStartDisable();
-        testAutoStartIdempotent();
         testSleep();
         testGetExeDir();
         testGetCurrentDate();

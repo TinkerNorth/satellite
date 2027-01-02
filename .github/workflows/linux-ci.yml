@@ -279,6 +279,10 @@ jobs:
           scripts/check-tests-left-nothing.sh --self-test
           scripts/check-tests-left-nothing.sh
 
+      # The suites hold every part to it, and this the program as it is put together.
+      - name: Settings or a key that cannot be read
+        run: bash scripts/check-unreadable-files.sh ./satellite
+
   fuzz:
     name: Fuzz smoke (decrypt->dispatch robustness, bounded)
     runs-on: ubuntu-24.04

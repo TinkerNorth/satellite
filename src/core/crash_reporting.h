@@ -46,11 +46,4 @@ std::string envDsn();
 // machine that is not theirs.
 bool shouldArm(const char* compiled, const char* envOverride, bool userEnabled);
 
-// Narrow control seam injected into RouteServices so src/net/routes_admin.cpp
-// never includes src/adapters/crash_adapter.h.
-struct CrashControl {
-    bool (*active)() = nullptr;
-    void (*setEnabled)(bool) = nullptr;
-};
-
 } // namespace satellite::crash

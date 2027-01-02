@@ -857,7 +857,7 @@ void WasapiSoundPort::notifyWatcherLoop() {
                 epId = activeEndpointId_;
             }
             bool armed = false;
-            if (!epId.empty()) {
+            if (!epId.empty() && recoveredJournalOnStartup_.load(std::memory_order_acquire)) {
                 IMMDevice* epDev = nullptr;
                 if (SUCCEEDED(enumerator->GetDevice(utf8ToWide(epId).c_str(), &epDev)) &&
                     epDev != nullptr) {
@@ -897,10 +897,16 @@ void WasapiSoundPort::notifyWatcherLoop() {
     enumerator->Release();
 }
 
-SoundSupport WasapiSoundPort::support() {
-    if (!recoveredJournalOnStartup_.exchange(true, std::memory_order_acq_rel)) {
-        win::WinVirtualAudioManager::recoverDirtyJournalOnStartup();
+// Once, or as often as it takes to read it: what it says is lost where another takes its place.
+void WasapiSoundPort::recoverJournal() {
+    if (!recoveredJournalOnStartup_.exchange(true, std::memory_order_acq_rel) &&
+        !win::WinVirtualAudioManager::recoverDirtyJournalOnStartup()) {
+        recoveredJournalOnStartup_.store(false, std::memory_order_release);
     }
+}
+
+SoundSupport WasapiSoundPort::support() {
+    recoverJournal();
 
     WinSoundProbeInfo info;
     const ComScope com;
@@ -996,9 +1002,7 @@ SoundSupport WasapiSoundPort::support() {
 SoundStartResult WasapiSoundPort::start(ISoundSink& sink) { return start(SoundStart{}, sink); }
 
 SoundStartResult WasapiSoundPort::start(const SoundStart& what, ISoundSink& sink) {
-    if (!recoveredJournalOnStartup_.exchange(true, std::memory_order_acq_rel)) {
-        win::WinVirtualAudioManager::recoverDirtyJournalOnStartup();
-    }
+    recoverJournal();
     stop();
     startNotifyWatcher();
     bgArmMute_.store(false, std::memory_order_release);
@@ -1126,6 +1130,7 @@ void WasapiSoundPort::captureLoop(const SoundStart& what, ISoundSink& sink,
     } restoreGuard{&virtualAudio, enumerator};
 
     const bool wantSilentSpeakers =
+        recoveredJournalOnStartup_.load(std::memory_order_acquire) &&
         (what.strategy == SoundStrategy::Auto || what.strategy == SoundStrategy::VirtualSink);
     bool usingDedicatedVirtualSink = false;
     if (wantSilentSpeakers) {

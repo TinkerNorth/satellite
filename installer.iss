@@ -187,12 +187,10 @@ SetupLogging=yes
 
 ; PrivilegesRequired=admin combined with the HKCU autostart entry would
 ; normally trigger a "you're writing to HKCU as an elevated user"
-; warning. We suppress it because:
-;   (a) we ALSO self-heal at app launch via lifecycle::reconcileAutoStart,
-;       which runs asInvoker and so always lands in the right hive; and
-;   (b) the common case (user elevates themselves via UAC consent) puts
-;       HKCU in the right place anyway. The OTS-elevation edge case is
-;       covered by (a).
+; warning. We suppress it because the common case (user elevates themselves
+; via UAC consent) puts HKCU in the right place. Where somebody else's account
+; elevates, the entry is theirs, and the switch in Satellite, which runs
+; asInvoker, makes this user's own.
 UsedUserAreasWarning=no
 
 ; Code signing (Authenticode). Activated only when iscc is invoked with
@@ -264,8 +262,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: 
 
 [Registry]
 ; Autostart entry. Quoted path mitigates the classic C:\Program.exe
-; planting attack. Value name "Satellite" matches the constant in
-; src/platform/windows/config.cpp::kRunValueName: if you change one,
+; planting attack. Value name "Satellite" matches ENTRY in
+; src/platform/windows/run_entry.cpp: if you change one,
 ; change the other (and add a migration). uninsdeletevalue cleans it
 ; up on uninstall; the app's setAutoStart(false) cleans it up on
 ; user opt-out.
@@ -344,7 +342,9 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 ; Don't leave behind empty %APPDATA% / %LOCALAPPDATA% trees. Logs and
 ; dumps under LocalAppData stick around (uninsneveruninstall on [Dirs]) so
 ; a user reinstalling after a crash still has the dump file.
-Type: files;          Name: "{userappdata}\satellite\config.json"
+; The settings have a copy beside them, and a damaged file is kept. Each has the
+; pairing keys in it.
+Type: files;          Name: "{userappdata}\satellite\config.json*"
 Type: dirifempty;     Name: "{userappdata}\satellite"
 
 [Code]

@@ -84,15 +84,15 @@ int main() {
 
         GameStreamHttpRouter router(id, trustStore, pairing, &catalog, &media);
 
-        const auto c1Id = generateSelfSignedRsa2048("Primary-Client");
-        const auto c2Id = generateSelfSignedRsa2048("Secondary-Client");
-        const auto strangerId = generateSelfSignedRsa2048("Unpaired-Client");
+        const auto c1Id = satellite::net::makeCertificate("Primary-Client");
+        const auto c2Id = satellite::net::makeCertificate("Secondary-Client");
+        const auto strangerId = satellite::net::makeCertificate("Unpaired-Client");
         EXPECT(c1Id.has_value() && c2Id.has_value() && strangerId.has_value());
 
         const auto p1 = trustStore.addOrUpdateClient("u1", "Steam Deck", c1Id->certPem);
         const auto p2 = trustStore.addOrUpdateClient("u2", "Guest TV", c2Id->certPem);
-        const auto strangerFp = certFingerprintSha256Hex(strangerId->certPem);
-        EXPECT(p1.has_value() && p2.has_value() && strangerFp.has_value());
+        const std::string strangerFp = satellite::net::certSha256Hex(strangerId->certPem);
+        EXPECT(p1.has_value() && p2.has_value() && !strangerFp.empty());
 
         {
             TEST("HTTP /serverinfo advertises 7.1.431.-1, codecs, MAC, Apollo caps, PairStatus=0");
@@ -121,7 +121,7 @@ int main() {
             TEST("HTTPS rejects unpaired certificates and serves /applist + /appasset to paired");
             GsHttpRequest req;
             req.path = "/applist";
-            EXPECT_EQ(router.handleHttps(req, *strangerFp).statusCode, 401);
+            EXPECT_EQ(router.handleHttps(req, strangerFp).statusCode, 401);
 
             const auto appListResp = router.handleHttps(req, p1->certFingerprintSha256);
             EXPECT_EQ(appListResp.statusCode, 200);

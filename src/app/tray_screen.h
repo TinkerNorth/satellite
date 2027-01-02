@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 // What every tray needs of the screen's service: the sign that a device shows the screen or
-// plays the sound, the one item that stops it, and the switch. The Gui thread's alone.
+// plays the sound, the one item that stops it, and the switch. And what has become of Satellite's
+// own files. The Gui thread's alone.
 #pragma once
 
 #include "core/screen_sign.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -17,8 +19,10 @@ namespace satellite::tray {
 
 class TrayScreen {
   public:
+    using FileNotices = std::function<std::vector<FileNotice>()>;
+
     // The service outlives it.
-    TrayScreen(screen::ScreenService& screen, ScreenWords words);
+    TrayScreen(screen::ScreenService& screen, ScreenWords words, FileNotices fileNotices);
 
     // Reads the service. What it returns is to be posted, and is returned once; all the
     // rest is as of the last call.
@@ -29,6 +33,7 @@ class TrayScreen {
     std::string restoreDisplaysItem() const; // empty: no physical displays to restore
     std::string stopItem() const;            // empty: there is nothing to stop
     bool physicalMonitorsBlanked() const { return physicalMonitorsBlanked_; }
+    bool isFileUnread() const { return !fileRows(files_, words_).empty(); }
     size_t activeStreamCount() const { return activeStreamCount_; }
     bool castActive() const { return castActive_; }
     struct CastTargetItem {
@@ -54,6 +59,8 @@ class TrayScreen {
   private:
     screen::ScreenService& screen_;
     ScreenWords words_;
+    FileNotices fileNotices_;
+    std::vector<FileNotice> files_;
     ScreenSign sign_;
     bool switchWorks_ = false;
     bool switchOn_ = false;

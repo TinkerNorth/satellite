@@ -20,6 +20,10 @@ namespace satellite::test {
 // The one folder that is the program's own, and gone when it ends. The rest are in it.
 const std::filesystem::path& ownFolder();
 
+// Removes the own folders in `temp` of programs that are not running any more: one that is killed
+// cannot do so itself. Every program does it at its start.
+void clearAwayTheDead(const std::filesystem::path& temp);
+
 // The calls that end the run for what they would do to the PC. test_hermetic_refusals tries each.
 std::vector<std::string> refusals();
 

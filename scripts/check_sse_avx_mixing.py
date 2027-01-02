@@ -11,6 +11,7 @@ processor nothing shows.
 """
 import re
 import sys
+from bisect import bisect_left
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
@@ -40,10 +41,10 @@ def functions(listing: Iterable[str]) -> Iterator[tuple[str, list[Step]]]:
         yield name, steps
 
 
-def mixed_in_loops(steps: list[Step]) -> int:
-    """How many SSE instructions of a loop find the registers' upper halves in use."""
+def mixed(steps: list[Step]) -> set[int]:
+    """The SSE instructions that find the registers' upper halves in use, one step after another."""
     upper_in_use = False
-    mixed = []
+    found = set()
     for step in steps:
         # What follows a jump is come to from elsewhere, and from where is not looked into.
         if step.name in {"vzeroupper", "vzeroall", "jmp", "ret"}:
@@ -51,22 +52,35 @@ def mixed_in_loops(steps: list[Step]) -> int:
         elif step.name.startswith("v"):
             upper_in_use = upper_in_use or bool(WIDE.search(step.operands))
         elif upper_in_use and "xmm" in step.operands:
-            mixed.append(step.address)
-    loops = [
-        (int(step.operands, 16), step.address)
-        for step in steps
-        if step.name.startswith("j") and TARGET.match(step.operands)
-    ]
-    return sum(any(begin <= address <= end for begin, end in loops) for address in mixed)
+            found.add(step.address)
+    return found
+
+
+def mixed_in_loops(steps: list[Step]) -> int:
+    """How many SSE instructions of a loop find the registers' upper halves in use."""
+    if not any(WIDE.search(step.operands) for step in steps):
+        return 0
+    found = set()
+    straight = mixed(steps)
+    addresses = [step.address for step in steps]
+    for i, end in enumerate(steps):
+        if end.name.startswith("j") and TARGET.match(end.operands):
+            body = steps[bisect_left(addresses, int(end.operands, 16)) : i]
+            # Twice around, for what comes first in a loop comes after its end as well.
+            found |= mixed(body + body) | straight & {step.address for step in body}
+    return len(found)
 
 
 def check(listing: Iterable[str]) -> list[str]:
-    known = {name: mixed_in_loops(steps) for name, steps in functions(listing)}
+    known = dict(functions(listing))
     if not known:
         return ["no function has a name: dumpbin finds them in the program's .pdb"]
+    if not any(known.values()):
+        return ["no line reads as an instruction: dumpbin writes them in another way"]
+    counts = {name: mixed_in_loops(steps) for name, steps in known.items()}
     return [
         f"{name}: {count} SSE instructions in a loop, between AVX ones and without vzeroupper"
-        for name, count in known.items()
+        for name, count in counts.items()
         if count
     ]
 
@@ -80,11 +94,19 @@ def self_test() -> None:
     narrow = "paddb       xmm3,xmm0"
     back = "jb          0000000140001000"
     assert len(check(listing(wide, narrow, back))) == 1
+    assert len(check(listing(narrow, wide, back))) == 1  # the second time around
+    assert len(check(listing(narrow, wide, back.replace("jb ", "jmp")))) == 1
+    assert check(listing(narrow, wide, "vzeroupper", back)) == []
+    assert check(listing(narrow, wide, "ret")) == []
+    forth = "jb          0000000140001008"  # to the third instruction, a loop without the first two
+    assert len(check(listing("nop", wide, narrow, forth))) == 1
+    assert check(listing("nop", narrow, wide, forth)) == []
     assert check(listing(wide, "vzeroupper", narrow, back)) == []
     assert check(listing(wide, "vpaddb      xmm3,xmm3,xmm0", back)) == []
     assert check(listing(wide, narrow, "ret")) == []  # once is no loop
     assert check(listing(wide, "jmp         0000000140002000", narrow, back)) == []
     assert check([listing(wide)[1]]) != []  # nothing has a name
+    assert check(["f:", "  140001000 C5 F5 D5 C8 vpmullw ymm1,ymm1,ymm0"]) != []  # nothing is read
 
 
 def main(arguments: list[str]) -> int:

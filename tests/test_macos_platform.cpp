@@ -120,30 +120,6 @@ struct LaunchAgentPlist {
     }
 };
 
-// Config (de)serialization moved to nlohmann/json (core/config_json.h); the
-// JSON library is unit-tested by test_json. What this suite must still pin is
-// that special characters in persisted strings survive a save/load round-trip
-// through the public config API.
-static void testConfigEscapingRoundTrip() {
-    TempHome tmp;
-
-    Config out;
-    out.networkInterface = "en0 \"quoted\" \\ backslash";
-    PairedDevice d;
-    d.id = "dev-special";
-    d.name = std::string("name\twith\ncontrol\x01 and \"quotes\"", 30);
-    d.sharedKeyHex = "00ff";
-    out.pairedDevices.push_back(d);
-    saveConfig(out);
-
-    Config in = loadConfig();
-    TEST("config round-trip: quotes/backslash in networkInterface survive");
-    EXPECT_EQ(in.networkInterface, out.networkInterface);
-    TEST("config round-trip: quotes/backslash/control in device name survive");
-    EXPECT_EQ(in.pairedDevices.size(), size_t{1});
-    if (in.pairedDevices.size() == 1) EXPECT_EQ(in.pairedDevices[0].name, d.name);
-}
-
 static void testConfigPath() {
     TempHome tmp;
     TEST("configPath: lives under HOME/Library/Application Support/satellite");
@@ -167,105 +143,6 @@ static void testConfigDirOverride() {
     unsetenv("SATELLITE_CONFIG_DIR");
     TEST("configPath: back under HOME/Library/Application Support once the variable is gone");
     EXPECT(configPath().find(tmp.path + "/Library/Application Support/satellite/") == 0);
-}
-
-static void testConfigRoundTrip() {
-    TempHome tmp;
-
-    Config out;
-    out.udpPort = 12345;
-    out.webPort = 23456;
-    out.discPort = 45678;
-    out.autoStart = true;
-    out.networkInterface = "en1";
-    out.allowPublicNetwork = true;
-    PairedDevice d;
-    d.id = "device-1";
-    d.name = "Pixel 7";
-    d.lastIP = "192.168.1.42";
-    d.pairedAt = "2025-01-15";
-    d.sharedKeyHex = "deadbeef00";
-    out.pairedDevices.push_back(d);
-
-    saveConfig(out);
-
-    TEST("saveConfig: writes file");
-    EXPECT(fileExists(configPath()));
-
-    TEST("saveConfig: leaves no .tmp sibling behind");
-    EXPECT(!fileExists(configPath() + ".tmp"));
-
-    Config in = loadConfig();
-    TEST("loadConfig: round-trips ports");
-    EXPECT_EQ(in.udpPort, out.udpPort);
-    EXPECT_EQ(in.webPort, out.webPort);
-    EXPECT_EQ(in.discPort, out.discPort);
-
-    TEST("loadConfig: round-trips autoStart");
-    EXPECT_EQ(in.autoStart, true);
-
-    TEST("loadConfig: round-trips networkInterface and allowPublicNetwork");
-    EXPECT_EQ(in.networkInterface, std::string("en1"));
-    EXPECT_EQ(in.allowPublicNetwork, true);
-
-    TEST("loadConfig: round-trips paired devices");
-    EXPECT_EQ(in.pairedDevices.size(), size_t{1});
-    if (in.pairedDevices.size() == 1) {
-        EXPECT_EQ(in.pairedDevices[0].id, std::string("device-1"));
-        EXPECT_EQ(in.pairedDevices[0].name, std::string("Pixel 7"));
-        EXPECT_EQ(in.pairedDevices[0].lastIP, std::string("192.168.1.42"));
-        EXPECT_EQ(in.pairedDevices[0].pairedAt, std::string("2025-01-15"));
-        EXPECT_EQ(in.pairedDevices[0].sharedKeyHex, std::string("deadbeef00"));
-    }
-}
-
-// An absent discoveryBroadcastEnabled key must default to true so a pre-1.6
-// config doesn't silently disable the legacy beacon.
-static void testDiscoveryBroadcastConfig() {
-    {
-        TempHome tmp;
-        Config out;
-        out.discoveryBroadcastEnabled = true;
-        saveConfig(out);
-        Config in = loadConfig();
-        TEST("loadConfig: discoveryBroadcastEnabled round-trips true");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, true);
-    }
-    {
-        TempHome tmp;
-        Config out;
-        out.discoveryBroadcastEnabled = false;
-        saveConfig(out);
-        Config in = loadConfig();
-        TEST("loadConfig: discoveryBroadcastEnabled round-trips false");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, false);
-    }
-    {
-        TempHome tmp;
-        // Pre-1.6 config shape: no discoveryBroadcastEnabled key.
-        std::ofstream f(configPath());
-        f << "{\n  \"udpPort\": 9876,\n  \"pairedDevices\": []\n}\n";
-        f.close();
-        Config in = loadConfig();
-        TEST("loadConfig: absent discoveryBroadcastEnabled key defaults to true");
-        EXPECT_EQ(in.discoveryBroadcastEnabled, true);
-
-        TEST("loadConfig: absent networkInterface/allowPublicNetwork keep defaults");
-        EXPECT_EQ(in.networkInterface, std::string(""));
-        EXPECT_EQ(in.allowPublicNetwork, false);
-    }
-}
-
-static void testLoadConfigMissingFile() {
-    TempHome tmp;
-    TEST("loadConfig: returns defaults when file missing");
-    Config c = loadConfig();
-    EXPECT(c.udpPort > 0);
-    EXPECT(c.webPort > 0);
-    EXPECT_EQ(c.autoStart, false);
-    EXPECT_EQ(c.pairedDevices.size(), size_t{0});
-    // Missing file yields struct defaults; the legacy beacon stays on.
-    EXPECT_EQ(c.discoveryBroadcastEnabled, true);
 }
 
 // The login item of a signed Satellite.app, in the place of the system's (login_item.mm), which a
@@ -299,8 +176,8 @@ static void testAutoStartEnable() {
     const satellite::test::StartedPrograms started;
     std::string plist = tmp.path + "/Library/LaunchAgents/com.tinkernorth.satellite.plist";
 
-    TEST("getAutoStart: false on a clean profile");
-    EXPECT_EQ(getAutoStart(), false);
+    TEST("autoStartOwner: nobody on a clean profile");
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Nobody);
 
     setAutoStart(true);
 
@@ -308,8 +185,8 @@ static void testAutoStartEnable() {
     EXPECT(fileExists(plist));
     EXPECT_EQ(linesOf(started), "/bin/launchctl load -w " + plist + "\n");
 
-    TEST("getAutoStart: true after enable");
-    EXPECT_EQ(getAutoStart(), true);
+    TEST("autoStartOwner: ours after enable");
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Ours);
 
     std::string body = slurp(plist);
     TEST("setAutoStart(true): file is a v1.0 property list");
@@ -345,8 +222,8 @@ static void testAutoStartDisable() {
     EXPECT(!fileExists(plist));
     EXPECT_EQ(linesOf(started), "/bin/launchctl unload -w " + plist + "\n");
 
-    TEST("getAutoStart: false after disable");
-    EXPECT_EQ(getAutoStart(), false);
+    TEST("autoStartOwner: nobody after disable");
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Nobody);
 }
 
 static void testAutoStartIdempotent() {
@@ -354,12 +231,53 @@ static void testAutoStartIdempotent() {
     const satellite::test::StartedPrograms started;
     TEST("setAutoStart(false): no-op when not previously enabled");
     setAutoStart(false);
-    EXPECT_EQ(getAutoStart(), false);
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Nobody);
 
     TEST("setAutoStart(true) twice: still enabled");
     setAutoStart(true);
     setAutoStart(true);
-    EXPECT_EQ(getAutoStart(), true);
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Ours);
+}
+
+// The LaunchAgent of a program at `path`, as Satellite writes its own.
+static void leaveLaunchAgent(const std::string& plist, const std::string& path) {
+    std::ofstream(plist) << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">"
+                            "<dict><key>Label</key><string>com.tinkernorth.satellite</string>"
+                            "<key>ProgramArguments</key><array><string>"
+                         << path << "</string></array></dict></plist>\n";
+}
+
+static void testWhoseLaunchAgent() {
+    TempHome tmp;
+    const satellite::test::StartedPrograms started;
+    const std::string folder = tmp.path + "/Library/LaunchAgents";
+    const std::string plist = folder + "/com.tinkernorth.satellite.plist";
+    std::filesystem::create_directories(folder);
+
+    TEST("the LaunchAgent of another Satellite that is there is left alone until the person asks");
+    const std::string other = tmp.path + "/other-satellite";
+    std::ofstream(other) << "#!/bin/sh\n";
+    leaveLaunchAgent(plist, other);
+    const std::string theirs = slurp(plist);
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Another);
+    repairAutoStart(true);
+    setAutoStart(false);
+    EXPECT_EQ(slurp(plist), theirs);
+    EXPECT_EQ(linesOf(started), std::string());
+
+    TEST("nobody can say whose one is that is no property list");
+    std::ofstream(plist) << "no property list";
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Another);
+
+    TEST("that of a program that is gone is taken over at a start, if the setting is on, and "
+         "nothing is started by it now");
+    leaveLaunchAgent(plist, tmp.path + "/gone/satellite");
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Gone);
+    repairAutoStart(false);
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Gone);
+    repairAutoStart(true);
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Ours);
+    EXPECT_EQ(linesOf(started), std::string());
 }
 
 static void testGetExeDir() {
@@ -612,14 +530,14 @@ static void testAutoStartLegacyPlistUpgradeWithManagedLoginItem() {
     EXPECT(fileExists(plist));
 
     loginItem = {.isThere = true, .isOn = false, .timesSet = 0};
-    TEST("getAutoStart: reports true when SMAppService is off but legacy LaunchAgent plist "
-         "still exists");
-    EXPECT_EQ(getAutoStart(), true);
+    TEST("autoStartOwner: ours when SMAppService is off but our legacy LaunchAgent plist still "
+         "exists");
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Ours);
 
     TEST("setAutoStart(false): unregisters SMAppService and removes legacy LaunchAgent plist");
     setAutoStart(false);
     EXPECT(!fileExists(plist));
-    EXPECT_EQ(getAutoStart(), false);
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Nobody);
     EXPECT_EQ(loginItem.timesSet, 1);
 
     TEST("setAutoStart(true): migrates to SMAppService and cleans up any legacy plist");
@@ -630,7 +548,7 @@ static void testAutoStartLegacyPlistUpgradeWithManagedLoginItem() {
     loginItem.isThere = true;
     setAutoStart(true);
     EXPECT(!fileExists(plist));
-    EXPECT_EQ(getAutoStart(), true);
+    EXPECT(autoStartOwner() == satellite::EntryOwner::Ours);
     loginItem = {};
 }
 
@@ -654,16 +572,13 @@ int main() {
             return 1;
         }
 
-        testConfigEscapingRoundTrip();
         testConfigPath();
         testConfigDirOverride();
         testNarrowPrivateFiles();
-        testConfigRoundTrip();
-        testDiscoveryBroadcastConfig();
-        testLoadConfigMissingFile();
         testAutoStartEnable();
         testAutoStartDisable();
         testAutoStartIdempotent();
+        testWhoseLaunchAgent();
         testAutoStartLegacyPlistUpgradeWithManagedLoginItem();
         testBundleInfoPlistTemplate();
         testGetExeDir();

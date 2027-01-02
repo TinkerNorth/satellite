@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -18,6 +19,8 @@
 #include <windows.h>
 
 #include <mmdeviceapi.h>
+
+#include "net/journal_file.h"
 #endif
 
 namespace satellite::screen::win {
@@ -90,7 +93,7 @@ struct AudioStateJournal {
 };
 
 std::string serializeAudioStateJournal(const AudioStateJournal& journal);
-bool parseAudioStateJournal(std::string_view jsonText, AudioStateJournal& out);
+std::optional<AudioStateJournal> parseAudioStateJournal(std::string_view jsonText);
 
 #ifdef _WIN32
 
@@ -102,8 +105,7 @@ struct VirtualAudioEndpointInfo {
 
 class WinVirtualAudioManager {
   public:
-    explicit WinVirtualAudioManager(std::wstring journalPathOverride = {}) noexcept
-        : journalPathOverride_(std::move(journalPathOverride)) {}
+    WinVirtualAudioManager();
     ~WinVirtualAudioManager() = default;
     WinVirtualAudioManager(const WinVirtualAudioManager&) = delete;
     WinVirtualAudioManager& operator=(const WinVirtualAudioManager&) = delete;
@@ -114,18 +116,21 @@ class WinVirtualAudioManager {
 
     // Checks %LOCALAPPDATA%\TinkerNorth\Satellite\audio_state_journal.json for
     // an uncleaned prior session whose owner PID has exited and restores the
-    // saved default render endpoints / mute state.
-    static void recoverDirtyJournalOnStartup(std::wstring_view journalPathOverride = {});
+    // saved default render endpoints / mute state. False while the journal
+    // cannot be read: nothing is switched or muted by then.
+    static bool recoverDirtyJournalOnStartup();
 
     // Tier A: snapshots current default render endpoints across all 3 roles,
     // writes + fsyncs the atomic journal, and switches defaults to `sink` via
-    // validated IPolicyConfig.
+    // validated IPolicyConfig. After recoverDirtyJournalOnStartup(), like Tier B:
+    // the journal's place is taken.
     bool activateVirtualSink(IMMDeviceEnumerator* enumerator, const VirtualAudioEndpointInfo& sink,
                              std::string& errorDetail);
 
     // Tier B: mutes `endpoint` via IAudioEndpointVolume::SetMute(TRUE) after
     // persisting `mutedEndpointId` to the atomic journal. Returns true if the
-    // endpoint is muted (or was already muted by the user).
+    // endpoint is muted (or was already muted by the user), and mutes nothing
+    // that the journal cannot hold: it would stay so after a crash.
     bool muteEndpointWithJournal(IMMDevice* endpoint, const std::string& endpointId,
                                  std::string& errorDetail);
 
@@ -141,13 +146,8 @@ class WinVirtualAudioManager {
     const std::string& activeVirtualSinkId() const noexcept { return activeVirtualSinkId_; }
 
   private:
-    std::wstring effectiveJournalPath() const;
-    std::wstring journalPathOverride_;
-    static std::wstring journalPath();
+    bool keepJournal();
     static bool isPidAlive(uint64_t pid) noexcept;
-    static bool writeJournalAtomic(const AudioStateJournal& journal,
-                                   const std::wstring& pathOverride = {});
-    static bool readJournal(AudioStateJournal& out, const std::wstring& pathOverride = {});
     static bool isEndpointKnownVirtual(IMMDeviceEnumerator* enumerator,
                                        const std::string& endpointId);
     static std::string findFirstPhysicalRenderEndpoint(IMMDeviceEnumerator* enumerator);
@@ -157,6 +157,7 @@ class WinVirtualAudioManager {
                                             const std::string& probeId);
     static bool setEndpointMuteState(IMMDevice* endpoint, bool mute, bool* wasAlreadyMuted);
 
+    JournalFile<AudioStateJournal> journalFile_;
     AudioStateJournal journal_{};
     bool virtualSinkActive_ = false;
     bool mutedBySatellite_ = false;

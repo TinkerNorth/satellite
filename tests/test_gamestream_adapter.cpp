@@ -576,7 +576,7 @@ int main() {
         }
 
         // Prepare a paired Moonlight client certificate for live mTLS HTTPS tests.
-        const auto cliId = generateSelfSignedRsa2048("Moonlight-Test-Client");
+        const auto cliId = satellite::net::makeCertificate("Moonlight-Test-Client");
         EXPECT(cliId.has_value());
         const auto paired =
             adapter.host().trustStore().addOrUpdateClient("client-uuid-1", "Deck", cliId->certPem);

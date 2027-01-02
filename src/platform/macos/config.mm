@@ -27,6 +27,10 @@
 
 extern char** environ;
 
+namespace fs = std::filesystem;
+using satellite::EntryOwner;
+using satellite::EntryStep;
+
 static std::string appSupportDir() {
     std::string dir = homeDir() + "/Library/Application Support/satellite";
     std::error_code ec;
@@ -46,6 +50,8 @@ static std::string launchAgentPath() {
     std::filesystem::create_directories(dir, ec);
     return dir + "/com.tinkernorth.satellite.plist";
 }
+
+static std::string ownProgram() { return getExeDir() + "/satellite"; }
 
 static std::string buildLaunchAgentPlistXml(const std::string& exe) {
     @autoreleasepool {
@@ -113,33 +119,62 @@ static void launchctlSetLoaded(bool load, const std::string& plist) {
     }
 }
 
-void setAutoStart(bool enable) {
-    std::string plist = launchAgentPath();
-    if (satellite::macos::setMainAppLoginItem(enable)) {
-        // Remove any legacy LaunchAgent plist so upgrading from an older
-        // release never double-launches Satellite on login.
-        struct stat st{};
-        if (stat(plist.c_str(), &st) == 0) {
-            launchctlSetLoaded(false, plist);
-            unlink(plist.c_str());
-        }
-        return;
+static EntryOwner ownerOfLaunchAgent(const std::string& plist) {
+    std::error_code error;
+    if (fs::symlink_status(plist, error).type() == fs::file_type::not_found) {
+        return EntryOwner::Nobody;
     }
-    if (enable) {
-        const std::string xml = buildLaunchAgentPlistXml(getExeDir() + "/satellite");
-        if (xml.empty() || !satellite::atomicWriteFilePath(plist, xml, /*ownerOnly=*/false)) return;
-        launchctlSetLoaded(true, plist);
-    } else {
+    std::string program;
+    @autoreleasepool {
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:plist.c_str()]];
+        NSArray* arguments = [NSDictionary dictionaryWithContentsOfURL:url
+                                                                 error:nil][@"ProgramArguments"];
+        if (![arguments isKindOfClass:[NSArray class]] || arguments.count != 1 ||
+            ![arguments.firstObject isKindOfClass:[NSString class]]) {
+            return EntryOwner::Another;
+        }
+        const char* text = [static_cast<NSString*>(arguments.firstObject) UTF8String];
+        if (text == nullptr) return EntryOwner::Another;
+        program = text;
+    }
+    if (program == ownProgram()) return EntryOwner::Ours;
+    const bool isGone = program.starts_with('/') && !fs::exists(program, error) && !error;
+    return isGone ? EntryOwner::Gone : EntryOwner::Another;
+}
+
+static bool writeLaunchAgent(const std::string& plist) {
+    const std::string xml = buildLaunchAgentPlistXml(ownProgram());
+    return !xml.empty() && satellite::atomicWriteFilePath(plist, xml, /*ownerOnly=*/false);
+}
+
+EntryOwner autoStartOwner() {
+    bool managed = false;
+    if (satellite::macos::getMainAppLoginItem(managed) && managed) return EntryOwner::Ours;
+    return ownerOfLaunchAgent(launchAgentPath());
+}
+
+void setAutoStart(bool enable) {
+    const std::string plist = launchAgentPath();
+    // Beside the system's login item, an agent of ours from an older release would start Satellite
+    // twice.
+    const bool isAgentWanted = !satellite::macos::setMainAppLoginItem(enable) && enable;
+    switch (satellite::entryStepOnSwitch(isAgentWanted, ownerOfLaunchAgent(plist))) {
+    case EntryStep::Leave:
+        return;
+    case EntryStep::Write:
+        if (writeLaunchAgent(plist)) launchctlSetLoaded(true, plist);
+        return;
+    case EntryStep::Remove:
         launchctlSetLoaded(false, plist);
         unlink(plist.c_str());
+        return;
     }
 }
 
-bool getAutoStart() {
-    bool managed = false;
-    if (satellite::macos::getMainAppLoginItem(managed) && managed) return true;
-    struct stat st{};
-    return stat(launchAgentPath().c_str(), &st) == 0;
+// launchd reads it at the next login. Loaded now, it would start another Satellite beside this one.
+void repairAutoStart(bool isWanted) {
+    const EntryStep step = satellite::entryStepAtStart(isWanted, autoStartOwner());
+    if (step == EntryStep::Write) writeLaunchAgent(launchAgentPath());
 }
 
 std::string getExeDir() {

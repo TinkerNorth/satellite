@@ -1,24 +1,39 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "core/config_store.h"
 
+#include "core/config_json.h"
+
 #include <algorithm>
 #include <cstring>
 #include <string>
 #include <utility>
 
+using satellite::FileNotice;
+using satellite::FileState;
+using satellite::FileTrouble;
+using satellite::StartFrom;
+
 namespace {
 
 constexpr std::chrono::milliseconds SAVE_DELAY{200};
-constexpr std::chrono::milliseconds FIRST_RETRY_DELAY{250};
-constexpr std::chrono::milliseconds LAST_RETRY_DELAY{30000};
+// By then it has failed for almost two seconds, and is worth a word to whoever sits at the PC.
+constexpr uint32_t FAILURES_TO_TELL = 4;
 constexpr const char* LOG_SOURCE = "config";
 
-std::chrono::milliseconds retryDelayAfter(uint32_t failures) {
-    std::chrono::milliseconds delay = FIRST_RETRY_DELAY;
-    for (uint32_t attempt = 1; attempt < failures && delay < LAST_RETRY_DELAY; ++attempt) {
-        delay *= 2;
+LoadedConfig given(Config cfg) {
+    LoadedConfig out;
+    out.config = std::move(cfg);
+    out.isSettled = true;
+    return out;
+}
+
+LoadedConfig loadAtTheStart(const ConfigStore::Load& load) {
+    LoadedConfig found = load();
+    for (int loads = 1; !found.isSettled && loads < satellite::TRIES_AT_ONCE; ++loads) {
+        std::this_thread::sleep_for(satellite::BETWEEN_TRIES);
+        found = load();
     }
-    return std::min(delay, LAST_RETRY_DELAY);
+    return found;
 }
 
 void logSaved(ILogPort* log, uint32_t failuresBefore) {
@@ -40,10 +55,30 @@ void logNotSaved(ILogPort* log, uint32_t failures, bool finalAttempt) {
 
 } // namespace
 
+std::optional<FileNotice> LoadedConfig::notice() const {
+    const auto of = [this](FileTrouble trouble) { return FileNotice{trouble, path}; };
+    if (!isKnown()) return of(FileTrouble::SettingsUnread);
+    if (!isSettled) return of(FileTrouble::SettingsUnsaved);
+    const bool wasDamaged = file == FileState::Damaged;
+    if (from == StartFrom::Copy) {
+        return of(wasDamaged ? FileTrouble::SettingsFromCopy : FileTrouble::SettingsGone);
+    }
+    return wasDamaged ? std::optional(of(FileTrouble::SettingsLost)) : std::nullopt;
+}
+
 ConfigStore::ConfigStore(Config initial, Persist persist, ILogPort* log)
-    : persist_(std::move(persist)), log_(log),
-      snapshot_(std::make_shared<const Config>(std::move(initial))) {
+    : ConfigStore(given(std::move(initial)), {}, std::move(persist), log) {}
+
+ConfigStore::ConfigStore(const Load& load, Persist persist, ILogPort* log)
+    : ConfigStore(loadAtTheStart(load), load, std::move(persist), log) {}
+
+ConfigStore::ConfigStore(const LoadedConfig& found, Load load, Persist persist, ILogPort* log)
+    : load_(std::move(load)), persist_(std::move(persist)), log_(log),
+      snapshot_(std::make_shared<const Config>(found.config)),
+      generation_(found.isToBeSaved ? 1 : 0), inFile_(snapshot_), isSettled_(found.isSettled),
+      wasRead_(found.isSettled), path_(found.path), isKnown_(found.isKnown()) {
     publishHotFields(*snapshot_);
+    if (const std::optional<FileNotice> notice = found.notice()) tell(notice);
     saverRunning_ = true;
     saver_ = std::thread(&ConfigStore::saverLoop, this);
 }
@@ -56,8 +91,38 @@ std::shared_ptr<const Config> ConfigStore::current() const {
 }
 
 void ConfigStore::setChangeCallback(ChangeCallback cb) {
-    std::lock_guard<TrackedMutex> writer(writeMtx_);
+    Writer lk(writeMtx_);
+    changed_.wait(lk, [this] { return !isCallingBack_; });
     onChanged_ = std::move(cb);
+}
+
+void ConfigStore::setTakenOverCallback(TakenOverCallback cb) {
+    Writer lk(writeMtx_);
+    changed_.wait(lk, [this] { return !isCallingBack_; });
+    onTakenOver_ = std::move(cb);
+}
+
+std::vector<FileNotice> ConfigStore::notices() const {
+    std::lock_guard<TrackedMutex> lk(snapshotMtx_);
+    return notices_;
+}
+
+// `notice` from now on, in the place of one that lasts, or none of those any more. Whether that is
+// news.
+bool ConfigStore::tell(const std::optional<FileNotice>& notice) {
+    {
+        std::lock_guard<TrackedMutex> lk(snapshotMtx_);
+        std::vector<FileNotice> now = notices_;
+        std::erase_if(now, [](const FileNotice& n) { return satellite::rowOf(n.trouble).lasts; });
+        if (notice) now.push_back(*notice);
+        if (now == notices_) return false;
+        notices_ = std::move(now);
+    }
+    if (log_ == nullptr) return true;
+    log_->logMsg(notice ? LogLevel::WARN : LogLevel::INFO, LOG_SOURCE,
+                 notice ? satellite::logLineOf(*notice)
+                        : std::string("The settings' file can be read and written again"));
+    return true;
 }
 
 std::shared_ptr<const Config> ConfigStore::update(const std::function<bool(Config&)>& mutate) {
@@ -69,17 +134,21 @@ std::shared_ptr<const Config> ConfigStore::update(const std::function<bool(Confi
         std::shared_ptr<Config> next = std::make_shared<Config>(*before);
         if (!mutate(*next)) return before;
         published = std::move(next);
-        {
-            std::lock_guard<TrackedMutex> lk(snapshotMtx_);
-            snapshot_ = published;
-        }
-        publishHotFields(*published);
+        publish(published);
         ++generation_;
         changed_.notify_all();
         notify = onChanged_;
     }
     if (notify) notify();
     return published;
+}
+
+void ConfigStore::publish(const std::shared_ptr<const Config>& next) {
+    {
+        std::lock_guard<TrackedMutex> lk(snapshotMtx_);
+        snapshot_ = next;
+    }
+    publishHotFields(*next);
 }
 
 ControllerAudioPolicy ConfigStore::audioPolicy() const noexcept {
@@ -226,40 +295,102 @@ void ConfigStore::stop() {
 
 void ConfigStore::saverLoop() {
     ScopedThreadRole role(ThreadRole::ConfigSaver);
-    std::unique_lock<TrackedMutex> lk(writeMtx_);
+    Writer lk(writeMtx_);
     const auto somethingToSave = [this] {
         return stopping_ || generation_ != persistedGeneration_;
     };
     const auto hurried = [this] { return stopping_ || flushWaiters_ > 0; };
     const auto stopped = [this] { return stopping_; };
-    uint32_t failures = 0;
+    uint32_t failures = isSettled_ ? 0 : 1; // the constructor has tried to load
     for (;;) {
-        changed_.wait(lk, somethingToSave);
-        if (generation_ == persistedGeneration_) break;
-        if (failures == 0) changed_.wait_for(lk, SAVE_DELAY, hurried);
-        const uint64_t saving = generation_;
-        const std::shared_ptr<const Config> snapshot = snapshot_;
-        const bool finalAttempt = stopping_;
-        lk.unlock();
-        const bool saved = persist_ ? persist_(*snapshot) : true;
-        if (saved) {
-            logSaved(log_, failures);
+        if (failures == 0) {
+            changed_.wait(lk, somethingToSave);
+            changed_.wait_for(lk, SAVE_DELAY, hurried);
         } else {
-            logNotSaved(log_, failures + 1, finalAttempt);
+            changed_.wait_for(lk, satellite::retryDelayAfter(failures), stopped);
         }
-        lk.lock();
-        if (saved) {
-            persistedGeneration_ = saving;
+        const bool finalAttempt = stopping_;
+        if (finalAttempt && generation_ == persistedGeneration_) break;
+        bool isNews = false;
+        if ((isSettled_ || takeOver(lk)) && save(lk, failures)) {
+            isNews = failures > 0 && tell(std::nullopt);
             failures = 0;
-            changed_.notify_all();
-            if (finalAttempt) break;
-            continue;
+        } else {
+            ++failures;
+            logNotSaved(log_, failures, finalAttempt);
+            const bool isToBeTold = failures == FAILURES_TO_TELL && isKnown();
+            isNews = isToBeTold && tell(FileNotice{FileTrouble::SettingsUnsaved, path_});
         }
-        ++failures;
-        if (stopping_) break;
-        changed_.wait_for(lk, retryDelayAfter(failures), stopped);
+        if (isNews) callBack(lk, nullptr);
+        if (finalAttempt) break;
     }
     saverRunning_ = false;
+    changed_.notify_all();
+}
+
+// The file has settings that are not in use yet: somebody else has written it, or it is read for
+// the first time. Those in use may have changes that it lacks, and both are kept. False while it
+// cannot be read.
+bool ConfigStore::takeOver(Writer& writer) {
+    writer.unlock();
+    const LoadedConfig found = load_();
+    writer.lock();
+    if (!found.isKnown()) return false;
+
+    const std::shared_ptr<const Config> before = snapshot_;
+    const auto next =
+        std::make_shared<const Config>(satellite::withChanges(*inFile_, *before, found.config));
+    const bool isInUse = satellite::isSameConfig(*next, *before);
+    const bool isInFile = satellite::isSameConfig(*next, found.config) && !found.isToBeSaved;
+    const bool wasKnown = isKnown();
+    const bool wasReadBefore = std::exchange(wasRead_, wasRead_ || found.isSettled);
+    inFile_ = std::make_shared<const Config>(found.config);
+    isSettled_ = found.isSettled;
+    path_ = found.path;
+    if (!isInUse) publish(next);
+    isKnown_.store(true, std::memory_order_release);
+    if (isInFile) {
+        persistedGeneration_ = generation_;
+        changed_.notify_all();
+    } else {
+        ++generation_;
+    }
+    const std::optional<FileNotice> notice = found.notice();
+    const bool isNews =
+        notice && (!wasReadBefore || !satellite::rowOf(notice->trouble).lasts) && tell(notice);
+    const bool isTakenOver = !isInUse || !wasKnown;
+    if (isTakenOver || isNews) callBack(writer, isTakenOver ? before : nullptr);
+    return isSettled_;
+}
+
+bool ConfigStore::save(Writer& writer, uint32_t failuresBefore) {
+    if (generation_ == persistedGeneration_) return true;
+    const uint64_t saving = generation_;
+    const std::shared_ptr<const Config> snapshot = snapshot_;
+    writer.unlock();
+    const bool saved = persist_ ? persist_(*snapshot) : true;
+    if (saved) logSaved(log_, failuresBefore);
+    writer.lock();
+    if (saved) {
+        persistedGeneration_ = saving;
+        inFile_ = snapshot;
+        changed_.notify_all();
+    } else if (load_) {
+        isSettled_ = false; // before the next try: what there is now may be somebody else's
+    }
+    return saved;
+}
+
+// Without the lock, which a callback may want.
+void ConfigStore::callBack(Writer& writer, const std::shared_ptr<const Config>& takenOverFrom) {
+    const ChangeCallback changed = onChanged_;
+    const TakenOverCallback takenOver = onTakenOver_;
+    isCallingBack_ = true;
+    writer.unlock();
+    if (changed) changed();
+    if (takenOver && takenOverFrom) takenOver(*takenOverFrom);
+    writer.lock();
+    isCallingBack_ = false;
     changed_.notify_all();
 }
 
