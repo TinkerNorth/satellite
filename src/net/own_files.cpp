@@ -60,9 +60,8 @@ FileState readOne(const fs::path& path, std::string& bytes) {
         GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) != FALSE;
     const uint64_t fileSize =
         hasInfo ? (static_cast<uint64_t>(info.nFileSizeHigh) << 32U) | info.nFileSizeLow : 0ULL;
-    const bool isRegular =
-        hasInfo &&
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0U;
+    const DWORD forbidden = DWORD{FILE_ATTRIBUTE_DIRECTORY} | DWORD{FILE_ATTRIBUTE_REPARSE_POINT};
+    const bool isRegular = hasInfo && (info.dwFileAttributes & forbidden) == 0U;
     if (!isRegular || fileSize > MAX_OWN_FILE_BYTES) {
         CloseHandle(h);
         return FileState::Unreadable;
