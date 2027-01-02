@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-// Pure float32 downmixer, polyphase rational resampler and 5 ms (240-frame)
+// Pure float32 downmixer, polyphase resampler adapter and 5 ms (240-frame)
 // re-blocker for macOS system audio capture. Allocates only in configure().
 #pragma once
 
+#include "core/audio/polyphase_resampler.h"
 #include "core/screen/sound_port.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -29,9 +31,9 @@ class MacSoundResampler {
 
     uint32_t inSampleRateHz() const noexcept { return inSampleRateHz_; }
     uint32_t inChannels() const noexcept { return inChannels_; }
-    bool identityRate() const noexcept { return upFactor_ == 1U && downFactor_ == 1U; }
-    bool usingLinearFallback() const noexcept { return linearFallback_; }
-    size_t tapsPerPhase() const noexcept { return tapsPerPhase_; }
+    bool identityRate() const noexcept { return resampler_.identity(); }
+    bool usingInterpolatedPolyphase() const noexcept { return resampler_.interpolated(); }
+    size_t tapsPerPhase() const noexcept { return resampler_.tapsPerPhase(); }
 
     // Allocation-free, lock-free stereo downmix helpers safe for real-time audio threads.
     static void downmixInterleavedToStereo(const float* in, uint32_t channels, size_t frames,
@@ -79,10 +81,6 @@ class MacSoundResampler {
     }
 
   private:
-    static constexpr size_t BASE_TAPS_PER_PHASE = 16U;
-    static constexpr uint32_t MAX_POLYPHASE_UPSAMPLE = 512U;
-
-    void buildFilter();
     Clock::duration durationOfInputFrames(size_t frames) const noexcept;
     static float clampUnit(float value) noexcept {
         if (value > 1.0F) return 1.0F;
@@ -98,79 +96,10 @@ class MacSoundResampler {
             appendOutput(stereo, frames, chunkAt, emit);
             return;
         }
-
-        const size_t histCount = historyFrames_ * PC_SOUND_CHANNELS;
-        const size_t inputSamples = frames * PC_SOUND_CHANNELS;
-        for (size_t i = 0U; i < histCount; ++i) { work_[i] = history_[i]; }
-        for (size_t i = 0U; i < inputSamples; ++i) { work_[histCount + i] = stereo[i]; }
-
-        const size_t resampledCapFrames = resampled_.size() / PC_SOUND_CHANNELS;
-        size_t emittedFrames = 0U;
-        auto flushResampled =
-            [&](size_t count) noexcept(
-                std::is_nothrow_invocable_v<EmitFn&, PcSoundBlock, Clock::time_point>) {
-                const auto offsetNs =
-                    static_cast<int64_t>((emittedFrames * 1'000'000'000ULL) / AUDIO_SAMPLE_RATE);
-                appendOutput(resampled_.data(), count, chunkAt + std::chrono::nanoseconds(offsetNs),
-                             emit);
-                emittedFrames += count;
-            };
-
-        if (linearFallback_) {
-            const auto limit = static_cast<double>(frames);
-            size_t produced = 0U;
-            while (linearPos_ < limit) {
-                const auto i0 = static_cast<size_t>(linearPos_);
-                const auto frac = static_cast<float>(linearPos_ - static_cast<double>(i0));
-                const size_t idx0 = (i0 + historyFrames_ - 1U) * PC_SOUND_CHANNELS;
-                const size_t idx1 = (i0 + historyFrames_) * PC_SOUND_CHANNELS;
-                resampled_[produced * PC_SOUND_CHANNELS] =
-                    clampUnit(work_[idx0] + (work_[idx1] - work_[idx0]) * frac);
-                resampled_[produced * PC_SOUND_CHANNELS + 1U] =
-                    clampUnit(work_[idx0 + 1U] + (work_[idx1 + 1U] - work_[idx0 + 1U]) * frac);
-                ++produced;
-                linearPos_ += linearStep_;
-                if (produced == resampledCapFrames) {
-                    flushResampled(produced);
-                    produced = 0U;
-                }
-            }
-            if (produced > 0U) flushResampled(produced);
-            linearPos_ -= limit;
-            for (size_t i = 0U; i < histCount; ++i) { history_[i] = work_[inputSamples + i]; }
-            return;
-        }
-
-        const int64_t totalFrames =
-            static_cast<int64_t>(historyFrames_) + static_cast<int64_t>(frames);
-        const auto up = static_cast<int64_t>(upFactor_);
-        const auto down = static_cast<int64_t>(downFactor_);
-        size_t produced = 0U;
-        while (phasePos_ / up <= totalFrames - 1) {
-            const auto phase = static_cast<size_t>(phasePos_ % up);
-            const auto newest = static_cast<size_t>(phasePos_ / up);
-            const float* const branch = taps_.data() + phase * tapsPerPhase_;
-            float left = 0.0F;
-            float right = 0.0F;
-            for (size_t t = 0U; t < tapsPerPhase_; ++t) {
-                const size_t idx = (newest - t) * PC_SOUND_CHANNELS;
-                const float coeff = branch[t];
-                left += coeff * work_[idx];
-                right += coeff * work_[idx + 1U];
-            }
-            resampled_[produced * PC_SOUND_CHANNELS] = clampUnit(left);
-            resampled_[produced * PC_SOUND_CHANNELS + 1U] = clampUnit(right);
-            ++produced;
-            phasePos_ += down;
-            if (produced == resampledCapFrames) {
-                flushResampled(produced);
-                produced = 0U;
-            }
-        }
-        if (produced > 0U) flushResampled(produced);
-
-        for (size_t i = 0U; i < histCount; ++i) { history_[i] = work_[inputSamples + i]; }
-        phasePos_ -= static_cast<int64_t>(frames) * up;
+        const size_t capFrames = resampled_.size() / PC_SOUND_CHANNELS;
+        const size_t produced =
+            resampler_.process(stereo, frames, resampled_.data(), capFrames, false, true);
+        if (produced > 0U) appendOutput(resampled_.data(), produced, chunkAt, emit);
     }
 
     template <typename EmitFn>
@@ -201,18 +130,7 @@ class MacSoundResampler {
 
     uint32_t inSampleRateHz_ = AUDIO_SAMPLE_RATE;
     uint32_t inChannels_ = PC_SOUND_CHANNELS;
-    uint32_t upFactor_ = 1U;
-    uint32_t downFactor_ = 1U;
-    size_t tapsPerPhase_ = 0U;
-    size_t historyFrames_ = 0U;
-    bool linearFallback_ = false;
-    double linearStep_ = 1.0;
-    double linearPos_ = 0.0;
-    int64_t phasePos_ = 0;
-
-    std::vector<float> taps_;
-    std::vector<float> history_;
-    std::vector<float> work_;
+    satellite::audio::PolyphaseResampler resampler_{};
     std::vector<float> stereoScratch_;
     std::vector<float> resampled_;
 

@@ -414,6 +414,16 @@ ONE_HOME = (
         "own H.264/HEVC RBSP bitstream parsing and writing",
         {"src/core/screen/bitstream_vui_internal.h": "is where they are"},
     ),
+    OneHome(
+        re.compile(
+            r"\b(?:buildFilter\s*\(|(?:class|struct)\s+PolyphaseResampler\b|0\.35875\b|0\.42[fF]?\s*-)"
+        ),
+        "PolyphaseResampler (core/audio/polyphase_resampler.h) owns polyphase windowed-sinc audio resampling",
+        {
+            "src/core/audio/polyphase_resampler.h": "declares it",
+            "src/core/audio/polyphase_resampler.cpp": "implements it",
+        },
+    ),
 )
 
 # ── Law A8 constants ─────────────────────────────────────────────────────────
@@ -1294,9 +1304,14 @@ def run_self_test() -> int:
         assert [c for c in by_hand if not ONE_HOME[2].pattern.search(c)] == []
         assert [o for o in others if ONE_HOME[2].pattern.search(o)] == []
         # Duplicate RBSP bitstream readers/writers outside bitstream_vui_internal.h are caught.
-        assert ONE_HOME[-1].pattern.search("class RbspWriter {") is not None
-        assert ONE_HOME[-1].pattern.search("struct BitReader {") is not None
-        assert ONE_HOME[-1].pattern.search("FixedBitWriter w;") is None
+        assert ONE_HOME[-2].pattern.search("class RbspWriter {") is not None
+        assert ONE_HOME[-2].pattern.search("struct BitReader {") is not None
+        assert ONE_HOME[-2].pattern.search("FixedBitWriter w;") is None
+        # Duplicate polyphase/Blackman resamplers outside polyphase_resampler.{h,cpp} are caught.
+        assert ONE_HOME[-1].pattern.search("void buildFilter() {") is not None
+        assert ONE_HOME[-1].pattern.search("0.42f - 0.5f * std::cos(x)") is not None
+        assert ONE_HOME[-1].pattern.search("0.35875 - 0.48829 * std::cos(t)") is not None
+        assert ONE_HOME[-1].pattern.search("PolyphaseResampler resampler_;") is None
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"

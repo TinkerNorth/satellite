@@ -6,16 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <numbers>
-#include <numeric>
 
 namespace satellite::screen {
 
 namespace {
 
-constexpr size_t POLYPHASE_BASE_TAPS = 24;
-constexpr uint32_t MAX_POLYPHASE_UPSAMPLE = 512;
-constexpr double RESAMPLER_CUTOFF_RATIO = 0.90;
 constexpr float TOP_SIDE_GAIN = 0.5F;
 constexpr float TOP_CENTER_GAIN = 0.35355339F; // 1 / (2 * sqrt(2))
 constexpr float I16_SCALE = 1.0F / 32768.0F;
@@ -342,34 +337,19 @@ bool WinPcmPipeline::configure(const WinPcmFormat& format, bool preserveMulticha
                           : static_cast<uint8_t>(PC_SOUND_CHANNELS);
     matrix_ = buildWinDownmixMatrix(format.channels, format.channelMask);
 
-    const uint32_t g = std::gcd(format.sampleRateHz, AUDIO_SAMPLE_RATE);
-    upsample_ = AUDIO_SAMPLE_RATE / g;
-    downsample_ = format.sampleRateHz / g;
-    linearFallback_ = false;
-    tapsPerPhase_ = 0;
-    groupDelayUs_ = 0.0;
-    taps_.clear();
-
-    if (upsample_ != 1 || downsample_ != 1) {
-        if (upsample_ <= MAX_POLYPHASE_UPSAMPLE) {
-            buildFilter();
-        } else {
-            linearFallback_ = true;
-            linearStep_ =
-                static_cast<double>(format.sampleRateHz) / static_cast<double>(AUDIO_SAMPLE_RATE);
-        }
+    if (!resampler_.configure(format.sampleRateHz, AUDIO_SAMPLE_RATE, outputChannels_,
+                              SLICE_INPUT_FRAMES)) {
+        return false;
     }
 
     // Pre-size every scratch buffer for outputChannels_ so push() never allocates.
     const size_t ch = outputChannels_;
     stereoScratch_.assign(SLICE_INPUT_FRAMES * ch, 0.0F);
-    const size_t histFrames = linearFallback_ ? 1 : (tapsPerPhase_ > 0 ? tapsPerPhase_ - 1 : 0);
-    history_.assign(histFrames * ch, 0.0F);
-    work_.assign((histFrames + SLICE_INPUT_FRAMES) * ch, 0.0F);
-
-    const size_t maxOutFrames =
-        (SLICE_INPUT_FRAMES * static_cast<size_t>(AUDIO_SAMPLE_RATE)) / format.sampleRateHz + 4;
-    resampledScratch_.assign(maxOutFrames * ch, 0.0F);
+    if (resampler_.identity()) {
+        resampledScratch_.clear();
+    } else {
+        resampledScratch_.assign(resampler_.maxOutputFrames(SLICE_INPUT_FRAMES) * ch, 0.0F);
+    }
 
     configured_ = true;
     reset();
@@ -377,137 +357,11 @@ bool WinPcmPipeline::configure(const WinPcmFormat& format, bool preserveMulticha
 }
 
 void WinPcmPipeline::reset() noexcept {
-    std::fill(history_.begin(), history_.end(), 0.0F);
+    resampler_.reset();
     std::fill(block_.begin(), block_.end(), 0.0F);
-    const size_t histFrames = linearFallback_ ? 1 : (tapsPerPhase_ > 0 ? tapsPerPhase_ - 1 : 0);
-    phasePos_ = static_cast<int64_t>(histFrames) * static_cast<int64_t>(upsample_);
-    linearPos_ = 0.0;
-    historyAllZero_ = true;
     blockFrames_ = 0;
     blockStartValid_ = false;
     pendingNonSilent_ = false;
-}
-
-void WinPcmPipeline::buildFilter() {
-    const uint32_t l = upsample_;
-    const uint32_t m = downsample_;
-    tapsPerPhase_ =
-        (m > l) ? static_cast<size_t>((POLYPHASE_BASE_TAPS * m + l - 1) / l) : POLYPHASE_BASE_TAPS;
-
-    const size_t totalTaps = tapsPerPhase_ * static_cast<size_t>(l);
-    const double cutoff = RESAMPLER_CUTOFF_RATIO * 0.5 / static_cast<double>(std::max(l, m));
-    const double center = static_cast<double>(totalTaps - 1) * 0.5;
-
-    std::vector<double> proto(totalTaps, 0.0);
-    for (size_t i = 0; i < totalTaps; ++i) {
-        const double x = static_cast<double>(i) - center;
-        const double arg = 2.0 * std::numbers::pi * cutoff * x;
-        const double sinc = (x == 0.0) ? (2.0 * cutoff) : (std::sin(arg) / (std::numbers::pi * x));
-        const double ratio = static_cast<double>(i) / static_cast<double>(totalTaps - 1);
-        const double window = 0.42 - 0.5 * std::cos(2.0 * std::numbers::pi * ratio) +
-                              0.08 * std::cos(4.0 * std::numbers::pi * ratio);
-        proto[i] = sinc * window * static_cast<double>(l);
-    }
-
-    taps_.assign(totalTaps, 0.0F);
-    for (size_t p = 0; p < l; ++p) {
-        double phaseSum = 0.0;
-        for (size_t t = 0; t < tapsPerPhase_; ++t) {
-            phaseSum += proto[p + t * static_cast<size_t>(l)];
-        }
-        const double norm = (phaseSum > 1e-9) ? (1.0 / phaseSum) : 1.0;
-        for (size_t t = 0; t < tapsPerPhase_; ++t) {
-            taps_[p * tapsPerPhase_ + t] =
-                static_cast<float>(proto[p + t * static_cast<size_t>(l)] * norm);
-        }
-    }
-
-    // Group delay of the symmetric prototype in input frames converted to microseconds.
-    groupDelayUs_ = (static_cast<double>(tapsPerPhase_ - 1) * 0.5) * 1'000'000.0 /
-                    static_cast<double>(format_.sampleRateHz);
-}
-
-size_t WinPcmPipeline::resampleSlice(const float* inPcm, size_t inFrames,
-                                     bool inputAllZero) noexcept {
-    if (inFrames == 0) return 0;
-    const size_t ch = outputChannels_;
-
-    if (isIdentityRate()) {
-        std::memcpy(resampledScratch_.data(), inPcm, inFrames * ch * sizeof(float));
-        return inFrames;
-    }
-
-    if (linearFallback_) {
-        const size_t histFrames = 1;
-        std::copy(history_.begin(), history_.end(), work_.begin());
-        std::memcpy(work_.data() + histFrames * ch, inPcm, inFrames * ch * sizeof(float));
-        const auto limit = static_cast<double>(inFrames);
-        size_t outFrames = 0;
-        while (linearPos_ < limit) {
-            const auto i0 = static_cast<size_t>(linearPos_);
-            const auto frac = static_cast<float>(linearPos_ - static_cast<double>(i0));
-            const size_t idx0 = (i0 + histFrames - 1) * ch;
-            const size_t idx1 = (i0 + histFrames) * ch;
-            for (size_t c = 0U; c < ch; ++c) {
-                resampledScratch_[outFrames * ch + c] =
-                    work_[idx0 + c] + (work_[idx1 + c] - work_[idx0 + c]) * frac;
-            }
-            ++outFrames;
-            linearPos_ += linearStep_;
-        }
-        linearPos_ -= limit;
-        std::memcpy(history_.data(), work_.data() + inFrames * ch, histFrames * ch * sizeof(float));
-        historyAllZero_ = inputAllZero && spanAllZero(history_.data(), history_.size());
-        return outFrames;
-    }
-
-    const size_t histFrames = tapsPerPhase_ - 1;
-    const auto l = static_cast<int64_t>(upsample_);
-    const auto m = static_cast<int64_t>(downsample_);
-    const auto total = static_cast<int64_t>(histFrames) + static_cast<int64_t>(inFrames);
-
-    // Silence fast-path: exact zero history and exact zero input yield exact zero output.
-    if (inputAllZero && historyAllZero_) {
-        size_t outFrames = 0;
-        while (phasePos_ / l <= total - 1) {
-            ++outFrames;
-            phasePos_ += m;
-        }
-        std::fill_n(resampledScratch_.data(), outFrames * ch, 0.0F);
-        phasePos_ -= static_cast<int64_t>(inFrames) * l;
-        return outFrames;
-    }
-
-    if (histFrames > 0) {
-        std::memcpy(work_.data(), history_.data(), histFrames * ch * sizeof(float));
-    }
-    std::memcpy(work_.data() + histFrames * ch, inPcm, inFrames * ch * sizeof(float));
-
-    size_t outFrames = 0;
-    while (phasePos_ / l <= total - 1) {
-        const auto phase = static_cast<size_t>(phasePos_ % l);
-        const int64_t newest = phasePos_ / l;
-        const float* branch = taps_.data() + phase * tapsPerPhase_;
-        for (size_t c = 0U; c < ch; ++c) {
-            float acc = 0.0F;
-            for (size_t t = 0; t < tapsPerPhase_; ++t) {
-                const auto idx = static_cast<size_t>(newest - static_cast<int64_t>(t));
-                acc += branch[t] * work_[idx * ch + c];
-            }
-            resampledScratch_[outFrames * ch + c] = clampUnit(acc);
-        }
-        ++outFrames;
-        phasePos_ += m;
-    }
-
-    if (histFrames > 0) {
-        std::memcpy(history_.data(), work_.data() + inFrames * ch, histFrames * ch * sizeof(float));
-        historyAllZero_ = spanAllZero(history_.data(), history_.size());
-    } else {
-        historyAllZero_ = true;
-    }
-    phasePos_ -= static_cast<int64_t>(inFrames) * l;
-    return outFrames;
 }
 
 void WinPcmPipeline::emitFrames(const float* pcm, size_t frames,
@@ -557,7 +411,8 @@ void WinPcmPipeline::push(const uint8_t* data, size_t inputFrames, bool silent,
     const size_t ch = outputChannels_;
     const size_t frameStride = bytesPerSample(format_.encoding) * format_.channels;
     const auto delayUs =
-        std::chrono::microseconds(static_cast<int64_t>(std::llround(groupDelayUs_)));
+        std::chrono::microseconds(static_cast<int64_t>(std::llround(resampler_.groupDelayUs())));
+    const size_t resampledCapFrames = resampledScratch_.size() / ch;
 
     size_t offset = 0;
     while (offset < inputFrames) {
@@ -572,13 +427,19 @@ void WinPcmPipeline::push(const uint8_t* data, size_t inputFrames, bool silent,
         const bool sliceZero = silent || spanAllZero(stereoScratch_.data(), slice * ch);
         if (!sliceZero) pendingNonSilent_ = true;
 
-        const size_t outFrames = resampleSlice(stereoScratch_.data(), slice, sliceZero);
         const auto sliceTime = packetStart + framesToMicros(offset, format_.sampleRateHz) - delayUs;
-        emitFrames(resampledScratch_.data(), outFrames, sliceTime, sink);
+        if (resampler_.identity()) {
+            emitFrames(stereoScratch_.data(), slice, sliceTime, sink);
+        } else {
+            const size_t outFrames =
+                resampler_.process(stereoScratch_.data(), slice, resampledScratch_.data(),
+                                   resampledCapFrames, sliceZero, true);
+            emitFrames(resampledScratch_.data(), outFrames, sliceTime, sink);
+        }
         offset += slice;
     }
 
-    if (silent && historyAllZero_ && blockFrames_ == 0) pendingNonSilent_ = false;
+    if (silent && resampler_.historyAllZero() && blockFrames_ == 0) pendingNonSilent_ = false;
 }
 
 void WinPcmPipeline::flushSilenceTail(size_t tailBlocks, std::chrono::steady_clock::time_point now,

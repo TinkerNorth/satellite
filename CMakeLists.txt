@@ -230,7 +230,7 @@ set(SATELLITE_CORE_SOURCES
     src/core/crash_reporting.cpp
     src/core/log_writer.cpp
     src/core/event_broadcaster.cpp
-    src/core/audio/pcm_convert.cpp
+    src/core/audio/polyphase_resampler.cpp
     src/core/screen_sign.cpp
 )
 
@@ -1922,13 +1922,14 @@ satellite_add_pure_test(test_gamepad_mux tests/test_gamepad_mux.cpp)
 # lane whether or not that lane has a codec.
 satellite_add_pure_test(test_audio_jitter tests/test_audio_jitter.cpp)
 
-# The rational resampler (core/audio/audio_resampler.h), likewise header-only.
-# It exists because an emulated pad's own endpoints do not all run at the wire
-# rate (the DualShock 4 v2 persona is 32 kHz out / 16 kHz in), and a resampler
-# that is subtly wrong sounds like a chipmunk or an aliasing mess rather than
-# failing, so the suite asserts spectral behaviour and not just sample counts.
+# The controller-audio rational resampler (core/audio/audio_resampler.h, backed
+# by core/audio/polyphase_resampler.cpp). It exists because an emulated pad's
+# own endpoints do not all run at the wire rate (the DualShock 4 v2 persona is
+# 32 kHz out / 16 kHz in), and a resampler that is subtly wrong sounds like a
+# chipmunk or an aliasing mess rather than failing, so the suite asserts
+# spectral behaviour and not just sample counts.
 satellite_add_pure_test(test_audio_resampler tests/test_audio_resampler.cpp)
-satellite_add_pure_test(test_pcm_convert tests/test_pcm_convert.cpp)
+satellite_add_pure_test(test_polyphase_resampler tests/test_polyphase_resampler.cpp)
 
 # The haptic-waveform-to-motor-strength reduction (core/audio/haptic_envelope.h),
 # header-only. It is what a client with plain motors feels from a game that only

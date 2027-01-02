@@ -37,6 +37,25 @@ class RecordingSink final : public ISoundSink {
 
     void onSoundFailed(int64_t code) noexcept override { failedCode_ = code; }
 
+    void onAudio(const PcAudioBlock& block, Clock::time_point capturedAt) noexcept override {
+        try {
+            MultiBlock copy;
+            copy.channels = block.channels;
+            copy.capturedAt = capturedAt;
+            copy.samples.assign(block.interleaved,
+                                block.interleaved + size_t{block.frames} * block.channels);
+            multiBlocks_.push_back(std::move(copy));
+        } catch (...) { overflow_ = true; }
+    }
+
+    struct MultiBlock {
+        uint8_t channels = 0;
+        std::vector<float> samples;
+        Clock::time_point capturedAt{};
+    };
+
+    const std::vector<MultiBlock>& multiBlocks() const { return multiBlocks_; }
+
     std::vector<float> flattened() const {
         std::vector<float> out;
         out.reserve(blocks_.size() * PC_SOUND_BLOCK_SAMPLES);
@@ -51,6 +70,7 @@ class RecordingSink final : public ISoundSink {
 
   private:
     std::vector<Block> blocks_;
+    std::vector<MultiBlock> multiBlocks_;
     int64_t failedCode_ = 0;
     bool overflow_ = false;
 };
@@ -391,6 +411,63 @@ void testSilenceAndTailFlush() {
     }
 }
 
+void testMultichannelResamplingAndGroupDelayTimestamp() {
+    TEST("5.1/7.1 multichannel resampling preserves discrete LFE while stereo downmix omits LFE "
+         "and timestamps compensate for groupDelayUs()");
+    for (const uint16_t ch : {uint16_t{6}, uint16_t{8}}) {
+        WinPcmPipeline multi;
+        const WinPcmFormat fmt{96000, ch, 0, WinSampleEncoding::Float32, 32};
+        EXPECT(multi.configure(fmt, /*preserveMultichannel=*/true));
+        EXPECT_EQ(multi.outputChannels(), static_cast<uint8_t>(ch));
+        EXPECT(multi.groupDelayUs() > 100.0);
+
+        const size_t inFrames = 9600U; // 100 ms at 96 kHz
+        std::vector<float> in(inFrames * ch, 0.0F);
+        for (size_t f = 0U; f < inFrames; ++f) {
+            const double t = static_cast<double>(f) / 96000.0;
+            // Put 1 kHz on FL (Windows idx 0) and 80 Hz on LFE (Windows idx 3).
+            in[f * ch + 0U] =
+                0.6F * static_cast<float>(std::sin(2.0 * std::numbers::pi * 1000.0 * t));
+            in[f * ch + 3U] =
+                0.5F * static_cast<float>(std::sin(2.0 * std::numbers::pi * 80.0 * t));
+        }
+
+        RecordingSink sink;
+        const Clock::time_point t0 = Clock::now();
+        multi.push(reinterpret_cast<const uint8_t*>(in.data()), inFrames, false, t0, sink);
+        EXPECT(sink.blocks().empty());
+        EXPECT(sink.multiBlocks().size() >= 19U);
+        EXPECT_EQ(sink.multiBlocks()[0].channels, static_cast<uint8_t>(ch));
+
+        // First block timestamp must be shifted earlier by groupDelayUs().
+        const auto shiftUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 t0 - sink.multiBlocks()[0].capturedAt)
+                                 .count();
+        EXPECT_TELLING(
+            std::abs(shiftUs - static_cast<int64_t>(std::llround(multi.groupDelayUs()))) <= 2,
+            "shiftUs=" << shiftUs << " groupDelayUs=" << multi.groupDelayUs());
+
+        // In RFC 7845 Vorbis order, FL is index 0 and LFE is the last channel (5 or 7).
+        double flSq = 0.0;
+        double lfeSq = 0.0;
+        size_t count = 0U;
+        for (size_t b = 2U; b < sink.multiBlocks().size(); ++b) {
+            const auto& samples = sink.multiBlocks()[b].samples;
+            for (size_t f = 0U; f < PC_SOUND_BLOCK_FRAMES; ++f) {
+                const double fl = samples[f * ch + 0U];
+                const double lfe = samples[f * ch + (ch - 1U)];
+                flSq += fl * fl;
+                lfeSq += lfe * lfe;
+                ++count;
+            }
+        }
+        const double flRms = std::sqrt(flSq / static_cast<double>(count));
+        const double lfeRms = std::sqrt(lfeSq / static_cast<double>(count));
+        EXPECT_TELLING(flRms > 0.35 && flRms < 0.50, "ch=" << ch << " flRms=" << flRms);
+        EXPECT_TELLING(lfeRms > 0.30 && lfeRms < 0.42, "ch=" << ch << " lfeRms=" << lfeRms);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -403,5 +480,6 @@ int main() {
         testAntiAliasingDecimation();
         testStreamingChunkInvariance();
         testSilenceAndTailFlush();
+        testMultichannelResamplingAndGroupDelayTimestamp();
     });
 }
