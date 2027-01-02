@@ -2,17 +2,30 @@
 #include "core/screen/bitstream_vui.h"
 
 #include "core/bits.h"
+#include "core/screen/bitstream_vui_internal.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdint>
 
 namespace satellite::screen {
 
 namespace {
 
-constexpr uint32_t MAX_EXP_GOLOMB_ZEROS = 31U;
+using detail::ANNEX_B_START_CODE;
+using detail::appendEscapedAnnexBNal;
+using detail::BitReader;
+using detail::BitWriter;
+using detail::findRbspStopBitPos;
+using detail::FixedBitWriter;
+using detail::h264NalType;
+using detail::hevcNalType;
+using detail::isBaseLayerHevcSps;
+using detail::isH264HighProfile;
+using detail::nalToRbspStack;
+using detail::nextAnnexBNalSlice;
+using detail::STACK_RBSP_CAPACITY;
+
 constexpr uint32_t H264_EXTENDED_SAR = 255U;
 constexpr uint32_t H264_DEFAULT_LOG2_MAX_MV_LEN = 16U;
 constexpr uint32_t MAX_HEVC_SUB_LAYERS_MINUS1 = 6U;
@@ -20,266 +33,6 @@ constexpr uint32_t MAX_CPB_CNT = 32U;
 constexpr uint32_t MAX_POC_CYCLE = 255U;
 constexpr uint32_t MAX_H264_BIT_DEPTH_MINUS8 = 6U;
 constexpr uint32_t MAX_HEVC_BIT_DEPTH_MINUS8 = 8U;
-constexpr size_t STACK_RBSP_CAPACITY = 1024U;
-constexpr std::array<uint8_t, 4> ANNEX_B_START_CODE = {0x00U, 0x00U, 0x00U, 0x01U};
-
-class BitReader {
-  public:
-    explicit BitReader(std::span<const uint8_t> data) noexcept
-        : data_(data), totalBits_(data.size() * 8U) {}
-
-    bool bitAt(size_t index) const noexcept {
-        if (index >= totalBits_) return false;
-        const uint32_t byteVal = bits::u32(data_[index >> 3U]);
-        const auto bitOffset = static_cast<uint32_t>(7U - (index & 7U));
-        return bits::anySet(byteVal, 1U << bitOffset);
-    }
-
-    uint32_t readBits(uint32_t count) noexcept {
-        if (count == 0U) return 0U;
-        if (error_ || count > 32U || bitPos_ + count > totalBits_) {
-            error_ = true;
-            return 0U;
-        }
-        uint32_t out = 0U;
-        for (uint32_t i = 0U; i < count; ++i) {
-            out = (out << 1U) | (bitAt(bitPos_) ? 1U : 0U);
-            ++bitPos_;
-        }
-        return out;
-    }
-
-    bool readFlag() noexcept { return readBits(1U) != 0U; }
-
-    uint32_t readUe() noexcept {
-        uint32_t leadingZeros = 0U;
-        while (!error_) {
-            if (bitPos_ >= totalBits_) {
-                error_ = true;
-                return 0U;
-            }
-            const bool bit = bitAt(bitPos_);
-            ++bitPos_;
-            if (bit) break;
-            ++leadingZeros;
-            if (leadingZeros > MAX_EXP_GOLOMB_ZEROS) {
-                error_ = true;
-                return 0U;
-            }
-        }
-        if (error_ || leadingZeros == 0U) return 0U;
-        const uint32_t suffix = readBits(leadingZeros);
-        if (error_) return 0U;
-        const uint64_t codeNum = ((1ULL << leadingZeros) - 1ULL) + bits::u64(suffix);
-        if (codeNum > UINT32_MAX) {
-            error_ = true;
-            return 0U;
-        }
-        return static_cast<uint32_t>(codeNum);
-    }
-
-    int32_t readSe() noexcept {
-        const uint32_t codeNum = readUe();
-        if (error_ || codeNum == 0U) return 0;
-        const uint64_t magnitude = (bits::u64(codeNum) + 1ULL) >> 1U;
-        if (bits::anySet(codeNum, 1U)) {
-            if (magnitude > 0x7FFFFFFFULL) {
-                error_ = true;
-                return 0;
-            }
-            return static_cast<int32_t>(magnitude);
-        }
-        if (magnitude > 0x80000000ULL) {
-            error_ = true;
-            return 0;
-        }
-        return static_cast<int32_t>(-static_cast<int64_t>(magnitude));
-    }
-
-    void skipBits(uint32_t count) noexcept {
-        if (error_ || bitPos_ + count > totalBits_) {
-            error_ = true;
-            return;
-        }
-        bitPos_ += count;
-    }
-
-    void skipUe() noexcept { (void)readUe(); }
-    void skipSe() noexcept { (void)readSe(); }
-
-    bool ok() const noexcept { return !error_; }
-    size_t bitPos() const noexcept { return bitPos_; }
-
-  private:
-    std::span<const uint8_t> data_;
-    size_t totalBits_ = 0U;
-    size_t bitPos_ = 0U;
-    bool error_ = false;
-};
-
-class FixedBitWriter {
-  public:
-    void writeBit(bool bit) noexcept {
-        const auto bitInByte = static_cast<uint32_t>(bitCount_ & 7U);
-        if (bitInByte == 0U) {
-            if (size_ >= bytes_.size()) {
-                overflow_ = true;
-                return;
-            }
-            bytes_[size_++] = 0U;
-        }
-        if (overflow_) return;
-        if (bit) {
-            const uint32_t updated = bits::u32(bytes_[size_ - 1U]) | (1U << (7U - bitInByte));
-            bytes_[size_ - 1U] = bits::lowByte(updated);
-        }
-        ++bitCount_;
-    }
-
-    void writeBits(uint32_t value, uint32_t count) noexcept {
-        if (count > 32U) return;
-        for (uint32_t i = count; i > 0U; --i) { writeBit(bits::anySet(value, 1U << (i - 1U))); }
-    }
-
-    void writeFlag(bool value) noexcept { writeBit(value); }
-
-    void writeUe(uint32_t value) noexcept {
-        const uint64_t codeNum = bits::u64(value) + 1ULL;
-        const auto bitLen = static_cast<uint32_t>(std::bit_width(codeNum));
-        const uint32_t leadingZeros = bitLen - 1U;
-        for (uint32_t i = 0U; i < leadingZeros; ++i) writeBit(false);
-        for (uint32_t i = bitLen; i > 0U; --i) { writeBit(((codeNum >> (i - 1U)) & 1ULL) != 0ULL); }
-    }
-
-    void writeRbspTrailingBits() noexcept {
-        writeBit(true);
-        while ((bitCount_ & 7U) != 0U) writeBit(false);
-    }
-
-    void copyRangeFrom(const BitReader& reader, size_t startBit, size_t bitCount) noexcept {
-        for (size_t i = 0U; i < bitCount; ++i) writeBit(reader.bitAt(startBit + i));
-    }
-
-    bool overflow() const noexcept { return overflow_; }
-    std::span<const uint8_t> bytes() const noexcept { return {bytes_.data(), size_}; }
-
-  private:
-    std::array<uint8_t, STACK_RBSP_CAPACITY> bytes_{};
-    size_t size_ = 0U;
-    size_t bitCount_ = 0U;
-    bool overflow_ = false;
-};
-
-bool nalToRbspStack(std::span<const uint8_t> nal, std::array<uint8_t, STACK_RBSP_CAPACITY>& dst,
-                    size_t& outSize) noexcept {
-    outSize = 0U;
-    uint32_t zeroCount = 0U;
-    for (const uint8_t byte : nal) {
-        if (zeroCount >= 2U && byte == 0x03U) {
-            zeroCount = 0U;
-            continue;
-        }
-        if (outSize >= dst.size()) return false;
-        dst[outSize++] = byte;
-        zeroCount = (byte == 0x00U) ? (zeroCount + 1U) : 0U;
-    }
-    return true;
-}
-
-void appendEscapedAnnexBNal(std::span<const uint8_t> nalHeader, std::span<const uint8_t> rbsp,
-                            std::vector<uint8_t>& out) {
-    out.insert(out.end(), ANNEX_B_START_CODE.begin(), ANNEX_B_START_CODE.end());
-    out.insert(out.end(), nalHeader.begin(), nalHeader.end());
-    uint32_t zeroCount = 0U;
-    for (const uint8_t byte : rbsp) {
-        if (zeroCount == 2U && byte <= 0x03U) {
-            out.push_back(0x03U);
-            zeroCount = 0U;
-        }
-        out.push_back(byte);
-        zeroCount = (byte == 0x00U) ? (zeroCount + 1U) : 0U;
-    }
-}
-
-class BitWriter {
-  public:
-    void writeBit(bool bit) {
-        const auto bitInByte = static_cast<uint32_t>(bitCount_ & 7U);
-        if (bitInByte == 0U) bytes_.push_back(0U);
-        if (bit) {
-            const uint32_t updated = bits::u32(bytes_.back()) | (1U << (7U - bitInByte));
-            bytes_.back() = bits::lowByte(updated);
-        }
-        ++bitCount_;
-    }
-
-    void writeBits(uint32_t value, uint32_t count) {
-        if (count > 32U) return;
-        for (uint32_t i = count; i > 0U; --i) { writeBit(bits::anySet(value, 1U << (i - 1U))); }
-    }
-
-    void writeFlag(bool value) { writeBit(value); }
-
-    void writeUe(uint32_t value) {
-        const uint64_t codeNum = bits::u64(value) + 1ULL;
-        const auto bitLen = static_cast<uint32_t>(std::bit_width(codeNum));
-        const uint32_t leadingZeros = bitLen - 1U;
-        for (uint32_t i = 0U; i < leadingZeros; ++i) writeBit(false);
-        for (uint32_t i = bitLen; i > 0U; --i) { writeBit(((codeNum >> (i - 1U)) & 1ULL) != 0ULL); }
-    }
-
-    void writeRbspTrailingBits() {
-        writeBit(true);
-        while ((bitCount_ & 7U) != 0U) writeBit(false);
-    }
-
-    void copyRangeFrom(const BitReader& reader, size_t startBit, size_t bitCount) {
-        for (size_t i = 0U; i < bitCount; ++i) writeBit(reader.bitAt(startBit + i));
-    }
-
-    const std::vector<uint8_t>& bytes() const noexcept { return bytes_; }
-
-  private:
-    std::vector<uint8_t> bytes_;
-    size_t bitCount_ = 0U;
-};
-
-bool isStartCode3(std::span<const uint8_t> data, size_t pos) noexcept {
-    return pos + 2U < data.size() && data[pos] == 0x00U && data[pos + 1U] == 0x00U &&
-           data[pos + 2U] == 0x01U;
-}
-
-bool isStartCode4(std::span<const uint8_t> data, size_t pos) noexcept {
-    return pos + 3U < data.size() && data[pos] == 0x00U && data[pos + 1U] == 0x00U &&
-           data[pos + 2U] == 0x00U && data[pos + 3U] == 0x01U;
-}
-
-size_t startCodeLengthAt(std::span<const uint8_t> data, size_t pos) noexcept {
-    if (isStartCode4(data, pos)) return 4U;
-    if (isStartCode3(data, pos)) return 3U;
-    return 0U;
-}
-
-bool isH264HighProfile(uint8_t profileIdc) noexcept {
-    switch (profileIdc) {
-    case 44U:
-    case 83U:
-    case 86U:
-    case 100U:
-    case 110U:
-    case 118U:
-    case 122U:
-    case 128U:
-    case 134U:
-    case 135U:
-    case 138U:
-    case 139U:
-    case 244U:
-        return true;
-    default:
-        return false;
-    }
-}
 
 bool skipH264ScalingList(BitReader& reader, uint32_t listSize) noexcept {
     int64_t lastScale = 8;
@@ -307,15 +60,6 @@ bool skipH264HrdParameters(BitReader& reader) noexcept {
     }
     reader.skipBits(20U);
     return reader.ok();
-}
-
-std::optional<size_t> findRbspStopBitPos(std::span<const uint8_t> rbsp) noexcept {
-    size_t endByte = rbsp.size();
-    while (endByte > 0U && rbsp[endByte - 1U] == 0x00U) --endByte;
-    if (endByte == 0U) return std::nullopt;
-    const uint8_t lastByte = rbsp[endByte - 1U];
-    const auto trailingZeros = static_cast<uint32_t>(std::countr_zero(lastByte));
-    return (endByte - 1U) * 8U + (7U - trailingZeros);
 }
 
 struct H264SpsParseState {
@@ -480,7 +224,7 @@ bool parseH264Vui(BitReader& reader, H264SpsParseState& state) noexcept {
     return reader.ok();
 }
 
-void writeBt709VideoSignalType(BitWriter& writer, uint8_t videoFormat) {
+template <typename Writer> void writeBt709VideoSignalType(Writer& writer, uint8_t videoFormat) {
     writer.writeFlag(true); // video_signal_type_present_flag
     writer.writeBits(bits::u32(videoFormat) & 0x07U, 3U);
     writer.writeFlag(false); // video_full_range_flag = 0 (limited range)
@@ -488,6 +232,40 @@ void writeBt709VideoSignalType(BitWriter& writer, uint8_t videoFormat) {
     writer.writeBits(VUI_COLOUR_BT709, 8U);
     writer.writeBits(VUI_COLOUR_BT709, 8U);
     writer.writeBits(VUI_COLOUR_BT709, 8U);
+}
+
+template <typename Writer>
+void writePatchedH264Sps(Writer& writer, const BitReader& reader, const H264SpsParseState& state) {
+    if (!state.info.vuiPresent) {
+        writer.copyRangeFrom(reader, 0U, state.vuiFlagBitPos);
+        writer.writeFlag(true);  // vui_parameters_present_flag
+        writer.writeFlag(false); // aspect_ratio_info_present_flag
+        writer.writeFlag(false); // overscan_info_present_flag
+        writeBt709VideoSignalType(writer, VUI_VIDEO_FORMAT_UNSPECIFIED);
+        writer.writeFlag(false); // chroma_loc_info_present_flag
+        writer.writeFlag(false); // timing_info_present_flag
+        writer.writeFlag(false); // nal_hrd_parameters_present_flag
+        writer.writeFlag(false); // vcl_hrd_parameters_present_flag
+        writer.writeFlag(false); // pic_struct_present_flag
+        writer.writeFlag(true);  // bitstream_restriction_flag
+    } else {
+        writer.copyRangeFrom(reader, 0U, state.videoSignalTypeBitPos);
+        const uint8_t format = state.info.videoSignalTypePresent ? state.info.videoFormat
+                                                                 : VUI_VIDEO_FORMAT_UNSPECIFIED;
+        writeBt709VideoSignalType(writer, format);
+        writer.copyRangeFrom(reader, state.videoSignalTypeEndBitPos,
+                             state.restrictionFlagBitPos - state.videoSignalTypeEndBitPos);
+        writer.writeFlag(true); // bitstream_restriction_flag
+    }
+
+    writer.writeFlag(state.mvOverPicBoundaries);
+    writer.writeUe(state.maxBytesPerPicDenom);
+    writer.writeUe(state.maxBitsPerMbDenom);
+    writer.writeUe(state.log2MaxMvLengthH);
+    writer.writeUe(state.log2MaxMvLengthV);
+    writer.writeUe(0U);                      // max_num_reorder_frames = 0
+    writer.writeUe(state.info.maxRefFrames); // H.264 Annex E.2.1: >= max_num_ref_frames
+    writer.writeRbspTrailingBits();
 }
 
 struct HevcOrderingLayer {
@@ -509,7 +287,8 @@ struct HevcSpsParseState {
     size_t videoSignalTypeEndBitPos = 0U;
 };
 
-void writeHevcVideoSignalType(BitWriter& writer, uint8_t videoFormat, ColorProfile profile) {
+template <typename Writer>
+void writeHevcVideoSignalType(Writer& writer, uint8_t videoFormat, ColorProfile profile) {
     writer.writeFlag(true); // video_signal_type_present_flag
     writer.writeBits(bits::u32(videoFormat) & 0x07U, 3U);
     writer.writeFlag(false); // video_full_range_flag = 0 (limited range)
@@ -523,6 +302,48 @@ void writeHevcVideoSignalType(BitWriter& writer, uint8_t videoFormat, ColorProfi
         writer.writeBits(VUI_COLOUR_BT709, 8U);
         writer.writeBits(VUI_COLOUR_BT709, 8U);
     }
+}
+
+template <typename Writer>
+void writePatchedHevcSps(Writer& writer, const BitReader& reader, const HevcSpsParseState& state,
+                         size_t stopBitPos, ColorProfile profile) {
+    writer.copyRangeFrom(reader, 0U, state.orderingStartBitPos);
+    for (size_t i = 0U; i < state.layerCount; ++i) {
+        writer.writeUe(state.layers[i].maxDecPicBufferingMinus1);
+        writer.writeUe(0U); // sps_max_num_reorder_pics = 0
+        writer.writeUe(0U); // sps_max_latency_increase_plus1 = 0
+    }
+
+    const bool rewriteVui =
+        (profile == ColorProfile::Hdr10PqBt2020Limited) && state.parsedThroughVuiFlag;
+    if (rewriteVui && !state.info.vuiPresent) {
+        writer.copyRangeFrom(reader, state.orderingEndBitPos,
+                             state.vuiFlagBitPos - state.orderingEndBitPos);
+        writer.writeFlag(true);  // vui_parameters_present_flag
+        writer.writeFlag(false); // aspect_ratio_info_present_flag
+        writer.writeFlag(false); // overscan_info_present_flag
+        writeHevcVideoSignalType(writer, VUI_VIDEO_FORMAT_UNSPECIFIED, profile);
+        writer.writeFlag(false); // chroma_loc_info_present_flag
+        writer.writeFlag(false); // neutral_chroma_indication_flag
+        writer.writeFlag(false); // field_seq_flag
+        writer.writeFlag(false); // frame_field_info_present_flag
+        writer.writeFlag(false); // default_display_window_flag
+        writer.writeFlag(false); // vui_timing_info_present_flag
+        writer.writeFlag(false); // bitstream_restriction_flag
+        writer.copyRangeFrom(reader, state.vuiFlagBitPos + 1U,
+                             stopBitPos - (state.vuiFlagBitPos + 1U));
+    } else if (rewriteVui && state.parsedVuiSignalType) {
+        writer.copyRangeFrom(reader, state.orderingEndBitPos,
+                             state.videoSignalTypeBitPos - state.orderingEndBitPos);
+        const uint8_t format = state.info.videoSignalTypePresent ? state.info.videoFormat
+                                                                 : VUI_VIDEO_FORMAT_UNSPECIFIED;
+        writeHevcVideoSignalType(writer, format, profile);
+        writer.copyRangeFrom(reader, state.videoSignalTypeEndBitPos,
+                             stopBitPos - state.videoSignalTypeEndBitPos);
+    } else {
+        writer.copyRangeFrom(reader, state.orderingEndBitPos, stopBitPos - state.orderingEndBitPos);
+    }
+    writer.writeRbspTrailingBits();
 }
 
 bool skipHevcScalingListData(BitReader& reader) noexcept {
@@ -683,15 +504,6 @@ void appendAv1MetadataObu(uint8_t metadataType, std::span<const uint8_t> payload
     out.push_back(0x80U);
 }
 
-bool isBaseLayerHevcSps(std::span<const uint8_t> nal) noexcept {
-    if (nal.size() < 2U) return false;
-    const uint32_t nalType = (bits::u32(nal[0]) >> 1U) & 0x3FU;
-    const uint32_t layerHigh = bits::u32(nal[0]) & 1U;
-    const uint32_t layerLow = bits::u32(nal[1]) >> 3U;
-    const uint32_t temporalIdPlus1 = bits::u32(nal[1]) & 0x07U;
-    return nalType == HEVC_NAL_SPS && layerHigh == 0U && layerLow == 0U && temporalIdPlus1 != 0U;
-}
-
 bool parseHevcProfileTierLevel(BitReader& reader, uint8_t maxSubLayersMinus1,
                                HevcSpsInfo& info) noexcept {
     info.generalProfileSpace = bits::lowByte(reader.readBits(2U));
@@ -796,12 +608,44 @@ bool parseHevcSpsPrefix(BitReader& reader, HevcSpsParseState& state,
     return true;
 }
 
+size_t buildHevcHdr10SeiRbsp(const Hdr10MasteringMetadata& meta,
+                             std::array<uint8_t, 33>& rbsp) noexcept {
+    // Payload 1: SEI 137 (Mastering Display Colour Volume, 24 bytes).
+    // Payload 2: SEI 144 (Content Light Level Info, 4 bytes).
+    // Plus trailing RBSP stop bit 0x80.
+    size_t p = 0U;
+    rbsp[p++] = HEVC_SEI_MASTERING_DISPLAY;
+    rbsp[p++] = 24U;
+    for (size_t i = 0U; i < 3U; ++i) {
+        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesX[i]);
+        p += 2U;
+        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesY[i]);
+        p += 2U;
+    }
+    bits::storeBe16(rbsp.data() + p, meta.whitePointX);
+    p += 2U;
+    bits::storeBe16(rbsp.data() + p, meta.whitePointY);
+    p += 2U;
+    bits::storeBe32(rbsp.data() + p, meta.maxMasteringLuminance);
+    p += 4U;
+    bits::storeBe32(rbsp.data() + p, meta.minMasteringLuminance);
+    p += 4U;
+
+    rbsp[p++] = HEVC_SEI_CONTENT_LIGHT_LEVEL;
+    rbsp[p++] = 4U;
+    bits::storeBe16(rbsp.data() + p, meta.maxContentLightLevel);
+    p += 2U;
+    bits::storeBe16(rbsp.data() + p, meta.maxFrameAverageLightLevel);
+    p += 2U;
+    rbsp[p++] = 0x80U; // rbsp_trailing_bits
+    return p;
+}
+
 enum class StackPatchStatus : uint8_t { Patched, Invalid, Overflow };
 
 StackPatchStatus emitPatchedH264SpsStack(std::span<const uint8_t> spsNal,
                                          std::vector<uint8_t>& out) {
-    if (spsNal.size() < 4U) return StackPatchStatus::Invalid;
-    if ((bits::u32(spsNal[0]) & 0x1FU) != H264_NAL_SPS) return StackPatchStatus::Invalid;
+    if (spsNal.size() < 4U || h264NalType(spsNal) != H264_NAL_SPS) return StackPatchStatus::Invalid;
 
     std::array<uint8_t, STACK_RBSP_CAPACITY> rbspBuf{};
     size_t rbspLen = 0U;
@@ -817,48 +661,7 @@ StackPatchStatus emitPatchedH264SpsStack(std::span<const uint8_t> spsNal,
     if (reader.bitPos() > *stopBitPos) return StackPatchStatus::Invalid;
 
     FixedBitWriter writer;
-    if (!state.info.vuiPresent) {
-        writer.copyRangeFrom(reader, 0U, state.vuiFlagBitPos);
-        writer.writeFlag(true);  // vui_parameters_present_flag
-        writer.writeFlag(false); // aspect_ratio_info_present_flag
-        writer.writeFlag(false); // overscan_info_present_flag
-        writer.writeFlag(true);  // video_signal_type_present_flag
-        writer.writeBits(VUI_VIDEO_FORMAT_UNSPECIFIED, 3U);
-        writer.writeFlag(false); // video_full_range_flag = 0 (limited range)
-        writer.writeFlag(true);  // colour_description_present_flag
-        writer.writeBits(VUI_COLOUR_BT709, 8U);
-        writer.writeBits(VUI_COLOUR_BT709, 8U);
-        writer.writeBits(VUI_COLOUR_BT709, 8U);
-        writer.writeFlag(false); // chroma_loc_info_present_flag
-        writer.writeFlag(false); // timing_info_present_flag
-        writer.writeFlag(false); // nal_hrd_parameters_present_flag
-        writer.writeFlag(false); // vcl_hrd_parameters_present_flag
-        writer.writeFlag(false); // pic_struct_present_flag
-        writer.writeFlag(true);  // bitstream_restriction_flag
-    } else {
-        writer.copyRangeFrom(reader, 0U, state.videoSignalTypeBitPos);
-        const uint8_t format = state.info.videoSignalTypePresent ? state.info.videoFormat
-                                                                 : VUI_VIDEO_FORMAT_UNSPECIFIED;
-        writer.writeFlag(true);
-        writer.writeBits(format, 3U);
-        writer.writeFlag(false);
-        writer.writeFlag(true);
-        writer.writeBits(VUI_COLOUR_BT709, 8U);
-        writer.writeBits(VUI_COLOUR_BT709, 8U);
-        writer.writeBits(VUI_COLOUR_BT709, 8U);
-        writer.copyRangeFrom(reader, state.videoSignalTypeEndBitPos,
-                             state.restrictionFlagBitPos - state.videoSignalTypeEndBitPos);
-        writer.writeFlag(true); // bitstream_restriction_flag
-    }
-
-    writer.writeFlag(state.mvOverPicBoundaries);
-    writer.writeUe(state.maxBytesPerPicDenom);
-    writer.writeUe(state.maxBitsPerMbDenom);
-    writer.writeUe(state.log2MaxMvLengthH);
-    writer.writeUe(state.log2MaxMvLengthV);
-    writer.writeUe(0U);                      // max_num_reorder_frames = 0
-    writer.writeUe(state.info.maxRefFrames); // H.264 Annex E.2.1: >= max_num_ref_frames
-    writer.writeRbspTrailingBits();
+    writePatchedH264Sps(writer, reader, state);
     if (writer.overflow()) return StackPatchStatus::Overflow;
 
     appendEscapedAnnexBNal(spsNal.first(1U), writer.bytes(), out);
@@ -885,60 +688,7 @@ StackPatchStatus emitPatchedHevcSpsStack(std::span<const uint8_t> spsNal, ColorP
     parseHevcSpsTailAndVui(reader, log2MaxPocMinus4, state, *stopBitPos);
 
     FixedBitWriter writer;
-    writer.copyRangeFrom(reader, 0U, state.orderingStartBitPos);
-    for (size_t i = 0U; i < state.layerCount; ++i) {
-        writer.writeUe(state.layers[i].maxDecPicBufferingMinus1);
-        writer.writeUe(0U); // sps_max_num_reorder_pics = 0
-        writer.writeUe(0U); // sps_max_latency_increase_plus1 = 0
-    }
-
-    const auto writeHevcSig = [&](uint8_t format) noexcept {
-        writer.writeFlag(true); // video_signal_type_present_flag
-        writer.writeBits(format, 3U);
-        writer.writeFlag(false); // video_full_range_flag = 0 (limited)
-        writer.writeFlag(true);  // colour_description_present_flag
-        if (profile == ColorProfile::Hdr10PqBt2020Limited) {
-            writer.writeBits(VUI_COLOUR_BT2020_PRIMARIES, 8U);
-            writer.writeBits(VUI_TRANSFER_PQ_ST2084, 8U);
-            writer.writeBits(VUI_MATRIX_BT2020_NCL, 8U);
-        } else {
-            writer.writeBits(VUI_COLOUR_BT709, 8U);
-            writer.writeBits(VUI_COLOUR_BT709, 8U);
-            writer.writeBits(VUI_COLOUR_BT709, 8U);
-        }
-    };
-
-    const bool rewriteVui =
-        (profile == ColorProfile::Hdr10PqBt2020Limited) && state.parsedThroughVuiFlag;
-    if (rewriteVui && !state.info.vuiPresent) {
-        writer.copyRangeFrom(reader, state.orderingEndBitPos,
-                             state.vuiFlagBitPos - state.orderingEndBitPos);
-        writer.writeFlag(true);  // vui_parameters_present_flag
-        writer.writeFlag(false); // aspect_ratio_info_present_flag
-        writer.writeFlag(false); // overscan_info_present_flag
-        writeHevcSig(VUI_VIDEO_FORMAT_UNSPECIFIED);
-        writer.writeFlag(false); // chroma_loc_info_present_flag
-        writer.writeFlag(false); // neutral_chroma_indication_flag
-        writer.writeFlag(false); // field_seq_flag
-        writer.writeFlag(false); // frame_field_info_present_flag
-        writer.writeFlag(false); // default_display_window_flag
-        writer.writeFlag(false); // vui_timing_info_present_flag
-        writer.writeFlag(false); // bitstream_restriction_flag
-        writer.copyRangeFrom(reader, state.vuiFlagBitPos + 1U,
-                             *stopBitPos - (state.vuiFlagBitPos + 1U));
-    } else if (rewriteVui && state.parsedVuiSignalType) {
-        writer.copyRangeFrom(reader, state.orderingEndBitPos,
-                             state.videoSignalTypeBitPos - state.orderingEndBitPos);
-        const uint8_t format = state.info.videoSignalTypePresent ? state.info.videoFormat
-                                                                 : VUI_VIDEO_FORMAT_UNSPECIFIED;
-        writeHevcSig(format);
-        writer.copyRangeFrom(reader, state.videoSignalTypeEndBitPos,
-                             *stopBitPos - state.videoSignalTypeEndBitPos);
-    } else {
-        writer.copyRangeFrom(reader, state.orderingEndBitPos,
-                             *stopBitPos - state.orderingEndBitPos);
-    }
-    writer.writeRbspTrailingBits();
+    writePatchedHevcSps(writer, reader, state, *stopBitPos, profile);
     if (writer.overflow()) return StackPatchStatus::Overflow;
 
     appendEscapedAnnexBNal(spsNal.first(2U), writer.bytes(), out);
@@ -947,43 +697,18 @@ StackPatchStatus emitPatchedHevcSpsStack(std::span<const uint8_t> spsNal, ColorP
 
 void emitHevcHdr10SeiStack(const Hdr10MasteringMetadata& meta, std::vector<uint8_t>& out) {
     std::array<uint8_t, 33> rbsp{};
-    size_t p = 0U;
-    rbsp[p++] = HEVC_SEI_MASTERING_DISPLAY;
-    rbsp[p++] = 24U;
-    for (size_t i = 0U; i < 3U; ++i) {
-        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesX[i]);
-        p += 2U;
-        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesY[i]);
-        p += 2U;
-    }
-    bits::storeBe16(rbsp.data() + p, meta.whitePointX);
-    p += 2U;
-    bits::storeBe16(rbsp.data() + p, meta.whitePointY);
-    p += 2U;
-    bits::storeBe32(rbsp.data() + p, meta.maxMasteringLuminance);
-    p += 4U;
-    bits::storeBe32(rbsp.data() + p, meta.minMasteringLuminance);
-    p += 4U;
-
-    rbsp[p++] = HEVC_SEI_CONTENT_LIGHT_LEVEL;
-    rbsp[p++] = 4U;
-    bits::storeBe16(rbsp.data() + p, meta.maxContentLightLevel);
-    p += 2U;
-    bits::storeBe16(rbsp.data() + p, meta.maxFrameAverageLightLevel);
-    p += 2U;
-    rbsp[p++] = 0x80U; // rbsp_trailing_bits
-
+    const size_t len = buildHevcHdr10SeiRbsp(meta, rbsp);
     const std::array<uint8_t, 2> header = {bits::lowByte(bits::u32(HEVC_NAL_PREFIX_SEI) << 1U),
                                            0x01U};
-    appendEscapedAnnexBNal(header, std::span<const uint8_t>(rbsp.data(), p), out);
+    appendEscapedAnnexBNal(header, std::span<const uint8_t>(rbsp.data(), len), out);
 }
 
 void emitNormalizedNal(std::span<const uint8_t> nal, const NormalizeOptions& options,
-                       std::vector<uint8_t>& out) {
+                       bool& emittedHdr10Sei, std::vector<uint8_t>& out) {
     if (nal.empty()) return;
     if (options.stripAudAndFiller && isAudOrFiller(options.codec, nal)) return;
     if (options.patchSps) {
-        if (options.codec == VideoCodec::H264 && (bits::u32(nal[0]) & 0x1FU) == H264_NAL_SPS) {
+        if (options.codec == VideoCodec::H264 && h264NalType(nal) == H264_NAL_SPS) {
             const StackPatchStatus st = emitPatchedH264SpsStack(nal, out);
             if (st == StackPatchStatus::Patched) return;
             if (st == StackPatchStatus::Overflow) {
@@ -993,27 +718,52 @@ void emitNormalizedNal(std::span<const uint8_t> nal, const NormalizeOptions& opt
                 }
             }
         } else if (options.codec == VideoCodec::Hevc && isBaseLayerHevcSps(nal)) {
+            bool patchedOk = false;
             const StackPatchStatus st = emitPatchedHevcSpsStack(nal, options.colorProfile, out);
             if (st == StackPatchStatus::Patched) {
-                if (options.colorProfile == ColorProfile::Hdr10PqBt2020Limited &&
-                    options.hdr10Metadata) {
-                    emitHevcHdr10SeiStack(*options.hdr10Metadata, out);
-                }
-                return;
-            }
-            if (st == StackPatchStatus::Overflow) {
+                patchedOk = true;
+            } else if (st == StackPatchStatus::Overflow) {
                 if (const auto patched = patchHevcSpsLowLatency(nal, options.colorProfile)) {
                     appendAnnexBNal(*patched, out);
-                    if (options.colorProfile == ColorProfile::Hdr10PqBt2020Limited &&
-                        options.hdr10Metadata) {
-                        emitHevcHdr10SeiStack(*options.hdr10Metadata, out);
-                    }
-                    return;
+                    patchedOk = true;
                 }
+            }
+            if (patchedOk) {
+                if (options.colorProfile == ColorProfile::Hdr10PqBt2020Limited &&
+                    options.hdr10Metadata && !emittedHdr10Sei) {
+                    emitHevcHdr10SeiStack(*options.hdr10Metadata, out);
+                    emittedHdr10Sei = true;
+                }
+                return;
             }
         }
     }
     appendAnnexBNal(nal, out);
+}
+
+bool inspectH264Rbsp(std::span<const uint8_t> rbsp, H264SpsInfo& out) noexcept {
+    const std::optional<size_t> stopBitPos = findRbspStopBitPos(rbsp);
+    if (!stopBitPos) return false;
+    BitReader reader(rbsp);
+    H264SpsParseState state{};
+    if (!parseH264SpsPreVui(reader, state)) return false;
+    if (!parseH264Vui(reader, state)) return false;
+    if (reader.bitPos() > *stopBitPos) return false;
+    out = state.info;
+    return true;
+}
+
+bool inspectHevcRbsp(std::span<const uint8_t> rbsp, HevcSpsInfo& out) noexcept {
+    const std::optional<size_t> stopBitPos = findRbspStopBitPos(rbsp);
+    if (!stopBitPos) return false;
+    BitReader reader(rbsp);
+    HevcSpsParseState state{};
+    uint32_t log2MaxPocMinus4 = 0U;
+    if (!parseHevcSpsPrefix(reader, state, log2MaxPocMinus4)) return false;
+    if (*stopBitPos < state.orderingEndBitPos) return false;
+    parseHevcSpsTailAndVui(reader, log2MaxPocMinus4, state, *stopBitPos);
+    out = state.info;
+    return true;
 }
 
 } // namespace
@@ -1021,22 +771,9 @@ void emitNormalizedNal(std::span<const uint8_t> nal, const NormalizeOptions& opt
 std::vector<NalSlice> splitAnnexBNals(std::span<const uint8_t> data) {
     std::vector<NalSlice> slices;
     if (data.size() < 3U) return slices;
-
     size_t pos = 0U;
-    while (pos < data.size()) {
-        const size_t scLen = startCodeLengthAt(data, pos);
-        if (scLen == 0U) {
-            ++pos;
-            continue;
-        }
-        const size_t scOffset = pos;
-        const size_t payloadStart = pos + scLen;
-        size_t nextPos = payloadStart;
-        while (nextPos < data.size() && startCodeLengthAt(data, nextPos) == 0U) ++nextPos;
-        const size_t payloadSize = nextPos - payloadStart;
-        if (payloadSize > 0U) slices.push_back({scOffset, payloadStart, payloadSize});
-        pos = nextPos;
-    }
+    NalSlice slice{};
+    while (nextAnnexBNalSlice(data, pos, slice)) slices.push_back(slice);
     return slices;
 }
 
@@ -1098,29 +835,27 @@ std::vector<uint8_t> rbspToNal(std::span<const uint8_t> rbsp) {
 bool isAudOrFiller(VideoCodec codec, std::span<const uint8_t> nal) noexcept {
     if (nal.empty()) return false;
     if (codec == VideoCodec::H264) {
-        const uint32_t nalType = bits::u32(nal[0]) & 0x1FU;
+        const uint8_t nalType = h264NalType(nal);
         return nalType == H264_NAL_AUD || nalType == H264_NAL_FILLER;
     }
     if (nal.size() < 2U) return false;
-    const uint32_t nalType = (bits::u32(nal[0]) >> 1U) & 0x3FU;
+    const uint8_t nalType = hevcNalType(nal);
     return nalType == HEVC_NAL_AUD || nalType == HEVC_NAL_FILLER;
 }
 
 bool inspectH264Sps(std::span<const uint8_t> spsNal, H264SpsInfo& out) {
-    if (spsNal.size() < 4U) return false;
-    if ((bits::u32(spsNal[0]) & 0x1FU) != H264_NAL_SPS) return false;
+    if (spsNal.size() < 4U || h264NalType(spsNal) != H264_NAL_SPS) return false;
+    std::array<uint8_t, STACK_RBSP_CAPACITY> stackBuf{};
+    size_t stackLen = 0U;
+    if (nalToRbspStack(spsNal.subspan(1U), stackBuf, stackLen)) {
+        return inspectH264Rbsp({stackBuf.data(), stackLen}, out);
+    }
     const std::vector<uint8_t> rbsp = nalToRbsp(spsNal.subspan(1U));
-    BitReader reader(rbsp);
-    H264SpsParseState state{};
-    if (!parseH264SpsPreVui(reader, state)) return false;
-    if (!parseH264Vui(reader, state)) return false;
-    out = state.info;
-    return true;
+    return inspectH264Rbsp(rbsp, out);
 }
 
 std::optional<std::vector<uint8_t>> patchH264SpsLowLatency(std::span<const uint8_t> spsNal) {
-    if (spsNal.size() < 4U) return std::nullopt;
-    if ((bits::u32(spsNal[0]) & 0x1FU) != H264_NAL_SPS) return std::nullopt;
+    if (spsNal.size() < 4U || h264NalType(spsNal) != H264_NAL_SPS) return std::nullopt;
 
     const std::vector<uint8_t> rbsp = nalToRbsp(spsNal.subspan(1U));
     const std::optional<size_t> stopBitPos = findRbspStopBitPos(rbsp);
@@ -1133,36 +868,7 @@ std::optional<std::vector<uint8_t>> patchH264SpsLowLatency(std::span<const uint8
     if (reader.bitPos() > *stopBitPos) return std::nullopt;
 
     BitWriter writer;
-    if (!state.info.vuiPresent) {
-        writer.copyRangeFrom(reader, 0U, state.vuiFlagBitPos);
-        writer.writeFlag(true);  // vui_parameters_present_flag
-        writer.writeFlag(false); // aspect_ratio_info_present_flag
-        writer.writeFlag(false); // overscan_info_present_flag
-        writeBt709VideoSignalType(writer, VUI_VIDEO_FORMAT_UNSPECIFIED);
-        writer.writeFlag(false); // chroma_loc_info_present_flag
-        writer.writeFlag(false); // timing_info_present_flag
-        writer.writeFlag(false); // nal_hrd_parameters_present_flag
-        writer.writeFlag(false); // vcl_hrd_parameters_present_flag
-        writer.writeFlag(false); // pic_struct_present_flag
-        writer.writeFlag(true);  // bitstream_restriction_flag
-    } else {
-        writer.copyRangeFrom(reader, 0U, state.videoSignalTypeBitPos);
-        const uint8_t format = state.info.videoSignalTypePresent ? state.info.videoFormat
-                                                                 : VUI_VIDEO_FORMAT_UNSPECIFIED;
-        writeBt709VideoSignalType(writer, format);
-        writer.copyRangeFrom(reader, state.videoSignalTypeEndBitPos,
-                             state.restrictionFlagBitPos - state.videoSignalTypeEndBitPos);
-        writer.writeFlag(true); // bitstream_restriction_flag
-    }
-
-    writer.writeFlag(state.mvOverPicBoundaries);
-    writer.writeUe(state.maxBytesPerPicDenom);
-    writer.writeUe(state.maxBitsPerMbDenom);
-    writer.writeUe(state.log2MaxMvLengthH);
-    writer.writeUe(state.log2MaxMvLengthV);
-    writer.writeUe(0U);                      // max_num_reorder_frames = 0
-    writer.writeUe(state.info.maxRefFrames); // H.264 Annex E.2.1: >= max_num_ref_frames
-    writer.writeRbspTrailingBits();
+    writePatchedH264Sps(writer, reader, state);
 
     const std::vector<uint8_t> escaped = rbspToNal(writer.bytes());
     std::vector<uint8_t> out(1U + escaped.size());
@@ -1173,15 +879,13 @@ std::optional<std::vector<uint8_t>> patchH264SpsLowLatency(std::span<const uint8
 
 bool inspectHevcSps(std::span<const uint8_t> spsNal, HevcSpsInfo& out) {
     if (spsNal.size() < 16U || !isBaseLayerHevcSps(spsNal)) return false;
+    std::array<uint8_t, STACK_RBSP_CAPACITY> stackBuf{};
+    size_t stackLen = 0U;
+    if (nalToRbspStack(spsNal.subspan(2U), stackBuf, stackLen)) {
+        return inspectHevcRbsp({stackBuf.data(), stackLen}, out);
+    }
     const std::vector<uint8_t> rbsp = nalToRbsp(spsNal.subspan(2U));
-    const std::optional<size_t> stopBitPos = findRbspStopBitPos(rbsp);
-    BitReader reader(rbsp);
-    HevcSpsParseState state{};
-    uint32_t log2MaxPocMinus4 = 0U;
-    if (!parseHevcSpsPrefix(reader, state, log2MaxPocMinus4)) return false;
-    if (stopBitPos) { parseHevcSpsTailAndVui(reader, log2MaxPocMinus4, state, *stopBitPos); }
-    out = state.info;
-    return true;
+    return inspectHevcRbsp(rbsp, out);
 }
 
 std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8_t> spsNal,
@@ -1200,44 +904,7 @@ std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8
     parseHevcSpsTailAndVui(reader, log2MaxPocMinus4, state, *stopBitPos);
 
     BitWriter writer;
-    writer.copyRangeFrom(reader, 0U, state.orderingStartBitPos);
-    for (size_t i = 0U; i < state.layerCount; ++i) {
-        writer.writeUe(state.layers[i].maxDecPicBufferingMinus1);
-        writer.writeUe(0U); // sps_max_num_reorder_pics = 0
-        writer.writeUe(0U); // sps_max_latency_increase_plus1 = 0
-    }
-
-    const bool rewriteVui =
-        (profile == ColorProfile::Hdr10PqBt2020Limited) && state.parsedThroughVuiFlag;
-    if (rewriteVui && !state.info.vuiPresent) {
-        writer.copyRangeFrom(reader, state.orderingEndBitPos,
-                             state.vuiFlagBitPos - state.orderingEndBitPos);
-        writer.writeFlag(true);  // vui_parameters_present_flag
-        writer.writeFlag(false); // aspect_ratio_info_present_flag
-        writer.writeFlag(false); // overscan_info_present_flag
-        writeHevcVideoSignalType(writer, VUI_VIDEO_FORMAT_UNSPECIFIED, profile);
-        writer.writeFlag(false); // chroma_loc_info_present_flag
-        writer.writeFlag(false); // neutral_chroma_indication_flag
-        writer.writeFlag(false); // field_seq_flag
-        writer.writeFlag(false); // frame_field_info_present_flag
-        writer.writeFlag(false); // default_display_window_flag
-        writer.writeFlag(false); // vui_timing_info_present_flag
-        writer.writeFlag(false); // bitstream_restriction_flag
-        writer.copyRangeFrom(reader, state.vuiFlagBitPos + 1U,
-                             *stopBitPos - (state.vuiFlagBitPos + 1U));
-    } else if (rewriteVui && state.parsedVuiSignalType) {
-        writer.copyRangeFrom(reader, state.orderingEndBitPos,
-                             state.videoSignalTypeBitPos - state.orderingEndBitPos);
-        const uint8_t format = state.info.videoSignalTypePresent ? state.info.videoFormat
-                                                                 : VUI_VIDEO_FORMAT_UNSPECIFIED;
-        writeHevcVideoSignalType(writer, format, profile);
-        writer.copyRangeFrom(reader, state.videoSignalTypeEndBitPos,
-                             *stopBitPos - state.videoSignalTypeEndBitPos);
-    } else {
-        writer.copyRangeFrom(reader, state.orderingEndBitPos,
-                             *stopBitPos - state.orderingEndBitPos);
-    }
-    writer.writeRbspTrailingBits();
+    writePatchedHevcSps(writer, reader, state, *stopBitPos, profile);
 
     const std::vector<uint8_t> escaped = rbspToNal(writer.bytes());
     std::vector<uint8_t> out(2U + escaped.size());
@@ -1248,38 +915,9 @@ std::optional<std::vector<uint8_t>> patchHevcSpsLowLatency(std::span<const uint8
 }
 
 std::vector<uint8_t> buildHevcHdr10SeiNal(const Hdr10MasteringMetadata& meta) {
-    // Payload 1: SEI 137 (Mastering Display Colour Volume, 24 bytes).
-    // Payload 2: SEI 144 (Content Light Level Info, 4 bytes).
-    // Plus trailing RBSP stop bit 0x80.
     std::array<uint8_t, 33> rbsp{};
-    size_t p = 0U;
-    rbsp[p++] = HEVC_SEI_MASTERING_DISPLAY;
-    rbsp[p++] = 24U;
-    for (size_t i = 0U; i < 3U; ++i) {
-        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesX[i]);
-        p += 2U;
-        bits::storeBe16(rbsp.data() + p, meta.displayPrimariesY[i]);
-        p += 2U;
-    }
-    bits::storeBe16(rbsp.data() + p, meta.whitePointX);
-    p += 2U;
-    bits::storeBe16(rbsp.data() + p, meta.whitePointY);
-    p += 2U;
-    bits::storeBe32(rbsp.data() + p, meta.maxMasteringLuminance);
-    p += 4U;
-    bits::storeBe32(rbsp.data() + p, meta.minMasteringLuminance);
-    p += 4U;
-
-    rbsp[p++] = HEVC_SEI_CONTENT_LIGHT_LEVEL;
-    rbsp[p++] = 4U;
-    bits::storeBe16(rbsp.data() + p, meta.maxContentLightLevel);
-    p += 2U;
-    bits::storeBe16(rbsp.data() + p, meta.maxFrameAverageLightLevel);
-    p += 2U;
-
-    rbsp[p++] = 0x80U; // rbsp_trailing_bits
-
-    const std::vector<uint8_t> escaped = rbspToNal(std::span<const uint8_t>(rbsp.data(), p));
+    const size_t len = buildHevcHdr10SeiRbsp(meta, rbsp);
+    const std::vector<uint8_t> escaped = rbspToNal(std::span<const uint8_t>(rbsp.data(), len));
     std::vector<uint8_t> nal(2U + escaped.size());
     nal[0] = bits::lowByte(bits::u32(HEVC_NAL_PREFIX_SEI) << 1U);
     nal[1] = 0x01U; // nuh_temporal_id_plus1 = 1
@@ -1341,7 +979,7 @@ bool extractH264SpsPps(std::span<const uint8_t> annexB, H264ParameterSets& out) 
     out.pps.clear();
     for (const NalSlice& slice : splitAnnexBNals(annexB)) {
         const auto nal = annexB.subspan(slice.payloadOffset, slice.payloadSize);
-        const uint32_t nalType = bits::u32(nal[0]) & 0x1FU;
+        const uint8_t nalType = h264NalType(nal);
         if (nalType == H264_NAL_SPS && out.sps.empty()) {
             out.sps.assign(nal.begin(), nal.end());
         } else if (nalType == H264_NAL_PPS && out.pps.empty()) {
@@ -1358,7 +996,7 @@ bool extractHevcVpsSpsPps(std::span<const uint8_t> annexB, HevcParameterSets& ou
     for (const NalSlice& slice : splitAnnexBNals(annexB)) {
         if (slice.payloadSize < 2U) continue;
         const auto nal = annexB.subspan(slice.payloadOffset, slice.payloadSize);
-        const uint32_t nalType = (bits::u32(nal[0]) >> 1U) & 0x3FU;
+        const uint8_t nalType = hevcNalType(nal);
         if (nalType == HEVC_NAL_VPS && out.vps.empty()) {
             out.vps.assign(nal.begin(), nal.end());
         } else if (nalType == HEVC_NAL_SPS && out.sps.empty() && isBaseLayerHevcSps(nal)) {
@@ -1378,28 +1016,19 @@ void appendAnnexBNal(std::span<const uint8_t> nal, std::vector<uint8_t>& out) {
 bool normalizeAccessUnit(std::span<const uint8_t> input, const NormalizeOptions& options,
                          std::vector<uint8_t>& out) {
     out.clear();
+    bool emittedHdr10Sei = false;
     for (const std::span<const uint8_t> extra : options.prependNals) {
-        emitNormalizedNal(extra, options, out);
+        emitNormalizedNal(extra, options, emittedHdr10Sei, out);
     }
 
     // Stream Annex-B NALs directly without allocating a temporary NalSlice vector
     // on the hot frame path.
     if (options.inputFormat == BitstreamFormat::AnnexB) {
         size_t pos = 0U;
-        while (pos < input.size()) {
-            const size_t scLen = startCodeLengthAt(input, pos);
-            if (scLen == 0U) {
-                ++pos;
-                continue;
-            }
-            const size_t payloadStart = pos + scLen;
-            size_t nextPos = payloadStart;
-            while (nextPos < input.size() && startCodeLengthAt(input, nextPos) == 0U) ++nextPos;
-            const size_t payloadSize = nextPos - payloadStart;
-            if (payloadSize > 0U) {
-                emitNormalizedNal(input.subspan(payloadStart, payloadSize), options, out);
-            }
-            pos = nextPos;
+        NalSlice slice{};
+        while (nextAnnexBNalSlice(input, pos, slice)) {
+            emitNormalizedNal(input.subspan(slice.payloadOffset, slice.payloadSize), options,
+                              emittedHdr10Sei, out);
         }
         return true;
     }
@@ -1443,7 +1072,9 @@ bool normalizeAccessUnit(std::span<const uint8_t> input, const NormalizeOptions&
             nalLen = (nalLen << 8U) | bits::u32(input[pos + i]);
         }
         const size_t payloadStart = pos + lengthBytes;
-        if (nalLen > 0U) { emitNormalizedNal(input.subspan(payloadStart, nalLen), options, out); }
+        if (nalLen > 0U) {
+            emitNormalizedNal(input.subspan(payloadStart, nalLen), options, emittedHdr10Sei, out);
+        }
         pos = payloadStart + nalLen;
     }
     return true;

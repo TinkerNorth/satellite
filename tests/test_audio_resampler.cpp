@@ -15,9 +15,11 @@
 #include "core/audio/audio_resampler.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <tuple>
 #include <vector>
 
 using satellite::audio::RationalResampler;
@@ -144,7 +146,21 @@ static void test_downsample_rejects_out_of_band_energy() {
     const std::vector<int16_t> out = runAll(rs, in, 1);
     const double inRms = rms(in, 1, 0, 100);
     const double outRms = rms(out, 1, 0, 100);
-    EXPECT(outRms < inRms * 0.05); // better than -26 dB of what a stride would pass
+    EXPECT(outRms < inRms * 0.001); // > 60 dB Blackman-Harris rejection (int16 floor)
+
+    TEST("48 kHz -> 32 kHz and 16 kHz -> 48 kHz preserve in-band pitch and level");
+    for (const auto& [inR, outR, ch] :
+         std::array<std::tuple<int, int, size_t>, 2>{{{48000, 32000, 2}, {16000, 48000, 1}}}) {
+        RationalResampler conv;
+        conv.configure(inR, outR, static_cast<int>(ch));
+        const std::vector<double> amps(ch, 1.0);
+        const std::vector<int16_t> sig = tone(inR, 1000.0, static_cast<size_t>(inR / 10), amps);
+        const std::vector<int16_t> res = runAll(conv, sig, ch);
+        EXPECT(std::fabs(zeroCrossFreq(res, ch, 0, outR, 200) - 1000.0) < 25.0);
+        const double rIn = rms(sig, ch, 0, 100);
+        const double rOut = rms(res, ch, 0, 200);
+        EXPECT(rOut > rIn * 0.9 && rOut < rIn * 1.1);
+    }
 
     TEST("the same rate pair still passes a 3 kHz tone at full level");
     RationalResampler pass;

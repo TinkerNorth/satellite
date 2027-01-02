@@ -7,6 +7,8 @@
 // PcSoundBlock chunks. Free of Win32 headers so every CI platform tests it.
 #pragma once
 
+#include "core/audio/polyphase_resampler.h"
+#include "core/screen/audio_mix_matrix.h"
 #include "core/screen/sound_port.h"
 
 #include <array>
@@ -43,8 +45,8 @@ inline constexpr uint32_t WIN_PCM_MIN_RATE_HZ = 8000;
 inline constexpr uint32_t WIN_PCM_MAX_RATE_HZ = 384000;
 
 // ITU-R BS.775-3 stereo downmix factor (-3 dB = 1 / sqrt(2)).
-inline constexpr float ITU_BS775_SURROUND_GAIN = 0.7071067811865475F;
-inline constexpr float ITU_BS775_CENTER_GAIN = 0.7071067811865475F;
+inline constexpr float ITU_BS775_SURROUND_GAIN = VORBIS_BS775_COEFF;
+inline constexpr float ITU_BS775_CENTER_GAIN = VORBIS_BS775_COEFF;
 inline constexpr float ITU_BS775_BACK_CENTER_GAIN = 0.5F;
 
 enum class WinSampleEncoding : uint8_t {
@@ -108,10 +110,11 @@ class WinPcmPipeline {
     void reset() noexcept;
 
     bool configured() const noexcept { return configured_; }
-    bool isIdentityRate() const noexcept { return upsample_ == 1 && downsample_ == 1; }
+    bool isIdentityRate() const noexcept { return resampler_.identity(); }
     uint8_t outputChannels() const noexcept { return outputChannels_; }
     const WinPcmFormat& format() const noexcept { return format_; }
     bool hasPendingAudio() const noexcept { return pendingNonSilent_; }
+    double groupDelayUs() const noexcept { return resampler_.groupDelayUs(); }
 
     // Processes `inputFrames` from `data` (ignored when `silent` is true) and
     // delivers every completed 240-frame block to `sink.onSound` (2ch) or
@@ -127,8 +130,6 @@ class WinPcmPipeline {
   private:
     static constexpr size_t SLICE_INPUT_FRAMES = 960;
 
-    void buildFilter();
-    size_t resampleSlice(const float* inPcm, size_t inFrames, bool inputAllZero) noexcept;
     void emitFrames(const float* pcm, size_t frames,
                     std::chrono::steady_clock::time_point firstFrameTime,
                     ISoundSink& sink) noexcept;
@@ -138,20 +139,7 @@ class WinPcmPipeline {
     WinPcmFormat format_{};
     WinDownmixMatrix matrix_{};
 
-    // Polyphase rational resampler state (outRate / inRate = upsample_ / downsample_).
-    uint32_t upsample_ = 1;
-    uint32_t downsample_ = 1;
-    size_t tapsPerPhase_ = 0;
-    bool linearFallback_ = false;
-    int64_t phasePos_ = 0;
-    double linearPos_ = 0.0;
-    double linearStep_ = 1.0;
-    double groupDelayUs_ = 0.0;
-    bool historyAllZero_ = true;
-
-    std::vector<float> taps_;
-    std::vector<float> history_;
-    std::vector<float> work_;
+    satellite::audio::PolyphaseResampler resampler_{};
     std::vector<float> stereoScratch_;
     std::vector<float> resampledScratch_;
 

@@ -165,10 +165,17 @@ void testLengthPrefixedConversionAndFillerStrip() {
     EXPECT(isValidAnnexBAccessUnit(VideoCodec::Hevc, out, false));
     EXPECT_EQ(splitAnnexBNals(out).size(), size_t{1});
 
-    TEST("malformed or truncated length-prefixed input is rejected");
+    TEST("malformed, zero-length, or slice-less length-prefixed input is rejected");
     const Bytes truncated = {0x00U, 0x00U, 0x00U, 0x10U, 0x65U, 0x88U};
     EXPECT(!convertLengthPrefixedToAnnexB(VideoCodec::H264, truncated, 4U, params, true, out));
     EXPECT(!convertLengthPrefixedToAnnexB(VideoCodec::H264, avcc, 3U, params, true, out));
+    const Bytes zeroLen = {0x00U, 0x00U, 0x00U, 0x00U};
+    EXPECT(!convertLengthPrefixedToAnnexB(VideoCodec::H264, zeroLen, 4U, params, true, out));
+    const Bytes fillerOnly = makeLengthPrefixed({filler}, 4U);
+    EXPECT(!convertLengthPrefixedToAnnexB(VideoCodec::H264, fillerOnly, 4U, params, true, out));
+    EXPECT(!isValidAnnexBAccessUnit(VideoCodec::H264, fromHex("65888400"), false));
+    EXPECT(!isValidAnnexBAccessUnit(VideoCodec::H264, fromHex("0000000168ce3c80"), false));
+    EXPECT(!isValidAnnexBAccessUnit(VideoCodec::H264, fromHex("0000000165888400"), true));
 
     TEST("HVCC HDR10 Main10 keyframe patches SPS to BT.2020 PQ limited and injects SEI 137/144");
     const Bytes hevcSps = fromHex("420101016000000300900000030000030078a00280802d165959a4932bc05"

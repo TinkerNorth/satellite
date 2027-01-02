@@ -146,7 +146,7 @@ void testPhaseNormalizationAndHighRateDownsampling() {
     for (const uint32_t rate : {44'100U, 96'000U, 192'000U}) {
         MacSoundResampler resampler;
         EXPECT(resampler.configure(rate, 2U, 1024U));
-        EXPECT(!resampler.usingLinearFallback());
+        EXPECT(!resampler.usingInterpolatedPolyphase());
         if (rate == 192'000U) { EXPECT(resampler.tapsPerPhase() >= 64U); }
 
         std::vector<float> dc(size_t{4096} * 2U, 0.5F);
@@ -166,11 +166,11 @@ void testPhaseNormalizationAndHighRateDownsampling() {
     }
 }
 
-void testExoticRateLinearFallbackAndTimestampAdvance() {
-    TEST("exotic rate 44101 Hz uses linear fallback and advances timestamps across flushes");
+void testExoticRateInterpolatedPolyphaseAndTimestampAdvance() {
+    TEST("exotic rate 44101 Hz uses interpolated polyphase and advances timestamps across flushes");
     MacSoundResampler resampler;
     EXPECT(resampler.configure(44'101U, 2U, 256U));
-    EXPECT(resampler.usingLinearFallback());
+    EXPECT(resampler.usingInterpolatedPolyphase());
 
     constexpr double TONE_HZ = 1000.0;
     const size_t totalIn = 22'050U;
@@ -201,7 +201,9 @@ void testExoticRateLinearFallbackAndTimestampAdvance() {
     }
     const std::vector<float> steady(outL.begin() + 240, outL.end());
     const double atTone = dftMagnitudeAt(steady, 48'000.0, TONE_HZ);
-    EXPECT_TELLING(atTone > 0.45 && atTone < 0.55, "mag@1kHz=" << atTone);
+    const double atHarmonic = dftMagnitudeAt(steady, 48'000.0, 2000.0);
+    EXPECT_TELLING(atTone > 0.48 && atTone < 0.52, "mag@1kHz=" << atTone);
+    EXPECT_TELLING(atHarmonic < 0.002, "mag@2kHz=" << atHarmonic);
 }
 
 } // namespace
@@ -212,6 +214,6 @@ int main() {
         testResample96kAnd44100To48k();
         testMonoAndPlanarDownmix();
         testPhaseNormalizationAndHighRateDownsampling();
-        testExoticRateLinearFallbackAndTimestampAdvance();
+        testExoticRateInterpolatedPolyphaseAndTimestampAdvance();
     });
 }

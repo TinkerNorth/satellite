@@ -331,6 +331,24 @@ void testMalformedInputSafe() {
     std::vector<uint8_t> out;
     const auto res = sanitizeWindowsAnnexB(VideoCodec::H264, truncated, out);
     EXPECT(!res.empty());
+
+    TEST("raw input without start codes is preserved verbatim");
+    const std::vector<uint8_t> rawNoSc = {0x65U, 0x88U, 0x84U};
+    const auto passthrough = sanitizeWindowsAnnexB(VideoCodec::H264, rawNoSc, out);
+    EXPECT_EQ(passthrough.size(), rawNoSc.size());
+    if (passthrough.size() == rawNoSc.size()) {
+        EXPECT_EQ(passthrough[0], uint8_t{0x65U});
+        EXPECT_EQ(passthrough[2], uint8_t{0x84U});
+    }
+
+    TEST("stripFillerNalus preserves 3-byte start codes on surviving NALUs");
+    const std::vector<uint8_t> threeByte = {0, 0, 1, 0x41U, 0x9AU, 0, 0, 1, 0x0CU, 0xFFU, 0x80U};
+    stripFillerNalus(VideoCodec::H264, threeByte, out);
+    EXPECT_EQ(out.size(), size_t{5});
+    if (out.size() == 5U) {
+        EXPECT_EQ(out[2], uint8_t{1});
+        EXPECT_EQ(out[3], uint8_t{0x41U});
+    }
 }
 
 } // namespace

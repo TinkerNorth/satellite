@@ -270,7 +270,7 @@ fails for a suite that is not in it.
 | Configuration, Satellite's own files and logging | `config_json`, `config_io`, `config_store`, `config_patch`, `config_effects`, `own_file_policy`, `own_files`, `journal_file`, `file_notice`, `patient_start`, `json`, `atomic_file`, `xdg_base_dir`, `log_queue`, `log_ring`, `log_writer`, `crash_reporting` |
 | Controller database and diagnostics | `controller_db`, `controller_db_adapter`, `controller_db_service`, `controller_db_future`, `controller_activity`, `connection_diagnostics`, `diagnostics_bundle`, `firewall_status` |
 | Updater | `update_service`, `github_release`, `semver`, `linux_upgrade_commands`, `package_format` |
-| Controller audio | `audio_resampler`, `audio_jitter`, `audio_mix_matrix`, `pcm_convert`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
+| Controller audio | `audio_resampler`, `audio_jitter`, `audio_mix_matrix`, `polyphase_resampler`, `audio_guard_worker`, `audio_default_guard`, `opus_codec`, `haptic_envelope`, `client_adapter` |
 | Backends | `backend_registry`, `backend_probe_cache`, `vigem_adapter`, `hidmaestro_adapter`, `hidmaestro_helper_client`, `hidmaestro_report`, `hidmaestro_version`, `hidmaestro_wire`, `hidmaestro_audio_wire`, `hidmaestro_device_watch`, `driver_inf`, `driver_install`, `windows_devnode_probe`, `macos_ds4_report`, `mac_hid_lockfree`, `mac_hid_smoke`, `uinput_smoke` |
 | Platforms | `windows_platform`, `win_registry`, `autostart_policy`, `run_entry`, `autostart_entry`, `linux_platform`, `macos_platform`, `tray_indicator`, `tray_status` |
 | Tools | `pause_detector` |
