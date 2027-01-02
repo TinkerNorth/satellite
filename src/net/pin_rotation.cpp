@@ -128,9 +128,7 @@ SecretText randomSecretDigits(int n) {
     SecretText out;
     if (n <= 0) return out;
     out.reserve(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-        out.push_back(static_cast<char>('0' + randombytes_uniform(10)));
-    }
+    for (int i = 0; i < n; ++i) { out.push_back(static_cast<char>('0' + randombytes_uniform(10))); }
     return out;
 }
 
@@ -318,8 +316,7 @@ PinVerifyResult PinRotation::confirmPake(const std::string& suite, const std::st
                                          std::string_view confirmClientHex,
                                          const std::string& deviceId,
                                          const std::string& channelBinding,
-                                         const std::string& clientIP,
-                                         SecretText& outSharedKeyHex) {
+                                         const std::string& clientIP, SecretText& outSharedKeyHex) {
     outSharedKeyHex.clear();
     std::lock_guard<TrackedMutex> lk(mtx_);
     const auto now = std::chrono::steady_clock::now();
@@ -553,7 +550,8 @@ bool computeSharedKey(uint8_t sharedKey[32], const uint8_t clientPk[32], const u
                       const uint8_t serverPk[32]) {
     SecretArray<32> rx;
     SecretArray<32> tx;
-    const int rc = crypto_kx_server_session_keys(rx.data(), tx.data(), serverPk, serverSk, clientPk);
+    const int rc =
+        crypto_kx_server_session_keys(rx.data(), tx.data(), serverPk, serverSk, clientPk);
     if (rc == 0) {
         // Symmetric: both directions key off rx, so the client's tx matches.
         std::memcpy(sharedKey, rx.data(), 32);

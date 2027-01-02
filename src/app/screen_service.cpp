@@ -363,7 +363,8 @@ ScreenAnswer ScreenService::put(const ScreenCaller& caller, const ScreenRequest&
                     freshCastId = laneCoord_.freshStreamIdLocked(dom);
                 }
             }
-            const std::optional<SoundStrategy> prevSoundStrat = [&]() -> std::optional<SoundStrategy> {
+            const std::optional<SoundStrategy> prevSoundStrat =
+                [&]() -> std::optional<SoundStrategy> {
                 if (const uint32_t prevSid = dom.activeStreamOf(ref); prevSid != 0U) {
                     if (const auto qs = dom.streamQuickSettings(prevSid)) {
                         return qs->soundStrategy;
@@ -487,8 +488,8 @@ bool ScreenService::startCastAdmin(const std::string& targetId, bool sound,
         }
         if (targetRef == 0U) { return {}; }
         castOverlay_ = overlay;
-        const DomainCreateStreamOutcome outcome = dom.cmdStartCastAdmin(
-            targetRef, sound, laneCoord_.freshStreamIdLocked(dom), nowUs());
+        const DomainCreateStreamOutcome outcome =
+            dom.cmdStartCastAdmin(targetRef, sound, laneCoord_.freshStreamIdLocked(dom), nowUs());
         ok = (outcome.error == DomainError::None);
         return outcome.effects;
     });

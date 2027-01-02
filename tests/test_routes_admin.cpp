@@ -1047,8 +1047,8 @@ int main() {
             std::string clientState, msg1;
             EXPECT(pakeSpake2PlusClientInit(snap.currentPin, "", clientState, msg1));
             Spake2PlusServerResult pakeSrv;
-            EXPECT(pins.beginPake("spake2plus-x25519", msg1, "dev-adm-2", "Phone", "",
-                                  "127.0.0.1", pakeSrv)
+            EXPECT(pins.beginPake("spake2plus-x25519", msg1, "dev-adm-2", "Phone", "", "127.0.0.1",
+                                  pakeSrv)
                        .status == PinVerifyStatus::Ok);
             std::string clientDerived, clientConfirm;
             EXPECT(pakeSpake2PlusClientFinish(snap.currentPin, "", clientState, pakeSrv.msg2Hex,

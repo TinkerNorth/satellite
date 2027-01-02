@@ -155,8 +155,7 @@ ScreenService::RoundInputs ScreenService::takeRoundInputs() {
     in.castChanged = castChanged_.exchange(false, std::memory_order_seq_cst);
     in.castDiscoveryAsked = std::exchange(castAsked_, false);
     in.restoreDisplaysRequested = blanking_.takeRestoreRequestedLocked();
-    if (const uint8_t reqMode =
-            clientSessionModeRequested_.exchange(0U, std::memory_order_acq_rel);
+    if (const uint8_t reqMode = clientSessionModeRequested_.exchange(0U, std::memory_order_acq_rel);
         reqMode != 0U) {
         in.requestedSessionMode =
             reqMode == 2U ? SessionModeKind::Game

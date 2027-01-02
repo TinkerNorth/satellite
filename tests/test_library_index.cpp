@@ -474,12 +474,15 @@ void testNonAsciiUtf8Paths(const std::filesystem::path& tmpRoot) {
     TEST("SAT-13: offline scanners and art loader handle non-ASCII UTF-8 paths (Latin, CJK, "
          "Cyrillic) without relying on a Windows UTF-8 process code page");
     // UTF-8: "José-日本-Игры" — no single Windows ANSI code page can encode all three scripts.
-    const std::string utf8Tag = "Jos\xC3\xA9-\xE6\x97\xA5\xE6\x9C\xAC-\xD0\x98\xD0\xB3\xD1\x80\xD1\x8B";
+    const std::string utf8Tag =
+        "Jos\xC3\xA9-\xE6\x97\xA5\xE6\x9C\xAC-\xD0\x98\xD0\xB3\xD1\x80\xD1\x8B";
     const std::filesystem::path base = tmpRoot / pathFromUtf8(utf8Tag);
 
     // 1. Steam root + secondary UTF-8 library via libraryfolders.vdf + UTF-8 shortcut exe/icon.
-    const std::filesystem::path steamRoot = base / pathFromUtf8("Steam-\xD0\x9F\xD0\xB0\xD0\xBF\xD0\xBA\xD0\xB0");
-    const std::filesystem::path extraLib = base / pathFromUtf8("\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0Lib");
+    const std::filesystem::path steamRoot =
+        base / pathFromUtf8("Steam-\xD0\x9F\xD0\xB0\xD0\xBF\xD0\xBA\xD0\xB0");
+    const std::filesystem::path extraLib =
+        base / pathFromUtf8("\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0Lib");
     const std::string extraLibUtf8 = utf8FromPath(extraLib);
     auto escapeForVdf = [](std::string_view s) {
         std::string out;
@@ -492,7 +495,8 @@ void testNonAsciiUtf8Paths(const std::filesystem::path& tmpRoot) {
     writeFile(steamRoot / "steamapps" / "libraryfolders.vdf",
               "\"libraryfolders\"\n{\n  \"0\" { \"path\" \"" + escapeForVdf(extraLibUtf8) +
                   "\" }\n}\n");
-    const std::string steamGameDirName = "\xE9\xAD\x94\xE6\xB3\x95-\xD0\x98\xD0\xB3\xD1\x80\xD0\xB0";
+    const std::string steamGameDirName =
+        "\xE9\xAD\x94\xE6\xB3\x95-\xD0\x98\xD0\xB3\xD1\x80\xD0\xB0";
     writeFile(extraLib / "steamapps" / "appmanifest_4242.acf",
               "\"AppState\"\n{\n  \"appid\" \"4242\"\n  \"name\" \"UTF8 Quest\"\n"
               "  \"StateFlags\" \"4\"\n  \"installdir\" \"" +
@@ -502,7 +506,8 @@ void testNonAsciiUtf8Paths(const std::filesystem::path& tmpRoot) {
     writeFile(steamRoot / "userdata" / "77" / "config" / "grid" / "4242p.png", makeFakePng(64));
 
     const std::filesystem::path scDir = base / pathFromUtf8("Shortcut-\xE6\x97\xA5\xE6\x9C\xAC");
-    const std::filesystem::path scExe = scDir / pathFromUtf8("launch-\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82.exe");
+    const std::filesystem::path scExe =
+        scDir / pathFromUtf8("launch-\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82.exe");
     const std::filesystem::path scIcon = scDir / pathFromUtf8("icon-\xC3\xA9.png");
     writeFile(scExe, "MZ");
     writeFile(scIcon, makeFakePng(64));
@@ -551,15 +556,16 @@ void testNonAsciiUtf8Paths(const std::filesystem::path& tmpRoot) {
 
     // 3. Epic manifest with UTF-8 install location & relative launch executable.
     const std::filesystem::path epicDir = base / "epic";
-    const std::filesystem::path epicInstall = base / pathFromUtf8("Epic-\xD0\x98\xD0\xB3\xD1\x80\xD0\xB0");
+    const std::filesystem::path epicInstall =
+        base / pathFromUtf8("Epic-\xD0\x98\xD0\xB3\xD1\x80\xD0\xB0");
     const std::string epicRelExe = "bin/play-\xC3\xA9.exe";
     writeFile(epicInstall / pathFromUtf8(epicRelExe), "MZ");
-    writeFile(epicDir / "u8.item",
-              "{\"AppName\":\"U8Epic\",\"DisplayName\":\"Epic UTF8\",\"InstallLocation\":\"" +
-                  escapeForVdf(utf8FromPath(epicInstall)) + "\",\"LaunchExecutable\":\"" +
-                  epicRelExe +
-                  "\",\"CatalogNamespace\":\"ns\",\"CatalogItemId\":\"cid\","
-                  "\"InstallSize\":100,\"bIsIncompleteInstall\":false,\"AppCategories\":[\"games\"]}");
+    writeFile(
+        epicDir / "u8.item",
+        "{\"AppName\":\"U8Epic\",\"DisplayName\":\"Epic UTF8\",\"InstallLocation\":\"" +
+            escapeForVdf(utf8FromPath(epicInstall)) + "\",\"LaunchExecutable\":\"" + epicRelExe +
+            "\",\"CatalogNamespace\":\"ns\",\"CatalogItemId\":\"cid\","
+            "\"InstallSize\":100,\"bIsIncompleteInstall\":false,\"AppCategories\":[\"games\"]}");
 
     // 4. GOG install + webcache under UTF-8 directories.
     const std::filesystem::path gogDir = base / pathFromUtf8("GOG-\xE6\x97\xA5\xE6\x9C\xAC");

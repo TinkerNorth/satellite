@@ -305,8 +305,8 @@ ScreenService::HostSupport ScreenService::refreshSupport() {
                 ? sound.maxChannels
                 : (sound.virtualSinkSupported ? static_cast<uint8_t>(PC_SOUND_MAX_CHANNELS)
                                               : liveCaptured);
-        DomainEffects effects = dom.onHostSoundAvailabilityChanged(
-            soundFault == MediaFault::None, hostMaxCh, liveCaptured);
+        DomainEffects effects = dom.onHostSoundAvailabilityChanged(soundFault == MediaFault::None,
+                                                                   hostMaxCh, liveCaptured);
 
         if (pictureReason_.load(std::memory_order_seq_cst) != picture.reason) {
             pictureFailure_.store(PictureReason::None, std::memory_order_seq_cst);

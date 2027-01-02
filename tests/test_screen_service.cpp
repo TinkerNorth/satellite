@@ -2340,7 +2340,8 @@ void testSat11SingleSnapshotRoundInterleavings() {
         EXPECT(drainStopRounds(host));
     }
 
-    // Row 4: castEnding + check in ONE snapshot applies cast failure via change() and runs StopCast.
+    // Row 4: castEnding + check in ONE snapshot applies cast failure via change() and runs
+    // StopCast.
     TEST("SAT-11 Row 4: castEnding + check in same RoundInputs runs StopCast and checks cleanly");
     {
         ScreenHostFixture host({}, shortWaits());
@@ -2376,7 +2377,8 @@ void testSat11SingleSnapshotRoundInterleavings() {
 }
 
 void testSat11ConcurrentProbeJoinLeaveStopInterleaving() {
-    TEST("SAT-11: concurrent probe, join, leave, settings, sessionMode, and stop interleave cleanly");
+    TEST("SAT-11: concurrent probe, join, leave, settings, sessionMode, and stop interleave "
+         "cleanly");
     ScreenHostFixture host({}, shortWaits());
     host.screen.start();
 

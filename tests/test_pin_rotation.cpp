@@ -376,9 +376,10 @@ static void testDestructionWipesWhatItHasElsewhere() {
         return watched.blocksWithTheSecret();
     };
     TEST("~PinRotation: the QR secret of an open window is wiped");
-    EXPECT_EQ(
-        blocksLeft([](PinRotation& pins) { return std::string(pins.openWindow(4).qrSecret.view()); }),
-        0);
+    EXPECT_EQ(blocksLeft([](PinRotation& pins) {
+                  return std::string(pins.openWindow(4).qrSecret.view());
+              }),
+              0);
 
     TEST("~PinRotation: the key of a handshake that is halfway is wiped");
     EXPECT_EQ(blocksLeft([](PinRotation& pins) {
@@ -407,8 +408,8 @@ static void testForgetDevicePurgesAndWipesStagedPake() {
     std::string stateB, msg1B;
     EXPECT(pakeSpake2PlusClientInit(pin, channel, stateB, msg1B));
     Spake2PlusServerResult srvB;
-    EXPECT(pins.beginPake("spake2plus-x25519", msg1B, "dev-keep", "PhoneB", channel,
-                          "192.168.1.11", srvB)
+    EXPECT(pins.beginPake("spake2plus-x25519", msg1B, "dev-keep", "PhoneB", channel, "192.168.1.11",
+                          srvB)
                .status == PinVerifyStatus::Ok);
     std::string keyB, confirmB;
     EXPECT(pakeSpake2PlusClientFinish(pin, channel, stateB, srvB.msg2Hex, srvB.confirmHex, keyB,

@@ -198,7 +198,8 @@ static void test_fetch_without_transport() {
 static void test_non_ascii_bundled_and_cache_paths() {
     TEST("SAT-13: ControllerDbAdapter reads bundled and cache files under non-ASCII UTF-8 folders");
     TempDir dir;
-    const std::filesystem::path bundled = dir.path / pathFromUtf8("bundled-\xD0\x98\xD0\xB3\xD1\x80\xD1\x8B");
+    const std::filesystem::path bundled =
+        dir.path / pathFromUtf8("bundled-\xD0\x98\xD0\xB3\xD1\x80\xD1\x8B");
     const std::filesystem::path cache = dir.path / pathFromUtf8("cache-\xE6\x97\xA5\xE6\x9C\xAC");
     std::filesystem::create_directories(bundled / "strings");
     std::filesystem::create_directories(cache);

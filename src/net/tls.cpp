@@ -80,8 +80,8 @@ OwnCertificate ownCertificate(const std::filesystem::path& folder, const std::st
     OwnCertificate out;
     out.keptAs = std::move(found.keptAs);
     if (!found.contents.empty()) {
-        out.pair = CertificateWithKey{std::string(found.contents[0].view()),
-                                      std::move(found.contents[1])};
+        out.pair =
+            CertificateWithKey{std::string(found.contents[0].view()), std::move(found.contents[1])};
         return out;
     }
     if (!files.isSettled()) return out;
