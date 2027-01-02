@@ -38,6 +38,12 @@ struct GsHttpResponse {
     std::unordered_map<std::string, std::string> headers;
 };
 
+enum class LaunchCallbackResult : uint8_t {
+    Ok = 0,
+    Unauthorized = 1,
+    Failed = 2,
+};
+
 struct ActiveSessionLaunchEvent {
     LaunchRequest request;
     PairedClient client;
@@ -46,7 +52,7 @@ struct ActiveSessionLaunchEvent {
 // Pure testable XML router for both plaintext HTTP (47989) and mTLS HTTPS (47984).
 class GameStreamHttpRouter {
   public:
-    using LaunchCallback = std::function<void(const ActiveSessionLaunchEvent&)>;
+    using LaunchCallback = std::function<LaunchCallbackResult(const ActiveSessionLaunchEvent&)>;
     using CancelCallback = std::function<void()>;
     using UnpairCallback = std::function<void(std::string_view uuid)>;
 

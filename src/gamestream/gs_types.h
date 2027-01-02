@@ -453,6 +453,11 @@ class IGameStreamMediaBridge {
     // Starts capture/encode & 5 ms audio streaming once RTSP PLAY finishes
     // configuring video, audio, and control senders.
     virtual bool beginStreaming(const RtspSessionParams& /*params*/) { return true; }
+    // Stops active capture and external-screen media pipeline. Must be safe to call
+    // while holding GameStreamHost::mediaConfigMutex_ (never acquires service.topology).
+    virtual void stopSessionMedia() { stopSession(); }
+    // Releases virtual controllers and held keyboard/mouse state outside mediaConfigMutex_.
+    virtual void releaseSessionInputs() {}
     virtual void stopSession() = 0;
     virtual uint32_t currentAppId() const = 0;
     // Hot-path callback invoked from the zero-lock control receive loop.

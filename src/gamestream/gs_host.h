@@ -124,7 +124,7 @@ class GameStreamHost {
   private:
     bool bindListenersLocked();
     void stopListenersUnlocked(bool hadSession);
-    void onSessionLaunched(const ActiveSessionLaunchEvent& ev);
+    LaunchCallbackResult onSessionLaunched(const ActiveSessionLaunchEvent& ev);
     void onStreamReady(const RtspSessionParams& params, const RtspSetupTokens& tokens);
     void onSessionCancelled();
     void onClientUnpaired(std::string_view uuid);
@@ -149,6 +149,7 @@ class GameStreamHost {
     GameStreamControlServer controlServer_;
     GameStreamMdnsAdvertiser mdnsAdvertiser_;
 
+    uint64_t sessionGen_ = 0U;
     std::string activeClientUuid_;
     LaunchRequest lastLaunch_{};
 };

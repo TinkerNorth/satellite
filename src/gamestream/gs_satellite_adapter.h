@@ -89,6 +89,8 @@ class GameStreamSatelliteAdapter final : public satellite::IGameStreamHostPort,
     bool applyStreamParams(const RtspSessionParams& params) override;
     void stopMediaCapture() override;
     bool beginStreaming(const RtspSessionParams& params) override;
+    void stopSessionMedia() override;
+    void releaseSessionInputs() override;
     void stopSession() override;
     uint32_t currentAppId() const override;
     void onVideoFeedback(const VideoFeedbackEvent& event) noexcept override;
