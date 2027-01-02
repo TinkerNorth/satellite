@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <limits>
 
 extern char** environ;
 #endif
@@ -134,7 +135,7 @@ bool removeTree(const fs::path& dir) {
                 isEmpty = false;
             }
         } else {
-            if ((found.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U) {
+            if (!isReparse && (found.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U) {
                 SetFileAttributesW(entry.c_str(),
                                    found.dwFileAttributes & ~DWORD{FILE_ATTRIBUTE_READONLY});
             }
@@ -247,8 +248,11 @@ std::vector<Text> environmentNames() {
 bool isNobodys(const fs::path& folder) {
     const std::string name = folder.filename().string().substr(FOLDER_PREFIX.size());
     char* end = nullptr;
+    errno = 0;
     const long owner = std::strtol(name.c_str(), &end, 10);
-    return *end == '-' && owner > 0 && getpgid(static_cast<pid_t>(owner)) == -1 && errno == ESRCH;
+    return errno == 0 && *end == '-' && owner > 0 &&
+           owner <= static_cast<long>(std::numeric_limits<pid_t>::max()) &&
+           getpgid(static_cast<pid_t>(owner)) == -1 && errno == ESRCH;
 }
 
 class OwnAccount {
@@ -321,7 +325,10 @@ void satellite::test::clearAwayTheDead(const fs::path& temp) {
     const HANDLE search = FindFirstFileW((temp / L"satellite-test-*").c_str(), &found);
     if (search == INVALID_HANDLE_VALUE) return;
     do {
-        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U) continue;
+        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U ||
+            (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
+            continue;
+        }
         const fs::path folder = temp / found.cFileName;
         if (isNobodys(folder)) (void)removeTree(folder);
     } while (FindNextFileW(search, &found) != FALSE);
@@ -333,7 +340,8 @@ void satellite::test::clearAwayTheDead(const fs::path& temp) {
         const fs::path& folder = at->path();
         const fs::path prefix(FOLDER_PREFIX);
         std::error_code ignored;
-        if (folder.filename().native().starts_with(prefix.native()) && isNobodys(folder)) {
+        if (folder.filename().native().starts_with(prefix.native()) &&
+            at->symlink_status(ignored).type() == fs::file_type::directory && isNobodys(folder)) {
             fs::remove_all(folder, ignored);
         }
     }
