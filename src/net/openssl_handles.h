@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "core/secret.h"
+
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
+#include <openssl/buffer.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -20,6 +23,38 @@ template <auto FREE> struct OpensslFree {
     template <typename T> void operator()(T* object) const noexcept { FREE(object); }
 };
 template <typename T, auto FREE> using OpensslHandle = std::unique_ptr<T, OpensslFree<FREE>>;
+
+// RAII BIO_s_mem() handle for secret PEM exports: unconditionally wipes the
+// entire allocated BUF_MEM buffer (`bm->max` bytes) before BIO_free() on every
+// exit path (success, partial write failure, or exception unwind).
+struct WipingBioDeleter {
+    void operator()(BIO* bio) const noexcept {
+        if (bio == nullptr) return;
+        BUF_MEM* bm = nullptr;
+        if (BIO_get_mem_ptr(bio, &bm) == 1 && bm != nullptr && bm->data != nullptr &&
+            bm->max > 0U) {
+            secureWipe(bm->data, bm->max);
+        }
+        BIO_free(bio);
+    }
+};
+using WipingBioHandle = std::unique_ptr<BIO, WipingBioDeleter>;
+
+// Pre-grows a BIO_s_mem() buffer upfront so PEM_write_bio_PrivateKey() writes
+// into a single buffer without OPENSSL_realloc() freeing unwiped prefixes.
+inline constexpr size_t SECRET_KEY_BIO_INITIAL_BYTES = 8192U;
+
+inline WipingBioHandle makePresizedSecretBio(size_t initialBytes = SECRET_KEY_BIO_INITIAL_BYTES) {
+    WipingBioHandle bio(BIO_new(BIO_s_mem()));
+    if (!bio) return {};
+    BUF_MEM* bm = nullptr;
+    if (BIO_get_mem_ptr(bio.get(), &bm) != 1 || bm == nullptr ||
+        BUF_MEM_grow(bm, initialBytes) == 0U) {
+        return {};
+    }
+    bm->length = 0U;
+    return bio;
+}
 
 using X509Handle = OpensslHandle<X509, X509_free>;
 using X509NameHandle = OpensslHandle<X509_NAME, X509_NAME_free>;

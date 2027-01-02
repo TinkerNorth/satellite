@@ -45,15 +45,14 @@ std::string textOf(BIO* bio) {
                                        : std::string();
 }
 
-// Extracts private key bytes straight into a self-wiping SecretText and wipes
-// OpenSSL's internal BIO_s_mem() buffer before BIO_free() releases it.
-SecretText secretTextOfAndWipe(BIO* bio) {
+// Extracts private key bytes straight into a self-wiping SecretText.
+// The owning WipingBioHandle unconditionally wipes the full pre-grown BUF_MEM
+// (`bm->max` bytes) on scope exit across both success and error/exception paths.
+SecretText secretTextOf(BIO* bio) {
     char* text = nullptr;
     const long size = BIO_get_mem_data(bio, &text);
     if (text == nullptr || size <= 0) return {};
-    SecretText out(text, static_cast<size_t>(size));
-    secureWipe(text, static_cast<size_t>(size));
-    return out;
+    return {text, static_cast<size_t>(size)};
 }
 
 } // namespace
@@ -61,13 +60,14 @@ SecretText secretTextOfAndWipe(BIO* bio) {
 std::optional<CertificateWithKey> makeCertificate(std::string_view commonName) {
     const auto made = generateSelfSignedX509(SelfSignedKeyKind::Rsa2048, commonName, VALID_DAYS);
     const BioHandle cert(BIO_new(BIO_s_mem()));
-    const BioHandle key(BIO_new(BIO_s_mem()));
+    WipingBioHandle key = makePresizedSecretBio();
     if (!made || !cert || !key || PEM_write_bio_X509(cert.get(), made->cert.get()) != 1 ||
         PEM_write_bio_PrivateKey(key.get(), made->key.get(), nullptr, nullptr, 0, nullptr,
                                  nullptr) != 1) {
         return std::nullopt;
     }
-    CertificateWithKey out{textOf(cert.get()), secretTextOfAndWipe(key.get())};
+    CertificateWithKey out{textOf(cert.get()), secretTextOf(key.get())};
+    key.reset();
     if (out.certPem.empty() || out.keyPem.empty()) return std::nullopt;
     return out;
 }
