@@ -180,16 +180,16 @@ void testWhatCannotBeLookedInto() {
     fs::current_path(before);
 
 #ifndef _WIN32
-    TEST("a link that leads nowhere at the moment is a file that cannot be read");
+    TEST("a symbolic link is never followed, whether it leads somewhere or nowhere");
     fs::create_symlink(folder / "elsewhere.json", folder / "link.json");
     expectUnread(folder / "link.json");
     EXPECT(fs::is_symlink(folder / "link.json"));
     EXPECT(!fs::exists(folder / "elsewhere.json"));
 
-    TEST("and is read once it leads somewhere");
     put(folder / "elsewhere.json", "good elsewhere");
-    OwnFiles files({{folder / "link.json"}}, Keeps::NoCopy);
-    EXPECT(files.read(&isGood).contents == Contents{"good elsewhere"});
+    expectUnread(folder / "link.json");
+    EXPECT(fs::is_symlink(folder / "link.json"));
+    EXPECT(bytesOf(folder / "elsewhere.json") == "good elsewhere");
 
     TEST("a pipe is not waited for");
     EXPECT_EQ(mkfifo((folder / "pipe.json").c_str(), 0600), 0);
@@ -388,6 +388,39 @@ void testFilesThatBelongTogether() {
         EXPECT(!files.save({"good 2", "good 2"}));
     }
     EXPECT(bytesOf(certificate) == "good 1" && bytesOf(key) == "good 1");
+
+    TEST("where writing the second new file fails, the first is taken away so no half-pair stays");
+    {
+        const fs::path fresh = freshFolder();
+        const fs::path newCert = fresh / "cert.pem";
+        const fs::path newKey = fresh / "key.pem";
+        fs::create_directory(fresh / "key.pem.tmp");
+        OwnFiles pair({{newCert, false}, {newKey}});
+        EXPECT(pair.read(&areOfOneKind).file == FileState::Absent);
+        EXPECT(!pair.save({"good 1", "good 1"}));
+        EXPECT(!fs::exists(newCert) && !fs::exists(newKey));
+        EXPECT(pair.read(&areOfOneKind).file == FileState::Absent);
+        EXPECT(!fs::exists(withEnd(newCert, ".damaged-1")));
+    }
+
+    TEST("where writing the second existing file fails, the files are unsettled until read again");
+    {
+        const fs::path existing = freshFolder();
+        const fs::path oldCert = existing / "cert.pem";
+        const fs::path oldKey = existing / "key.pem";
+        OwnFiles pair({{oldCert, false}, {oldKey}});
+        pair.read(&areOfOneKind);
+        EXPECT(pair.save({"good 1", "good 1"}));
+        fs::create_directory(existing / "key.pem.tmp");
+        EXPECT(!pair.save({"good 2", "good 2"}));
+        EXPECT(!pair.isSettled());
+        EXPECT(!pair.save({"good 3", "good 3"}));
+        fs::remove(existing / "key.pem.tmp");
+        const OwnFiles::Found recovered = pair.read(&areOfOneKind);
+        EXPECT(recovered.from == StartFrom::Copy &&
+               recovered.contents == (Contents{"good 1", "good 1"}));
+        EXPECT(bytesOf(oldCert) == "good 1" && bytesOf(oldKey) == "good 1");
+    }
 }
 
 } // namespace

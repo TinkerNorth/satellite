@@ -181,6 +181,23 @@ void testWhatCannotBeRead() {
         }
         EXPECT_EQ(fingerprintOf(certificateOf(folder)), before);
         EXPECT_EQ(damagedFilesIn(folder), 0);
+
+#ifndef _WIN32
+        TEST(std::string(name) + " that is a symbolic link is neither followed nor replaced");
+        const fs::path linked = freshFolder();
+        const OwnCertificate real = certificateOf(linked);
+        EXPECT(real.pair.has_value());
+        fs::remove(linked / "server-cert.pem.bak");
+        fs::remove(linked / "server-key.pem.bak");
+        const fs::path outside = freshFolder() / name;
+        fs::rename(linked / name, outside);
+        fs::create_symlink(outside, linked / name);
+        const OwnCertificate refused = certificateOf(linked);
+        EXPECT(!refused.pair && !refused.isNew && refused.keptAs.empty());
+        EXPECT(fs::is_symlink(linked / name));
+        EXPECT(fs::is_regular_file(outside));
+        EXPECT_EQ(damagedFilesIn(linked), 0);
+#endif
     }
 }
 
@@ -191,11 +208,17 @@ void testNowhereToPutIt() {
     const OwnCertificate none = certificateOf(folder / "file" / "settings");
     EXPECT(!none.pair && !none.isNew);
 
-    TEST("nor is one used whose key cannot be kept");
+    TEST("nor is one used whose key cannot be kept, and no orphan certificate is left behind");
     const fs::path half = freshFolder();
-    fs::create_directory(half / "server-key.pem.tmp"); // where the key is written first
+    fs::create_directory(half / "server-key.pem.tmp"); // blocks writing the key after the cert
     const OwnCertificate unkept = certificateOf(half);
-    EXPECT(!unkept.pair && !unkept.isNew);
+    EXPECT(!unkept.pair && !unkept.isNew && unkept.keptAs.empty());
+    EXPECT(!fs::exists(half / "server-cert.pem"));
+    EXPECT(!fs::exists(half / "server-key.pem"));
+    const OwnCertificate retry = certificateOf(half);
+    EXPECT(!retry.pair && !retry.isNew && retry.keptAs.empty());
+    EXPECT(!fs::exists(half / "server-cert.pem"));
+    EXPECT_EQ(damagedFilesIn(half), 0);
 }
 
 void testFingerprint() {

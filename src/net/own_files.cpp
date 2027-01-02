@@ -1,18 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "net/own_files.h"
 
-#include "core/file_util.h"
 #include "net/atomic_file.h"
 
+#include <array>
+#include <cstdint>
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace satellite {
 
 namespace {
 
 namespace fs = std::filesystem;
+
+constexpr uint64_t MAX_OWN_FILE_BYTES = 16ULL * 1024ULL * 1024ULL;
 
 // Nobody has to be kept from making two contents of one digest: who can write the file needs none.
 size_t digestOf(const std::string& bytes) { return std::hash<std::string_view>{}(bytes); }
@@ -23,17 +38,92 @@ bool isNoEntry(const fs::path& path) {
 }
 
 // Absent, Read or Unreadable. In a folder that cannot be looked into nothing is known to be absent,
-// and a name without a folder is a file of whoever owns the current one.
+// a name without a folder is a file of whoever owns the current one, and symbolic links, pipes,
+// directories and oversized files are never followed or read.
 FileState readOne(const fs::path& path, std::string& bytes) {
+    bytes.clear();
     if (!path.is_absolute()) return FileState::Unreadable;
-    std::error_code ignored;
-    if (isNoEntry(path)) {
-        const bool isKnown = fs::is_directory(path.parent_path(), ignored);
-        return isKnown ? FileState::Absent : FileState::Unreadable;
+#ifdef _WIN32
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            std::error_code ignored;
+            return fs::is_directory(path.parent_path(), ignored) ? FileState::Absent
+                                                                 : FileState::Unreadable;
+        }
+        return FileState::Unreadable;
     }
-    // What is no file, such as a pipe, may never come to an end.
-    const bool isFile = fs::is_regular_file(path, ignored);
-    return isFile && readFileBytes(path, bytes) ? FileState::Read : FileState::Unreadable;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool hasInfo =
+        GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) != FALSE;
+    const uint64_t fileSize =
+        hasInfo ? (static_cast<uint64_t>(info.nFileSizeHigh) << 32U) | info.nFileSizeLow : 0ULL;
+    const bool isRegular =
+        hasInfo &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0U;
+    if (!isRegular || fileSize > MAX_OWN_FILE_BYTES) {
+        CloseHandle(h);
+        return FileState::Unreadable;
+    }
+    std::string out;
+    out.reserve(static_cast<size_t>(fileSize));
+    std::array<char, 8192> chunk{};
+    for (;;) {
+        DWORD got = 0;
+        if (ReadFile(h, chunk.data(), static_cast<DWORD>(chunk.size()), &got, nullptr) == FALSE) {
+            CloseHandle(h);
+            return FileState::Unreadable;
+        }
+        if (got == 0U) break;
+        if (got > MAX_OWN_FILE_BYTES - out.size()) {
+            CloseHandle(h);
+            return FileState::Unreadable;
+        }
+        out.append(chunk.data(), got);
+    }
+    CloseHandle(h);
+    bytes = std::move(out);
+    return FileState::Read;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            std::error_code ignored;
+            return fs::is_directory(path.parent_path(), ignored) ? FileState::Absent
+                                                                 : FileState::Unreadable;
+        }
+        return FileState::Unreadable;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) > MAX_OWN_FILE_BYTES) {
+        ::close(fd);
+        return FileState::Unreadable;
+    }
+    std::string out;
+    out.reserve(static_cast<size_t>(st.st_size));
+    std::array<char, 8192> chunk{};
+    for (;;) {
+        const ssize_t got = ::read(fd, chunk.data(), chunk.size());
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return FileState::Unreadable;
+        }
+        if (got == 0) break;
+        const auto count = static_cast<size_t>(got);
+        if (count > MAX_OWN_FILE_BYTES - out.size()) {
+            ::close(fd);
+            return FileState::Unreadable;
+        }
+        out.append(chunk.data(), count);
+    }
+    ::close(fd);
+    bytes = std::move(out);
+    return FileState::Read;
+#endif
 }
 
 FileState readAll(const std::vector<fs::path>& paths, const OwnFiles::IsWhole& isWhole,
@@ -104,7 +194,7 @@ OwnFiles::Found OwnFiles::read(const IsWhole& isWhole) {
     switch (next.from) {
     case StartFrom::File:
         for (size_t i = 0; i < files_.size(); ++i) left_[i] = digestOf(found.contents[i]);
-        if (copyState != FileState::Unreadable && copy != found.contents) {
+        if (!copies_.empty() && copyState != FileState::Unreadable && copy != found.contents) {
             replace(copies_, found.contents);
         }
         break;
@@ -120,10 +210,25 @@ OwnFiles::Found OwnFiles::read(const IsWhole& isWhole) {
 }
 
 bool OwnFiles::save(const Contents& contents) {
-    if (!isSettled_ || !isWhatWasLeft()) return false;
-    if (!replace(files_, contents)) return false;
+    if (!isSettled_ || contents.size() != files_.size() || !isWhatWasLeft()) return false;
+    size_t written = 0;
+    for (; written < files_.size(); ++written) {
+        if (!atomicWriteFilePath(files_[written], contents[written], isSecret_[written])) break;
+    }
+    if (written < files_.size()) {
+        for (size_t i = 0; i < written; ++i) {
+            if (!left_[i].has_value()) {
+                std::error_code error;
+                fs::remove(files_[i], error);
+                if (error) isSettled_ = false;
+            } else {
+                isSettled_ = false;
+            }
+        }
+        return false;
+    }
     for (size_t i = 0; i < files_.size(); ++i) left_[i] = digestOf(contents[i]);
-    replace(copies_, contents);
+    if (!copies_.empty()) replace(copies_, contents);
     return true;
 }
 
@@ -153,6 +258,7 @@ bool OwnFiles::isWhatWasLeft() {
 }
 
 bool OwnFiles::replace(const std::vector<fs::path>& paths, const Contents& contents) const {
+    if (contents.size() != paths.size() || paths.size() > isSecret_.size()) return false;
     for (size_t i = 0; i < paths.size(); ++i) {
         if (!atomicWriteFilePath(paths[i], contents[i], isSecret_[i])) return false;
     }
