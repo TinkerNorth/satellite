@@ -231,7 +231,7 @@ bool ScreenService::change(const std::function<DomainEffects(ScreenDomain&)>& ma
             }
         }
         moved = epoch_.current() != before;
-        if (stopExt) { external_.requestStopFromDomain(); }
+        if (stopExt && notify == ChangeNotify::Immediate) { external_.requestStopFromDomain(); }
         if (moved && notify == ChangeNotify::DeferEpochToWorker) { external_.markEpochMoved(); }
         work = moved || !effects.empty() || stopExt;
         if (moved) { onChange = changeCallback_; }
@@ -774,7 +774,10 @@ void ScreenService::stopExternalMedia() {
     external_.detachSinksOffLock();
     const bool moved = change([this](ScreenDomain& dom) { return external_.stopLocked(dom); },
                               ChangeNotify::DeferEpochToWorker);
-    if (worker_.joinable()) {
+    const bool onWorkerThread =
+        activeRound() != nullptr ||
+        (worker_.joinable() && std::this_thread::get_id() == worker_.get_id());
+    if (worker_.joinable() && !onWorkerThread) {
         wake_->notify();
         external_.waitUntilDetached(mutex_, 2s);
     }

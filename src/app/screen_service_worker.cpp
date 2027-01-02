@@ -49,7 +49,9 @@ ScreenService::RoundInputs* ScreenService::activeRound() const noexcept {
 }
 
 bool ScreenService::isStopping() const noexcept {
-    if (const RoundInputs* r = activeRound()) { return r->stopping; }
+    if (const RoundInputs* r = activeRound()) {
+        return r->stopping || stopping_.load(std::memory_order_seq_cst);
+    }
     return stopping_.load(std::memory_order_seq_cst);
 }
 

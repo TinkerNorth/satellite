@@ -2416,6 +2416,85 @@ void testSat11ConcurrentProbeJoinLeaveStopInterleaving() {
     EXPECT_EQ(host.socket.port(), uint16_t{0});
 }
 
+void testSat11ExternalMediaNoSelfKillOrWorkerDeadlock() {
+    struct CountingExternalSink final : IExternalMediaSink {
+        std::atomic<uint64_t> frames{0};
+        void onExternalVideoFrame(const EncodedPicture&) noexcept override {
+            frames.fetch_add(1U, std::memory_order_relaxed);
+        }
+        void onExternalAudioPcm5ms(const float*, size_t) noexcept override {}
+    };
+
+    ScreenHostFixture host({}, shortWaits());
+    host.screen.start();
+    CountingExternalSink sink;
+
+    ExternalMediaRequest req;
+    req.video.width = 1280U;
+    req.video.height = 720U;
+    req.video.fps = 60U;
+    req.audioChannels = 2U;
+    req.launchApp = false;
+
+    std::atomic<int> stopCallbacks{0};
+    host.screen.setExternalStopCallback(
+        [&] { stopCallbacks.fetch_add(1, std::memory_order_acq_rel); });
+
+    TEST(
+        "SAT-11 B1: double startExternalMedia() replacing active peer does NOT self-kill new peer");
+    EXPECT(host.screen.startExternalMedia(req, &sink));
+    EXPECT(waitUntil(
+        [&] { return host.screen.hasActiveMedia() && host.picture.starts.load() >= 1U; }, 1500ms));
+    // Re-attach/restart external media (triggers cmdUnregisterExternalPeer(Restarted) +
+    // NotifyExternalStop inside change(..., DeferEpochToWorker)): must NOT arm stopRequested_.
+    req.video.width = 1920U;
+    req.video.height = 1080U;
+    EXPECT(host.screen.startExternalMedia(req, &sink));
+    std::this_thread::sleep_for(80ms);
+    EXPECT_EQ(stopCallbacks.load(std::memory_order_acquire), 0);
+    EXPECT(host.screen.hasActiveMedia());
+
+    TEST("SAT-11 B1: external stopExternalMedia() does NOT fire externalStopCallback or stall 2s");
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        host.screen.stopExternalMedia();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+        EXPECT_EQ(stopCallbacks.load(std::memory_order_acquire), 0);
+        EXPECT(!host.screen.hasActiveMedia());
+        EXPECT(elapsedMs < 500);
+    }
+
+    TEST("SAT-11 B1: admin stopShowing() invokes externalStopCallback -> stopExternalMedia() "
+         "without a 2-second ScreenWorker self-deadlock");
+    {
+        std::atomic<int> adminStopCallbacks{0};
+        host.screen.setExternalStopCallback([&] {
+            adminStopCallbacks.fetch_add(1, std::memory_order_acq_rel);
+            host.screen.stopExternalMedia();
+        });
+        EXPECT(host.screen.startExternalMedia(req, &sink));
+        EXPECT(waitUntil([&] { return host.screen.hasActiveMedia(); }, 1500ms));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        host.screen.stopShowing();
+        EXPECT(waitUntil(
+            [&] {
+                return adminStopCallbacks.load(std::memory_order_acquire) == 1 &&
+                       !host.screen.hasActiveMedia();
+            },
+            1500ms));
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+        EXPECT_EQ(adminStopCallbacks.load(std::memory_order_acquire), 1);
+        EXPECT(elapsedMs < 500);
+    }
+
+    host.screen.stop();
+}
+
 } // namespace
 
 int main() {
@@ -2464,5 +2543,6 @@ int main() {
         testBlk02PhysicalBlankingPropagatesVirtualFramesDelivered();
         testSat11SingleSnapshotRoundInterleavings();
         testSat11ConcurrentProbeJoinLeaveStopInterleaving();
+        testSat11ExternalMediaNoSelfKillOrWorkerDeadlock();
     });
 }
