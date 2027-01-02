@@ -1383,24 +1383,24 @@ int main() {
                 uOpts.localIp = "127.0.0.1";
                 uOpts.enableMdns = false;
                 uOpts.useEphemeralPortsForTest = true;
-                GameStreamSatelliteAdapter uAdapter(std::move(uOpts), sessions, &stressScreen,
-                                                    &log);
-                EXPECT(uAdapter.start(0U, true));
+                auto uAdapter = std::make_unique<GameStreamSatelliteAdapter>(
+                    std::move(uOpts), sessions, &stressScreen, &log);
+                EXPECT(uAdapter->start(0U, true));
                 const std::string targetUuid = "client-uuid-forget";
                 if (cliId) {
-                    EXPECT(uAdapter.host()
+                    EXPECT(uAdapter->host()
                                .trustStore()
                                .addOrUpdateClient(targetUuid, "Deck", cliId->certPem)
                                .has_value());
                 }
-                const auto ust = uAdapter.status();
+                const auto ust = uAdapter->status();
                 httplib::SSLClient uHttps("127.0.0.1", static_cast<int>(ust.httpsPort),
                                           cliCertPath.string(), cliKeyPath.string());
                 uHttps.enable_server_certificate_verification(false);
                 const auto ul = uHttps.Get("/launch?appid=1&mode=1280x720x60&rikey=" + riKeyHex +
                                            "&rikeyid=5&surroundAudioInfo=196610");
                 EXPECT(ul && ul->status == 200);
-                EXPECT(uAdapter.host()
+                EXPECT(uAdapter->host()
                            .rtspHandler()
                            .handleRequest("ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\n"
                                           "Content-type: application/sdp\r\n\r\n"
@@ -1412,11 +1412,11 @@ int main() {
                                           "a=x-nv-audio.surround.numChannels:2\r\n"
                                           "a=x-ss-general.encryptionEnabled:1\r\n")
                            .find("200 OK") != std::string::npos);
-                EXPECT(uAdapter.host()
+                EXPECT(uAdapter->host()
                            .rtspHandler()
                            .handleRequest("PLAY streamid=video/0/0 RTSP/1.0\r\nCSeq: 2\r\n\r\n")
                            .find("200 OK") != std::string::npos);
-                EXPECT(uAdapter.host().hasActiveSession());
+                EXPECT(uAdapter->host().hasActiveSession());
                 EXPECT(waitUntil([&] { return stressScreen.hasActiveMedia(); }, 3000));
 
                 if (viaHttpsUnpair) {
@@ -1424,19 +1424,19 @@ int main() {
                     EXPECT(uRes && uRes->status == 200);
                     EXPECT(uRes->body.find("<unpaired>1</unpaired>") != std::string::npos);
                 } else {
-                    EXPECT(uAdapter.host().unpairClient(targetUuid));
+                    EXPECT(uAdapter->host().unpairClient(targetUuid));
                 }
 
-                EXPECT(!uAdapter.host().hasActiveSession());
-                EXPECT(!uAdapter.host().trustStore().findByUuid(targetUuid).has_value());
+                EXPECT(!uAdapter->host().hasActiveSession());
+                EXPECT(!uAdapter->host().trustStore().findByUuid(targetUuid).has_value());
                 EXPECT(waitUntil([&] { return !stressScreen.hasActiveMedia(); }, 3000));
-                const auto clearedKey = uAdapter.host().rtspHandler().activeRiKey();
+                const auto clearedKey = uAdapter->host().rtspHandler().activeRiKey();
                 bool allZero = true;
                 for (const uint8_t b : clearedKey) {
                     if (b != 0U) { allZero = false; }
                 }
                 EXPECT(allZero);
-                uAdapter.stop();
+                uAdapter->stop();
             }
 
             stressScreen.stop();
