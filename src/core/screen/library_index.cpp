@@ -812,8 +812,9 @@ void scanSteamRootDirectory(const std::filesystem::path& steamRoot, LauncherScan
             ctx.installDirs[id] = cleanStartDir;
         } else if (!cleanExe.empty()) {
             const std::filesystem::path exePath = pathFromUtf8(cleanExe);
-            if (exePath.has_parent_path())
+            if (exePath.has_parent_path()) {
                 ctx.installDirs[id] = utf8FromPath(exePath.parent_path());
+            }
         }
         ctx.entries.push_back(std::move(scanned));
     }

@@ -87,62 +87,65 @@ void ScreenService::applyCastEnding(const CastEnding& ending) {
 
 void ScreenService::runJobs(std::vector<Job>& jobs) {
     auto& castSup = castSupervisor_.get();
-    for (size_t i = 0U; i < jobs.size(); ++i) {
-        const Job job = jobs[i];
-        if (job.kind == Job::Kind::SetCastOverlay) {
-            onPort([&] { ports_.cast.setOverlay(job.cast, job.overlay); });
-        } else if (job.kind == Job::Kind::PrepareCastApp && job.hasLaunchAppEntry) {
-            const cast::LaunchAppInfo info = castSup.buildLaunchAppInfo(*this, job.launchAppEntry);
-            onPort([&] { ports_.cast.prepareApp(job.cast, info); });
-        } else if (job.kind == Job::Kind::SendCastNotice) {
-            onPort([&] {
-                ports_.cast.sendNotice(job.cast, job.noticeKind, job.noticeText,
-                                       job.noticeDurationMs, job.viewerCount);
-            });
-        } else if (job.kind == Job::Kind::StartApp) {
-            const std::optional<int64_t> failed =
-                onPort([&] { return ports_.apps.start(job.appId); });
-            if (failed) {
-                note(LogLevel::WARN,
-                     "An app could not be started (" + std::to_string(*failed) + ")");
-                if (job.app != DESKTOP_APP) {
-                    change([&](ScreenDomain& dom) { return dom.onAppStartFailed(job.app); });
+    while (!jobs.empty()) {
+        std::vector<Job> batch;
+        batch.swap(jobs);
+        for (const Job& job : batch) {
+            if (job.kind == Job::Kind::SetCastOverlay) {
+                onPort([&] { ports_.cast.setOverlay(job.cast, job.overlay); });
+            } else if (job.kind == Job::Kind::PrepareCastApp && job.hasLaunchAppEntry) {
+                const cast::LaunchAppInfo info =
+                    castSup.buildLaunchAppInfo(*this, job.launchAppEntry);
+                onPort([&] { ports_.cast.prepareApp(job.cast, info); });
+            } else if (job.kind == Job::Kind::SendCastNotice) {
+                onPort([&] {
+                    ports_.cast.sendNotice(job.cast, job.noticeKind, job.noticeText,
+                                           job.noticeDurationMs, job.viewerCount);
+                });
+            } else if (job.kind == Job::Kind::StartApp) {
+                const std::optional<int64_t> failed =
+                    onPort([&] { return ports_.apps.start(job.appId); });
+                if (failed) {
+                    note(LogLevel::WARN,
+                         "An app could not be started (" + std::to_string(*failed) + ")");
+                    if (job.app != DESKTOP_APP) {
+                        change([&](ScreenDomain& dom) { return dom.onAppStartFailed(job.app); });
+                    }
                 }
+            } else if (job.kind == Job::Kind::BringAppForward) {
+                onPort([&] { ports_.apps.bringForward(job.appId); });
+            } else if (job.kind == Job::Kind::AskAppToClose) {
+                const AppCloseAttempt attempt =
+                    onPort([&] { return ports_.apps.askToClose(job.appId, job.force); });
+                if (attempt == AppCloseAttempt::Refused) {
+                    change([&](ScreenDomain& dom) { return dom.onAppCloseRefused(job.app); });
+                } else if (attempt == AppCloseAttempt::AlreadyStopped) {
+                    refreshApps();
+                }
+            } else if (job.kind == Job::Kind::CancelAppStart) {
+                onPort([&] { ports_.apps.cancelStart(job.appId, job.force); });
+            } else if (job.kind == Job::Kind::StartCast) {
+                std::optional<cast::LaunchAppInfo> launchInfo;
+                if (job.hasLaunchAppEntry) {
+                    launchInfo = castSup.buildLaunchAppInfo(*this, job.launchAppEntry);
+                }
+                const bool hostSoundOk =
+                    soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
+                onPort([&] {
+                    ports_.cast.startWith(job.cast, job.castPlay, job.sound, job.overlay,
+                                          job.captureStrategy, hostSoundOk, launchInfo,
+                                          job.viewerCount);
+                });
+            } else if (job.kind == Job::Kind::SetCastSound) {
+                onPort([&] { ports_.cast.setSound(job.cast, job.sound); });
+            } else if (job.kind == Job::Kind::StopCast) {
+                if (castSup.activeCast() && castSup.activeCast()->device == job.cast) {
+                    castSup.dropActiveMedia(*this, true);
+                }
+                onPort([&] { ports_.cast.stop(job.cast, job.reason); });
             }
-        } else if (job.kind == Job::Kind::BringAppForward) {
-            onPort([&] { ports_.apps.bringForward(job.appId); });
-        } else if (job.kind == Job::Kind::AskAppToClose) {
-            const AppCloseAttempt attempt =
-                onPort([&] { return ports_.apps.askToClose(job.appId, job.force); });
-            if (attempt == AppCloseAttempt::Refused) {
-                change([&](ScreenDomain& dom) { return dom.onAppCloseRefused(job.app); });
-            } else if (attempt == AppCloseAttempt::AlreadyStopped) {
-                refreshApps();
-            }
-        } else if (job.kind == Job::Kind::CancelAppStart) {
-            onPort([&] { ports_.apps.cancelStart(job.appId, job.force); });
-        } else if (job.kind == Job::Kind::StartCast) {
-            std::optional<cast::LaunchAppInfo> launchInfo;
-            if (job.hasLaunchAppEntry) {
-                launchInfo = castSup.buildLaunchAppInfo(*this, job.launchAppEntry);
-            }
-            const bool hostSoundOk =
-                soundReason_.load(std::memory_order_seq_cst) == SoundReason::None;
-            onPort([&] {
-                ports_.cast.startWith(job.cast, job.castPlay, job.sound, job.overlay,
-                                      job.captureStrategy, hostSoundOk, launchInfo,
-                                      job.viewerCount);
-            });
-        } else if (job.kind == Job::Kind::SetCastSound) {
-            onPort([&] { ports_.cast.setSound(job.cast, job.sound); });
-        } else if (job.kind == Job::Kind::StopCast) {
-            if (castSup.activeCast() && castSup.activeCast()->device == job.cast) {
-                castSup.dropActiveMedia(*this, true);
-            }
-            onPort([&] { ports_.cast.stop(job.cast, job.reason); });
         }
     }
-    jobs.clear();
 }
 
 ScreenService::RoundInputs ScreenService::takeRoundInputs() {
