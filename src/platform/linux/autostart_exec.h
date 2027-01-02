@@ -68,28 +68,36 @@ inline std::string systemdExec(std::string_view program) {
     return out + '"';
 }
 
-// The last argument of `command`, without its quotes and the backslashes before its letters. Empty
-// where it has none, or something that is in no quotes comes after it.
-inline std::string lastQuoted(std::string_view command) {
+// The text inside a single double-quoted argument, with backslashes before its letters removed.
+// Empty where `token` is not one quoted argument from start to end.
+inline std::string singleQuoted(std::string_view token) {
+    if (token.size() < 2U || token.front() != '"' || token.back() != '"') return {};
     std::string out;
-    bool isInside = false;
+    out.reserve(token.size() - 2U);
     bool isAfterBackslash = false;
-    for (const char c : command) {
+    for (const char c : token.substr(1U, token.size() - 2U)) {
         if (isAfterBackslash) {
             out += c;
             isAfterBackslash = false;
-        } else if (c == '"') {
-            isInside = !isInside;
-            if (isInside) out.clear();
-        } else if (!isInside) {
-            if (c != ' ') out.clear();
         } else if (c == '\\') {
             isAfterBackslash = true;
+        } else if (c == '"') {
+            return {};
         } else {
             out += c;
         }
     }
-    return isInside ? std::string() : out;
+    return isAfterBackslash ? std::string() : out;
+}
+
+// The single quoted argument after the wrapper Satellite writes, or empty for any other command.
+inline std::string_view argumentAfterOwnPrefix(std::string_view command,
+                                               std::string_view shPrefix) {
+    if (command.starts_with('"')) return command;
+    constexpr std::string_view ENV_PREFIX = "/usr/bin/env ";
+    if (command.starts_with(ENV_PREFIX)) return command.substr(ENV_PREFIX.size());
+    if (command.starts_with(shPrefix)) return command.substr(shPrefix.size());
+    return {};
 }
 
 inline std::string withOneOfTwo(std::string text, char c) {
@@ -99,15 +107,21 @@ inline std::string withOneOfTwo(std::string text, char c) {
     return text;
 }
 
-// The program that `value` starts, as desktopExec or an earlier version has written it. Empty for a
-// command with something after the program.
+// The program that `value` starts, as desktopExec or an earlier version has written it. Empty for
+// any other command.
 inline std::string programOfDesktopExec(std::string_view value) {
-    return withOneOfTwo(lastQuoted(withOneOfTwo(std::string(value), '\\')), '%');
+    const std::string shPrefix = "/bin/sh -c " + desktopArgument("exec \"$0\"") + ' ';
+    const std::string_view arg = argumentAfterOwnPrefix(value, shPrefix);
+    if (arg.empty()) return {};
+    return withOneOfTwo(singleQuoted(withOneOfTwo(std::string(arg), '\\')), '%');
 }
 
 // The same for systemdExec.
 inline std::string programOfSystemdExec(std::string_view value) {
-    const std::string program = withOneOfTwo(lastQuoted(value), '%');
+    const std::string shPrefix = "/bin/sh -c " + systemdArgument("exec \"$0\"") + ' ';
+    const std::string_view arg = argumentAfterOwnPrefix(value, shPrefix);
+    if (arg.empty()) return {};
+    const std::string program = withOneOfTwo(singleQuoted(arg), '%');
     return value.starts_with('"') ? program : withOneOfTwo(program, '$');
 }
 

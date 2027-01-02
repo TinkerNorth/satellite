@@ -7,6 +7,7 @@
 #include "test_util.h"
 #include "unreadable_file.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -126,12 +127,19 @@ void testTheSwitch() {
 void testAnothersEntry() {
     const std::string other = programCalled("another satellite").string();
     const std::string theirs = "\"" + other + "\"";
+    const std::string self = getExeDir() + "/satellite";
     const struct {
         const char* what;
         std::string exec;
     } entries[] = {
         {"starts another program that is there", theirs},
         {"has something after the program", "\"/nowhere/satellite\" --minimised"},
+        {"has a quoted argument after the program", R"("/usr/bin/other" --config "/nowhere/cfg")"},
+        {"wraps this program in another", "/usr/bin/gamemoderun \"" + self + "\""},
+        {"sets an environment variable before it", "/usr/bin/env FOO=1 \"" + self + "\""},
+        {"runs another shell command before a path", R"(/bin/sh -c "other" "/nowhere/satellite")"},
+        {"passes another quoted argument after env",
+         R"(/usr/bin/env "/nowhere/satellite" "--minimised")"},
         {"starts what no path names", "flatpak run a.satellite"},
         {"starts nothing", ""},
     };
@@ -169,6 +177,34 @@ void testAnothersEntry() {
         setAutoStart(false);
     }
     EXPECT_EQ(textOf(home.desktop), desktop);
+
+    TEST("a symbolic link in an entry's place is not followed or replaced");
+    {
+        const Home linked;
+        const fs::path target = linked.folder / "elsewhere.desktop";
+        std::ofstream(target) << "[Desktop Entry]\nExec=\"/nowhere/satellite\"\n";
+        fs::create_symlink(target, linked.desktop);
+        const StartedPrograms linkStarted;
+        EXPECT(autoStartOwner() == EntryOwner::Another);
+        repairAutoStart(true);
+        repairAutoStart(false);
+        setAutoStart(false);
+        EXPECT(fs::is_symlink(linked.desktop));
+        EXPECT_EQ(textOf(target), std::string("[Desktop Entry]\nExec=\"/nowhere/satellite\"\n"));
+        EXPECT_EQ(linesOf(linkStarted), std::string());
+    }
+
+    TEST("a pipe in an entry's place is not waited for");
+    {
+        const Home piped;
+        EXPECT_EQ(mkfifo(piped.desktop.c_str(), 0600), 0);
+        const StartedPrograms pipeStarted;
+        EXPECT(autoStartOwner() == EntryOwner::Another);
+        repairAutoStart(true);
+        setAutoStart(false);
+        EXPECT(fs::is_fifo(piped.desktop));
+        EXPECT_EQ(linesOf(pipeStarted), std::string());
+    }
 }
 
 void testOneThatMoved() {
@@ -247,6 +283,18 @@ void testNames() {
               std::string("/home/me/Satellite.AppImage"));
     EXPECT_EQ(autostartProgram("", "/opt/satellite"), std::string("/opt/satellite"));
     EXPECT_EQ(autostartProgram(nullptr, "/opt/satellite"), std::string("/opt/satellite"));
+
+    TEST("a foreign wrapper or extra quoted argument is never mistaken for our command");
+    for (const char* foreign : {
+             R"("/usr/bin/other" --config "/missing/cfg")",
+             R"(/usr/bin/gamemoderun "/opt/satellite")",
+             R"(/usr/bin/env FOO=1 "/opt/satellite")",
+             R"(/bin/sh -c "other" "/opt/satellite")",
+             R"(/usr/bin/env "/opt/satellite" "--flag")",
+         }) {
+        EXPECT_EQ(programOfDesktopExec(foreign), std::string());
+        EXPECT_EQ(programOfSystemdExec(foreign), std::string());
+    }
 }
 
 } // namespace

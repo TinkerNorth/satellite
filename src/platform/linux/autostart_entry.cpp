@@ -6,16 +6,18 @@
 
 #include "autostart_exec.h"
 #include "config_posix.h"
-#include "core/file_util.h"
 #include "net/write_all.h"
 
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <string_view>
@@ -119,11 +121,43 @@ bool validateUserConfigDir(const std::string& rawDir, std::filesystem::path& out
     return true;
 }
 
-// Empty where it cannot be read.
+constexpr size_t MAX_ENTRY_BYTES = size_t{64} * size_t{1024};
+
+// Empty where it cannot be read, is not a regular file, or is larger than an entry could be.
 std::string readFixedFileInDir(const std::string& rawDir, const char* fileName) {
     std::filesystem::path normDir;
     if (!validateUserConfigDir(rawDir, normDir)) return {};
-    return satellite::readFileString(normDir / fileName);
+    const int dirFd = ::open(normDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd < 0) return {};
+    const int fd = ::openat(dirFd, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    ::close(dirFd);
+    if (fd < 0) return {};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) > MAX_ENTRY_BYTES) {
+        ::close(fd);
+        return {};
+    }
+    std::string out;
+    out.reserve(static_cast<size_t>(st.st_size));
+    std::array<char, 4096> chunk{};
+    for (;;) {
+        const ssize_t got = ::read(fd, chunk.data(), chunk.size());
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return {};
+        }
+        if (got == 0) break;
+        const auto count = static_cast<size_t>(got);
+        if (count > MAX_ENTRY_BYTES - out.size()) {
+            ::close(fd);
+            return {};
+        }
+        out.append(chunk.data(), count);
+    }
+    ::close(fd);
+    return out;
 }
 
 bool writeFixedFileInDir(const std::string& rawDir, const char* fileName,
