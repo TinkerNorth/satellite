@@ -287,11 +287,15 @@ void testHevcInspectionAndPatching() {
         EXPECT(whatReordering(VideoCodec::Hevc, patchedUnit) == Reordering::SaysNone);
     }
 
-    TEST("HEVC non-base-layer SPS is rejected by base-layer helpers");
+    TEST("HEVC non-base-layer and zero-temporal-id SPS are rejected by base-layer helpers");
     const Bytes enhSps = buildHevcSps(1, false, true, {1}, 2, 3);
     HevcSpsInfo info{};
     EXPECT(!inspectHevcSps(enhSps, info));
     EXPECT(!patchHevcSpsLowLatency(enhSps).has_value());
+    Bytes badTidSps = buildHevcSps(1, false, true, {0}, 2, 0);
+    badTidSps[1] = static_cast<uint8_t>(badTidSps[1] & 0xF8U); // temporal_id_plus1 = 0 (invalid)
+    EXPECT(!inspectHevcSps(badTidSps, info));
+    EXPECT(!patchHevcSpsLowLatency(badTidSps).has_value());
 }
 
 void testNormalizeAndStripAudFiller() {
@@ -411,6 +415,21 @@ void testHdr10HevcAndAv1Builders() {
             (satellite::bits::u32(outAu[outNals[1].payloadOffset]) >> 1U) & 0x3FU);
         EXPECT_EQ(secondType, HEVC_NAL_PREFIX_SEI);
     }
+
+    TEST("normalizeAccessUnit emits HDR10 SEI at most once even with repeated HEVC SPS");
+    Bytes dupAu;
+    appendAnnexBNal(hdrSps, dupAu);
+    appendAnnexBNal(hdrSps, dupAu);
+    appendAnnexBNal(Bytes{0x26, 0x01, 0xAF}, dupAu);
+    Bytes dupOut;
+    EXPECT(normalizeAccessUnit(dupAu, opts, dupOut));
+    size_t seiCount = 0U;
+    for (const NalSlice& sl : splitAnnexBNals(dupOut)) {
+        const auto t =
+            static_cast<uint8_t>((satellite::bits::u32(dupOut[sl.payloadOffset]) >> 1U) & 0x3FU);
+        if (t == HEVC_NAL_PREFIX_SEI) ++seiCount;
+    }
+    EXPECT_EQ(seiCount, size_t{1});
 
     TEST("AV1 color_config and HDR10 MDCV/CLL metadata OBUs match ITU-T H.273 / AV1 6.7");
     const Av1ColorConfig sdr = av1ColorConfigFor(ColorProfile::SdrBt709Limited);

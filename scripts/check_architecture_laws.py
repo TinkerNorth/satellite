@@ -247,7 +247,7 @@ RATCHET_STALE_MARGIN = 20
 FILE_LOC_RATCHET: dict[str, int] = {
     "src/core/cast/sctp_codec.cpp": 1176,
     "src/core/cast/webrtc_sdp.cpp": 657,
-    "src/core/screen/bitstream_vui.cpp": 1297,
+    "src/core/screen/bitstream_vui.cpp": 965,
     "src/core/screen/library_index.cpp": 1138,
     "src/core/screen/screen_domain.cpp": 844,
     "src/core/session/backend_feedback_router.cpp": 754,
@@ -405,6 +405,14 @@ ONE_HOME = (
         "autoStartOwner, setAutoStart and repairAutoStart have the entry that starts Satellite",
         {"src/platform/windows/run_entry.cpp": "is where they are"},
         in_strings=True,
+    ),
+    OneHome(
+        re.compile(
+            r"\b(?:class|struct)\s+(?:RbspReader|RbspWriter|BitReader|BitWriter|FixedBitWriter)\b"
+        ),
+        "BitReader, FixedBitWriter and BitWriter (core/screen/bitstream_vui_internal.h) "
+        "own H.264/HEVC RBSP bitstream parsing and writing",
+        {"src/core/screen/bitstream_vui_internal.h": "is where they are"},
     ),
 )
 
@@ -1285,6 +1293,10 @@ def run_self_test() -> int:
         )
         assert [c for c in by_hand if not ONE_HOME[2].pattern.search(c)] == []
         assert [o for o in others if ONE_HOME[2].pattern.search(o)] == []
+        # Duplicate RBSP bitstream readers/writers outside bitstream_vui_internal.h are caught.
+        assert ONE_HOME[-1].pattern.search("class RbspWriter {") is not None
+        assert ONE_HOME[-1].pattern.search("struct BitReader {") is not None
+        assert ONE_HOME[-1].pattern.search("FixedBitWriter w;") is None
         write("tests/test_a.cpp", "")
         write("tests/hermetic_desktop.cpp", "")
         assert [e for e in broken(check_law_a8) if "PostMessageW" in e], "A8 missed a call"

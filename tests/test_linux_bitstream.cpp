@@ -57,13 +57,25 @@ void testH264PatchingAndFillerStripping() {
     EXPECT(sawPps);
     EXPECT(sawIdr);
 
-    TEST("H.264: SPS with B-frames (Allowed) is patched to Reordering::SaysNone");
+    TEST("H.264: SPS with B-frames (Allowed) is patched to Reordering::SaysNone and BT.709 VUI");
     const Bytes bframeSps = fromHex("67640020acd9405005bb0110000003001000000780f1831960");
     const Bytes rawBframe = concat({sc, bframeSps, sc, pps, sc, idr});
     EXPECT(whatReordering(VideoCodec::H264, rawBframe) == Reordering::Allowed);
     EXPECT(sanitizeAnnexB(VideoCodec::H264, rawBframe, patched));
     EXPECT_EQ(std::string(reorderingName(whatReordering(VideoCodec::H264, patched))),
               std::string(reorderingName(Reordering::SaysNone)));
+    H264ParameterSets bframeSets{};
+    EXPECT(extractH264SpsPps(patched, bframeSets));
+    H264SpsInfo bframeInfo{};
+    EXPECT(inspectH264Sps(bframeSets.sps, bframeInfo));
+    EXPECT(bframeInfo.vuiPresent && bframeInfo.colourDescriptionPresent &&
+           !bframeInfo.videoFullRange && bframeInfo.colourPrimaries == VUI_COLOUR_BT709 &&
+           bframeInfo.transferCharacteristics == VUI_COLOUR_BT709 &&
+           bframeInfo.matrixCoefficients == VUI_COLOUR_BT709);
+
+    TEST("H.264: empty or filler-only input returns false from sanitizeAnnexB");
+    EXPECT(!sanitizeAnnexB(VideoCodec::H264, {}, patched));
+    EXPECT(!sanitizeAnnexB(VideoCodec::H264, concat({sc, filler}), patched));
 
     TEST("H.264: SPS already saying SaysNone stays SaysNone and keeps its capacity on reuse");
     const Bytes lowLatSps = fromHex("67640020acb200a00b760220000003002000000f11e30649");
